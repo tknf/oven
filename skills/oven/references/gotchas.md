@@ -372,9 +372,10 @@ code)` (verifies against the pending secret, only then sets
   into 100 MiB multipart parts above 100 MiB — pass `File`/`Blob` directly
   rather than calling `.stream()`. Known-length `ReadableStream`s
   (`Request`/`Response` bodies with `Content-Length`, `FixedLengthStream`) pass
-  straight to `bucket.put` without buffering; unknown-length streams fall back
-  to O(n) 5 MiB chunking (holding at most one full part in memory at a time) and
-  switch to Multipart Upload above 5 MiB.
+  straight to `bucket.put` without buffering (up to ~5 GiB single-put limit; use
+  `MultipartUploader` above that); unknown-length streams fall back to O(n)
+  5 MiB chunking (holding at most one full part in memory at a time) and switch
+  to Multipart Upload above 5 MiB (up to ~48.8 GiB across 10,000 parts).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
   (HTTP other than 404, or transport errors) warn without sensitive request
   details, preserving the original upload error. Monitor warnings and configure

@@ -10,10 +10,12 @@
  * For a `ReadableStream`, `put` first passes the stream directly to
  * `bucket.put`, which streams known-length inputs (`Request`/`Response` bodies
  * with `Content-Length` or the readable half of a `FixedLengthStream`) with
- * zero JavaScript buffering. Unknown-length streams fall back to O(n) chunking
- * in `STREAM_PART_SIZE_BYTES` (5 MiB, R2's minimum multipart part size),
- * keeping at most one full part in memory at a time and switching to a
- * Multipart Upload once data exceeds 5 MiB
+ * zero JavaScript buffering up to R2's single-put limit (~5 GiB; use
+ * `MultipartUploader` for larger known-length streams). Unknown-length streams
+ * fall back to O(n) chunking in `STREAM_PART_SIZE_BYTES` (5 MiB, R2's minimum
+ * multipart part size), keeping at most one full part in memory at a time and
+ * switching to a Multipart Upload once data exceeds 5 MiB (up to ~48.8 GiB across
+ * R2's 10,000-part limit)
  * (https://developers.cloudflare.com/r2/objects/upload-objects/#multipart-upload-details).
  */
 import type {
@@ -49,8 +51,8 @@ export class R2Storage extends Storage implements MultipartUploader {
 	 * Stores `data` under `key`. Prefer passing `File`/`Blob` directly instead of
 	 * `file.stream()` so R2 receives a known size without stream buffering; known-length
 	 * `ReadableStream`s (`Request`/`Response` bodies with `Content-Length` or
-	 * `FixedLengthStream`) pass through directly, while unknown-length streams are
-	 * chunked in 5 MiB parts.
+	 * `FixedLengthStream`) pass through directly (up to ~5 GiB; use `MultipartUploader`
+	 * above that), while unknown-length streams are chunked in 5 MiB parts (up to ~48.8 GiB).
 	 */
 	async put(
 		key: string,
@@ -175,7 +177,7 @@ export class R2Storage extends Storage implements MultipartUploader {
 		}
 	}
 
-	/** Creates a Multipart Upload, uploads `parts` in order, and completes it. Aborts on failure. */
+	/** Creates a Multipart Upload, uploads `parts` in order, and completes it. Best-effort aborts on failure. */
 	private async putMultipart(
 		key: string,
 		httpMetadata: R2HTTPMetadata,
@@ -191,26 +193,32 @@ export class R2Storage extends Storage implements MultipartUploader {
 			}
 			await upload.complete(uploaded);
 		} catch (error) {
-			await upload.abort();
+			try {
+				await upload.abort();
+			} catch {
+				console.warn("R2 multipart cleanup failed; an incomplete upload may remain");
+			}
 			throw error;
 		}
 	}
 
-	/** Splits a `Blob`/`ArrayBuffer` of known size into fixed-size parts. */
+	/** Splits a `Blob`/`ArrayBuffer` of known size into fixed-size parts without copying `ArrayBuffer` bytes. */
 	private static async *sliceParts(
 		data: Blob | ArrayBuffer,
 		size: number,
 	): AsyncGenerator<PartData> {
 		for (let offset = 0; offset < size; offset += MULTIPART_PART_SIZE_BYTES) {
 			const end = Math.min(offset + MULTIPART_PART_SIZE_BYTES, size);
-			yield data instanceof Blob ? data.slice(offset, end) : data.slice(offset, end);
+			yield data instanceof Blob
+				? data.slice(offset, end)
+				: new Uint8Array(data, offset, end - offset);
 		}
 	}
 
 	/**
 	 * Reads fixed-size byte parts from a stream in O(n) total work.
 	 * A non-final part is yielded once `pendingBytes > size`, confirming more bytes
-	 * follow without buffering a second full part.
+	 * follow without buffering a second full part. Cancels the reader on early/error exit.
 	 */
 	private static async *chunk(
 		reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -218,13 +226,17 @@ export class R2Storage extends Storage implements MultipartUploader {
 	): AsyncGenerator<StreamPart> {
 		let pending: Uint8Array[] = [];
 		let pendingBytes = 0;
+		let completed = false;
 
 		try {
 			while (true) {
 				const { done, value } = await reader.read();
-				if (value && value.byteLength > 0) {
-					pending.push(value);
-					pendingBytes += value.byteLength;
+				if (value !== undefined) {
+					const bytes = R2Storage.toUint8ArrayChunk(value);
+					if (bytes.byteLength > 0) {
+						pending.push(bytes);
+						pendingBytes += bytes.byteLength;
+					}
 				}
 
 				while (pendingBytes > size) {
@@ -252,6 +264,7 @@ export class R2Storage extends Storage implements MultipartUploader {
 				}
 
 				if (done) {
+					completed = true;
 					if (pendingBytes > 0) {
 						const data = R2Storage.mergeChunks(pending, pendingBytes);
 						pending = [];
@@ -262,8 +275,22 @@ export class R2Storage extends Storage implements MultipartUploader {
 				}
 			}
 		} finally {
+			if (!completed) {
+				await reader.cancel().catch(() => {});
+			}
 			reader.releaseLock();
 		}
+	}
+
+	/** Validates that a stream chunk is an `ArrayBufferView` and normalizes it to a `Uint8Array`. */
+	private static toUint8ArrayChunk(value: unknown): Uint8Array {
+		if (value instanceof Uint8Array) return value;
+		if (ArrayBuffer.isView(value)) {
+			return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+		}
+		throw new TypeError(
+			"R2Storage: ReadableStream chunks must be ArrayBufferView instances (e.g. Uint8Array)",
+		);
 	}
 
 	/** Combines buffered chunks into a single `Uint8Array` in one allocation. */
@@ -285,6 +312,10 @@ export class R2Storage extends Storage implements MultipartUploader {
 		return merged;
 	}
 
+	/**
+	 * Matches `workerd`'s `TypeError` when `R2Bucket.put` rejects a stream without a known
+	 * length; guarded against runtime message changes by `test/workers/r2_storage.test.ts`.
+	 */
 	private static isUnknownLengthStreamError(error: unknown): boolean {
 		return (
 			error instanceof Error &&

@@ -6,7 +6,7 @@
  * `Blob`/`ArrayBuffer` multipart switching (above 100 MiB) is omitted for test cost reasons.
  */
 import { env } from "cloudflare:workers";
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { R2Storage } from "../../src/cloudflare/r2_storage.js";
 import type { MultipartUploader } from "../../src/storage/index.js";
 
@@ -18,6 +18,7 @@ type R2PartValue = ReadableStream | ArrayBuffer | ArrayBufferView | string | Blo
 type BucketSpyOverrides = {
 	onPut?: (key: string, value: R2PutValue, options?: R2PutOptions) => Promise<void> | void;
 	onUploadPart?: (partNumber: number, value: R2PartValue) => Promise<void> | void;
+	onAbort?: () => Promise<void> | void;
 };
 
 const multipartStorage = (): R2Storage & MultipartUploader => new R2Storage(env.TEST_BUCKET);
@@ -52,6 +53,7 @@ const createBucketSpy = (bucket: R2Bucket, overrides: BucketSpyOverrides = {}) =
 				if (prop === "abort") {
 					return async (): Promise<void> => {
 						abortCount += 1;
+						await overrides.onAbort?.();
 						return target.abort();
 					};
 				}
@@ -361,6 +363,103 @@ describe("R2Storage", () => {
 		).rejects.toThrow("part 2 failed");
 		expect(spy.multipartCount).toBe(1);
 		expect(spy.abortCount).toBe(1);
+		expect(stream.locked).toBe(false);
+	});
+
+	test("uploads an exact 10 MiB unknown-length stream as two 5 MiB parts without a trailing empty part", async () => {
+		const spy = createBucketSpy(env.TEST_BUCKET);
+		const storage = new R2Storage(spy.bucket);
+		const part1 = filledPattern(STREAM_PART_SIZE_BYTES, 11);
+		const part2 = filledPattern(STREAM_PART_SIZE_BYTES, 29);
+		const stream = streamFromChunks([part1, part2]);
+
+		await storage.put("test/stream-exact-10mib", stream, "application/octet-stream");
+
+		expect(spy.putInputs).toHaveLength(1);
+		expect(spy.multipartCount).toBe(1);
+		expect(spy.uploadedPartSizes).toEqual([STREAM_PART_SIZE_BYTES, STREAM_PART_SIZE_BYTES]);
+
+		const object = await storage.get("test/stream-exact-10mib");
+		const stored = new Uint8Array(await new Response(object?.body).arrayBuffer());
+		expect(stored.byteLength).toBe(2 * STREAM_PART_SIZE_BYTES);
+		expect(stored.subarray(0, 32)).toEqual(part1.subarray(0, 32));
+		expect(stored.subarray(STREAM_PART_SIZE_BYTES, STREAM_PART_SIZE_BYTES + 32)).toEqual(
+			part2.subarray(0, 32),
+		);
+	});
+
+	test("rejects non-ArrayBufferView stream chunks with a TypeError", async () => {
+		const storage = new R2Storage(env.TEST_BUCKET);
+		const stream = new ReadableStream({
+			start: (controller) => {
+				controller.enqueue("not-bytes");
+				controller.close();
+			},
+		});
+
+		await expect(storage.put("test/stream-invalid-chunk", stream, "text/plain")).rejects.toThrow(
+			TypeError,
+		);
+		expect(stream.locked).toBe(false);
+	});
+
+	test("warns and preserves the original upload error when upload.abort() throws", async () => {
+		const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const spy = createBucketSpy(env.TEST_BUCKET, {
+				onUploadPart: (partNumber) => {
+					if (partNumber === 2) {
+						throw new Error("upload part failed");
+					}
+				},
+				onAbort: () => {
+					throw new Error("abort failed");
+				},
+			});
+			const storage = new R2Storage(spy.bucket);
+			const stream = streamFromChunks([filledPattern(STREAM_PART_SIZE_BYTES + 64, 3)]);
+
+			await expect(
+				storage.put("test/stream-abort-error", stream, "application/octet-stream"),
+			).rejects.toThrow("upload part failed");
+			expect(spy.abortCount).toBe(1);
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+			expect(warnSpy.mock.calls[0]?.[0]).toContain("R2 multipart cleanup failed");
+		} finally {
+			warnSpy.mockRestore();
+		}
+	});
+
+	test("cancels the producer ReadableStream when uploadPart fails mid-stream", async () => {
+		let cancelled = false;
+		let pulls = 0;
+		const stream = new ReadableStream<Uint8Array>({
+			pull: (controller) => {
+				pulls += 1;
+				if (pulls <= 4) {
+					controller.enqueue(filledPattern(STREAM_PART_SIZE_BYTES, pulls));
+					return;
+				}
+				controller.close();
+			},
+			cancel: () => {
+				cancelled = true;
+			},
+		});
+
+		const spy = createBucketSpy(env.TEST_BUCKET, {
+			onUploadPart: (partNumber) => {
+				if (partNumber === 2) {
+					throw new Error("part 2 aborted");
+				}
+			},
+		});
+		const storage = new R2Storage(spy.bucket);
+
+		await expect(
+			storage.put("test/stream-cancel-on-error", stream, "application/octet-stream"),
+		).rejects.toThrow("part 2 aborted");
+		expect(cancelled).toBe(true);
 		expect(stream.locked).toBe(false);
 	});
 

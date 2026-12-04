@@ -184,10 +184,12 @@ upload shape in mind:
     stream buffering.
   - **Known-length `ReadableStream`** (`Request`/`Response` body with
     `Content-Length`, or the readable half of a `FixedLengthStream`): passed
-    straight to `bucket.put` without JavaScript buffering.
+    straight to `bucket.put` without JavaScript buffering (up to R2's ~5 GiB
+    single-put limit; use `MultipartUploader` for larger known-length streams).
   - **Unknown-length `ReadableStream`:** falls back to O(n) chunking in 5 MiB
     parts (holding at most one full part in memory at a time), using a single
-    `bucket.put` up to 5 MiB and R2's Multipart Upload API above 5 MiB.
+    `bucket.put` up to 5 MiB and R2's Multipart Upload API above 5 MiB (up to
+    ~48.8 GiB across R2's 10,000-part limit).
 
 None of this changes the call site — `storage.put(key, data, contentType)`
 looks the same either way.
