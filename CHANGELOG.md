@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `GoogleCloudStorage#put` now sets `duplex: "half"` when sending a `ReadableStream` (required by Node `fetch`), and `GoogleCloudStorageConfig` adds optional `maxBytes` and `timeoutMs` controls.
+- **Security:** `RestDatasource` now rejects `"."` and `".."` entity IDs in `retrieve`/`update`/`delete` so dot-segments cannot normalize to parent upstream paths.
+- **Security:** `FileStorage` now rejects keys ending with `.oven-meta.json` (protecting metadata sidecars from overwrite), verifies symlinks via `realpath` on `get` including direct file symlinks, and safely validates parsed metadata JSON.
+- **Security:** `UpstashRedisStore` now rejects `"."` and `".."` keys before issuing REST requests.
+
+### Changed
+
+- **Security:** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed

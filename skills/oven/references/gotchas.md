@@ -67,7 +67,9 @@
   The older `widget: "input"` + `type: "file"` spelling still works.
 - **`validateUploadedFiles` (`@tknf/oven/form`) shares one
   `UploadedFileConstraints` across every file in a `multiple: true` field** —
-  there's no per-file override. Convert a failure with
+  there's no per-file override. Wildcard MIME entries such as `"image/*"`
+  exclude `"image/svg+xml"` by default (list `"image/svg+xml"` explicitly to
+  opt in). Convert a failure with
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
@@ -357,8 +359,10 @@ code)` (verifies against the pending secret, only then sets
   reconnecting) is never redelivered. `onDisconnect`/`onReconnect` are
   observability-only hooks (logging/metrics); there's nothing to act on beyond
   that since the adapter retries on its own.
-- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..` or path
-  separators) at the application boundary.
+- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..`, path
+  separators, or `FileStorage`'s reserved `.oven-meta.json` suffix) at the
+  application boundary; `UpstashRedisStore` rejects `"."`/`".."` and
+  `FileStorage` checks symlinks on `get`/`put`/`delete`.
 - **The remote adapters below auto-switch `put` to a multi-request upload
   above 100 MiB, but the protocol and streaming story differ per backend.**
   `S3Storage` buffers a `ReadableStream` fully first (SigV4 needs the whole
@@ -366,8 +370,9 @@ code)` (verifies against the pending secret, only then sets
   running byte count crosses the cap, before signing or sending. This limits
   accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above the threshold.
   `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above the threshold to
-  a resumable upload, but a `ReadableStream` always stays on the simple
-  upload regardless of size. `R2Storage` (`@tknf/oven/cloudflare`)
+  a resumable upload, while a `ReadableStream` always stays on the simple
+  upload (with `duplex: "half"` for Node streaming, optional `maxBytes` byte
+  capping on the stream, and optional `timeoutMs`). `R2Storage` (`@tknf/oven/cloudflare`)
   multiparts all three body types above the threshold, including a
   `ReadableStream` (chunked on the fly, no full buffering).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
@@ -411,7 +416,8 @@ code)` (verifies against the pending secret, only then sets
   `DatasourceValidationError` (distinct from `DatasourceError`, which covers
   non-2xx transport failures, and `DatasourceParseError`, for a 2xx response
   whose body isn't valid JSON). `RestDatasource#retrieve` returns `undefined`
-  only on `404`; other non-2xx statuses still throw. `DatasourceError#body`/
+  only on `404`; other non-2xx statuses still throw, and
+  `retrieve`/`update`/`delete` reject literal `"."` and `".."` IDs. `DatasourceError#body`/
   `DatasourceParseError#body` are truncated to 8192 characters — may still
   contain sensitive upstream data, so avoid forwarding them verbatim to logs.
 - **`Datasource` is the constraint layer, not just an escape hatch.** Beyond

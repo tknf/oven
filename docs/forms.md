@@ -240,9 +240,11 @@ need to be hand-wired for the panel's own upload fields.
   values element-by-element; `File` values untouched) — don't trim inputs
   yourself before calling `validate`.
 - **`file.type` is client-declared and spoofable.** `validateUploadedFile`'s
-  `allowedMimeTypes` check only looks at the browser-reported MIME type.
-  Combine it with the async `sniffMimeType` (magic-byte detection) when a
-  stronger, content-based guarantee is required.
+  `allowedMimeTypes` check only looks at the browser-reported MIME type, and
+  wildcard patterns such as `"image/*"` exclude `"image/svg+xml"` by default
+  (pass `"image/svg+xml"` explicitly to opt in). Combine it with the async
+  `sniffMimeType` (magic-byte detection) when a stronger, content-based
+  guarantee is required.
 - **A `widget: "file"` `BoundField` never has a `value`**, and `Form#toInput`
   never sets a key for it — an edit form can't pre-select a previously
   uploaded file into `input[type=file]`; render the existing file (e.g. its
