@@ -23,8 +23,24 @@
  * The connection URL format is `mysql://user:password@host:port/database`
  * (exactly what mysql2's `createConnection` accepts).
  */
-import { and, eq, isNull } from "drizzle-orm";
-import { bigint, int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
+import { and, eq, getTableColumns, isNull, type Query } from "drizzle-orm";
+import {
+	bigint,
+	int,
+	MySqlDatabase,
+	MySqlDialect,
+	MySqlPreparedQuery,
+	MySqlSession,
+	mysqlTable,
+	uniqueIndex,
+	varchar,
+	type MySqlPreparedQueryConfig,
+	type MySqlPreparedQueryHKT,
+	type MySqlQueryResultHKT,
+	type MySqlTransaction,
+	type MySqlTransactionConfig,
+	type PreparedQueryKind,
+} from "drizzle-orm/mysql-core";
 import { drizzle } from "drizzle-orm/mysql2";
 import type {
 	MySql2Database,
@@ -61,7 +77,22 @@ const unlockedItems = mysqlTable("unlocked_items", {
 	name: varchar("name", { length: 255 }).notNull(),
 });
 
-const schema = { items, unlockedItems };
+/** A table with non-PK UNIQUE constraints for verifying secondary-unique `upsert` re-SELECT behavior. */
+const accounts = mysqlTable(
+	"accounts",
+	{
+		id: varchar("id", { length: 255 }).primaryKey(),
+		email: varchar("email", { length: 255 }).notNull().unique(),
+		orgId: varchar("org_id", { length: 255 }).notNull(),
+		slug: varchar("slug", { length: 255 }).notNull(),
+		name: varchar("name", { length: 255 }).notNull(),
+		createdAt: bigint("created_at", { mode: "number" }).notNull(),
+		updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+	},
+	(t) => [uniqueIndex("accounts_org_slug_idx").on(t.orgId, t.slug)],
+);
+
+const schema = { items, unlockedItems, accounts };
 
 class ItemModel extends MySqlModel<
 	typeof items,
@@ -93,6 +124,21 @@ class UnlockedItemModel extends MySqlModel<
 	}
 }
 
+class AccountModel extends MySqlModel<
+	typeof accounts,
+	typeof accounts.id,
+	MySql2QueryResultHKT,
+	MySql2PreparedQueryHKT,
+	typeof schema
+> {
+	protected get table() {
+		return accounts;
+	}
+	protected get primaryKey() {
+		return accounts.id;
+	}
+}
+
 /** A deterministic test ID generator stub that returns `id-0001`, `id-0002`, ... in call order. */
 class StubIdGenerator extends IdGenerator {
 	private counter = 0;
@@ -108,6 +154,7 @@ const createItemsTestDb = async (url: string) => {
 	const connection = await createConnection(url);
 	await connection.query("DROP TABLE IF EXISTS items");
 	await connection.query("DROP TABLE IF EXISTS unlocked_items");
+	await connection.query("DROP TABLE IF EXISTS accounts");
 	await connection.query(`
 		CREATE TABLE items (
 			id VARCHAR(255) PRIMARY KEY,
@@ -124,6 +171,18 @@ const createItemsTestDb = async (url: string) => {
 		CREATE TABLE unlocked_items (
 			id VARCHAR(255) PRIMARY KEY,
 			name VARCHAR(255) NOT NULL
+		)
+	`);
+	await connection.query(`
+		CREATE TABLE accounts (
+			id VARCHAR(255) PRIMARY KEY,
+			email VARCHAR(255) NOT NULL UNIQUE,
+			org_id VARCHAR(255) NOT NULL,
+			slug VARCHAR(255) NOT NULL,
+			name VARCHAR(255) NOT NULL,
+			created_at BIGINT NOT NULL,
+			updated_at BIGINT NOT NULL,
+			UNIQUE KEY accounts_org_slug_idx (org_id, slug)
 		)
 	`);
 	const db = drizzle(connection, { schema, mode: "default" });
@@ -434,6 +493,45 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlModel", () => {
 		await expect(model.count()).resolves.toBe(1);
 	});
 
+	test("upsert updates and returns the existing row when conflicting on a non-primary-key UNIQUE column", async () => {
+		const accountModel = new AccountModel(ctx.db, idGenerator);
+		const created = await accountModel.create({
+			email: "alice@example.com",
+			orgId: "org-1",
+			slug: "alice",
+			name: "Alice v1",
+		});
+
+		const updatedAuto = await accountModel.upsert(
+			{ email: "alice@example.com", orgId: "org-1", slug: "alice", name: "Ignored" },
+			{ set: { name: "Alice v2" } },
+		);
+		expect(updatedAuto.id).toBe(created.id);
+		expect(updatedAuto.name).toBe("Alice v2");
+
+		const updatedTargeted = await accountModel.upsert(
+			{ email: "alice@example.com", orgId: "org-1", slug: "alice", name: "Ignored" },
+			{ target: accounts.email, set: { name: "Alice v3" } },
+		);
+		expect(updatedTargeted.id).toBe(created.id);
+		expect(updatedTargeted.name).toBe("Alice v3");
+		await expect(accountModel.count()).resolves.toBe(1);
+	});
+
+	test("createMany rolls back all rows atomically when one row triggers a duplicate-key error", async () => {
+		await model.create({ id: "dup-id", name: "Existing" });
+
+		await expect(
+			model.createMany([
+				{ id: "fresh-1", name: "First" },
+				{ id: "dup-id", name: "Conflicting" },
+			]),
+		).rejects.toThrow();
+
+		await expect(model.retrieve("fresh-1")).resolves.toBeUndefined();
+		await expect(model.count()).resolves.toBe(1);
+	});
+
 	test("touch updates only updatedAt to the current time", async () => {
 		const created = await model.create({ name: "Target" });
 
@@ -668,3 +766,347 @@ true satisfies _AssertPlanetScaleAssignable;
 type _MySql2DbParam = ConstructorParameters<typeof ItemModel>[0];
 type _AssertMySql2Assignable = MySql2Database<typeof schema> extends _MySql2DbParam ? true : false;
 true satisfies _AssertMySql2Assignable;
+
+type AccountRow = typeof accounts.$inferSelect;
+type RecordedQuery = { sql: string; params: unknown[] };
+type PrepareQueryFields = Parameters<MySqlSession["prepareQuery"]>[1];
+
+interface StubQueryResultHKT extends MySqlQueryResultHKT {
+	type: readonly [{ affectedRows: number }, ...unknown[]];
+}
+
+interface StubPreparedQueryHKT extends MySqlPreparedQueryHKT {
+	type: StubPreparedQuery<
+		this["config"] extends MySqlPreparedQueryConfig ? this["config"] : MySqlPreparedQueryConfig
+	>;
+}
+
+/**
+ * In-memory MySQL session stub for verifying `MySqlModel#upsert` and `#createMany`
+ * SQL emission and re-SELECT fallback without a Docker MySQL instance.
+ */
+class StubPreparedQuery<T extends MySqlPreparedQueryConfig> extends MySqlPreparedQuery<T> {
+	constructor(private readonly runner: () => Promise<T["execute"]>) {
+		super(undefined, undefined, undefined);
+	}
+
+	async execute(): Promise<T["execute"]> {
+		return this.runner();
+	}
+
+	async *iterator(): AsyncGenerator<never> {}
+}
+
+class StubAccountSession extends MySqlSession<
+	StubQueryResultHKT,
+	StubPreparedQueryHKT,
+	typeof schema
+> {
+	readonly queries: RecordedQuery[] = [];
+	readonly rows: AccountRow[] = [];
+
+	constructor() {
+		super(new MySqlDialect());
+	}
+
+	prepareQuery<T extends MySqlPreparedQueryConfig, TPrepared extends MySqlPreparedQueryHKT>(
+		query: Query,
+		fields: PrepareQueryFields,
+	): PreparedQueryKind<TPrepared, T> {
+		const prepared = new StubPreparedQuery<T>(async () => {
+			this.queries.push({ sql: query.sql, params: query.params });
+			const lowerSql = query.sql.toLowerCase();
+
+			if (lowerSql.startsWith("insert into `accounts`")) {
+				this.applyInsert(query.sql, query.params);
+				return [{ affectedRows: 1 }, []] as T["execute"];
+			}
+
+			if (lowerSql.startsWith("select ")) {
+				const matched = this.applySelect(query.sql, query.params);
+				const projected = matched.map((row) => StubAccountSession.projectRow(row, fields));
+				return projected as T["execute"];
+			}
+
+			throw new Error(`StubAccountSession: unsupported query "${query.sql}"`);
+		});
+		return prepared as PreparedQueryKind<TPrepared, T>;
+	}
+
+	async all<T = unknown>(): Promise<T[]> {
+		return [];
+	}
+
+	async transaction<T>(
+		_transaction: (
+			tx: MySqlTransaction<StubQueryResultHKT, StubPreparedQueryHKT, typeof schema>,
+		) => Promise<T>,
+		_config?: MySqlTransactionConfig,
+	): Promise<T> {
+		throw new Error("StubAccountSession#transaction is not implemented");
+	}
+
+	private applyInsert(sqlText: string, params: unknown[]): void {
+		const onDupIndex = sqlText.toLowerCase().indexOf(" on duplicate key update ");
+		const insertPart = onDupIndex === -1 ? sqlText : sqlText.slice(0, onDupIndex);
+		const updatePart = onDupIndex === -1 ? "" : sqlText.slice(onDupIndex + 25);
+
+		const valuesIndex = insertPart.toLowerCase().indexOf(" values ");
+		if (valuesIndex === -1) throw new Error(`Missing VALUES clause: ${sqlText}`);
+		const columnsMatch = insertPart.slice(0, valuesIndex).match(/\(([^)]+)\)$/);
+		if (!columnsMatch?.[1]) throw new Error(`Missing column list: ${sqlText}`);
+		const columnNames = columnsMatch[1].split(",").map((part) => part.trim().replace(/`/g, ""));
+
+		const tupleText = insertPart.slice(valuesIndex + 8);
+		const tupleMatches = [...tupleText.matchAll(/\(([^)]+)\)/g)];
+		let paramOffset = 0;
+
+		const jsKeyByCol = new Map<string, string>();
+		for (const [jsKey, col] of Object.entries(getTableColumns(accounts))) {
+			jsKeyByCol.set(col.name, jsKey);
+		}
+
+		const incomingRows: AccountRow[] = [];
+		for (const match of tupleMatches) {
+			const placeholders = match[1].split(",").map((token) => token.trim());
+			const entry: Record<string, unknown> = {};
+			for (let i = 0; i < columnNames.length; i++) {
+				const colName = columnNames[i];
+				const jsKey = jsKeyByCol.get(colName);
+				if (!jsKey) continue;
+				const token = placeholders[i];
+				if (token === "?") {
+					entry[jsKey] = params[paramOffset++];
+				} else {
+					entry[jsKey] = token === "null" ? null : token;
+				}
+			}
+			incomingRows.push(entry as AccountRow);
+		}
+
+		const updatePatch: Record<string, unknown> = {};
+		if (updatePart.length > 0) {
+			for (const assignment of updatePart.split(",")) {
+				const [lhs] = assignment.split("=");
+				const colMatch = lhs.match(/`([^`]+)`\s*$/);
+				const colName = colMatch?.[1];
+				const jsKey = colName ? jsKeyByCol.get(colName) : undefined;
+				if (!jsKey) continue;
+				updatePatch[jsKey] = params[paramOffset++];
+			}
+		}
+
+		for (const incoming of incomingRows) {
+			const conflictIndex = this.rows.findIndex(
+				(existing) =>
+					existing.id === incoming.id ||
+					existing.email === incoming.email ||
+					(existing.orgId === incoming.orgId && existing.slug === incoming.slug),
+			);
+			if (conflictIndex === -1) {
+				this.rows.push(incoming);
+				continue;
+			}
+			if (onDupIndex === -1) {
+				throw new Error("Duplicate entry");
+			}
+			this.rows[conflictIndex] = {
+				...this.rows[conflictIndex],
+				...(updatePatch as Partial<AccountRow>),
+			};
+		}
+	}
+
+	private applySelect(sqlText: string, params: unknown[]): AccountRow[] {
+		const whereIndex = sqlText.toLowerCase().indexOf(" where ");
+		if (whereIndex === -1) return [...this.rows];
+
+		const limitIndex = sqlText.toLowerCase().indexOf(" limit ", whereIndex);
+		const whereClause = sqlText.slice(whereIndex + 7, limitIndex === -1 ? undefined : limitIndex);
+
+		const inMatch = whereClause.match(/`([^`]+)` in \(([^)]+)\)/i);
+		if (inMatch) {
+			const colName = inMatch[1];
+			const values = params.slice(0, inMatch[2].split(",").length);
+			return this.rows.filter((row) =>
+				values.includes(StubAccountSession.columnValue(row, colName)),
+			);
+		}
+
+		const eqMatches = [...whereClause.matchAll(/`([^`]+)`\s*=\s*\?/g)];
+		let filtered = this.rows.filter((row) =>
+			eqMatches.every(
+				(match, index) => StubAccountSession.columnValue(row, match[1]) === params[index],
+			),
+		);
+		if (limitIndex !== -1) {
+			const limitParam = params[eqMatches.length];
+			if (typeof limitParam === "number") filtered = filtered.slice(0, limitParam);
+		}
+		return filtered;
+	}
+
+	private static columnValue(row: AccountRow, columnName: string): unknown {
+		switch (columnName) {
+			case "id":
+				return row.id;
+			case "email":
+				return row.email;
+			case "org_id":
+				return row.orgId;
+			case "slug":
+				return row.slug;
+			case "name":
+				return row.name;
+			case "created_at":
+				return row.createdAt;
+			case "updated_at":
+				return row.updatedAt;
+			default:
+				return undefined;
+		}
+	}
+
+	private static projectRow(row: AccountRow, fields: PrepareQueryFields): Record<string, unknown> {
+		if (!fields) return { ...row };
+		const projected: Record<string, unknown> = {};
+		for (const entry of fields) {
+			const key = entry.path[0];
+			if (!key) continue;
+			if (key === "__pk") {
+				projected[key] = row.id;
+			} else if (key in row) {
+				projected[key] = row[key as keyof AccountRow];
+			}
+		}
+		return projected;
+	}
+}
+
+class StubAccountModel extends MySqlModel<
+	typeof accounts,
+	typeof accounts.id,
+	StubQueryResultHKT,
+	StubPreparedQueryHKT,
+	typeof schema
+> {
+	protected get table() {
+		return accounts;
+	}
+	protected get primaryKey() {
+		return accounts.id;
+	}
+}
+
+describe("MySqlModel (unit)", () => {
+	let session: StubAccountSession;
+	let model: StubAccountModel;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		session = new StubAccountSession();
+		const db = new MySqlDatabase<StubQueryResultHKT, StubPreparedQueryHKT, typeof schema>(
+			new MySqlDialect(),
+			session,
+			undefined,
+			"default",
+		);
+		model = new StubAccountModel(db, new StubIdGenerator(), 2);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	test("upsert on a secondary UNIQUE column returns the updated row when conflict.target is omitted", async () => {
+		const created = await model.create({
+			email: "alice@example.com",
+			orgId: "org-1",
+			slug: "alice",
+			name: "Alice v1",
+		});
+
+		const updated = await model.upsert(
+			{ email: "alice@example.com", orgId: "org-2", slug: "other", name: "Ignored" },
+			{ set: { name: "Alice v2" } },
+		);
+
+		expect(updated.id).toBe(created.id);
+		expect(updated.name).toBe("Alice v2");
+		expect(session.rows).toHaveLength(1);
+	});
+
+	test("upsert on a composite uniqueIndex returns the updated row when conflict.target is omitted", async () => {
+		const created = await model.create({
+			email: "alice@example.com",
+			orgId: "org-1",
+			slug: "alice",
+			name: "Alice v1",
+		});
+
+		const updated = await model.upsert(
+			{ email: "new-alias@example.com", orgId: "org-1", slug: "alice", name: "Ignored" },
+			{ set: { name: "Alice via org+slug" } },
+		);
+
+		expect(updated.id).toBe(created.id);
+		expect(updated.name).toBe("Alice via org+slug");
+		expect(session.rows).toHaveLength(1);
+	});
+
+	test("upsert with explicit conflict.target queries directly without a primary-key lookup first", async () => {
+		const created = await model.create({
+			email: "alice@example.com",
+			orgId: "org-1",
+			slug: "alice",
+			name: "Alice v1",
+		});
+		session.queries.length = 0;
+
+		const updatedByEmail = await model.upsert(
+			{ email: "alice@example.com", orgId: "org-1", slug: "alice", name: "Ignored" },
+			{ target: accounts.email, set: { email: "alice+new@example.com", name: "Alice v2" } },
+		);
+
+		expect(updatedByEmail.id).toBe(created.id);
+		expect(updatedByEmail.email).toBe("alice+new@example.com");
+		expect(updatedByEmail.name).toBe("Alice v2");
+		const selectQueries = session.queries.filter((q) => q.sql.toLowerCase().startsWith("select "));
+		expect(selectQueries.every((q) => !q.sql.includes("`id` = ?"))).toBe(true);
+
+		const updatedByComposite = await model.upsert(
+			{ email: "other@example.com", orgId: "org-1", slug: "alice", name: "Ignored" },
+			{ target: [accounts.orgId, accounts.slug], set: { name: "Alice v3" } },
+		);
+		expect(updatedByComposite.id).toBe(created.id);
+		expect(updatedByComposite.name).toBe("Alice v3");
+	});
+
+	test("upsert rejects an empty conflict.target array", async () => {
+		await expect(
+			model.upsert(
+				{ email: "alice@example.com", orgId: "org-1", slug: "alice", name: "Alice" },
+				{ target: [], set: { name: "Updated" } },
+			),
+		).rejects.toThrow(/conflict\.target/);
+	});
+
+	test("createMany issues one multi-row INSERT and preserves input order across chunked retrieveMany batches", async () => {
+		const inputs = [
+			{ id: "c-3", email: "c3@example.com", orgId: "org-1", slug: "c3", name: "Third" },
+			{ email: "c1@example.com", orgId: "org-1", slug: "c1", name: "First" },
+			{ id: "c-2", email: "c2@example.com", orgId: "org-1", slug: "c2", name: "Second" },
+		];
+
+		const created = await model.createMany(inputs);
+
+		const insertQueries = session.queries.filter((q) => q.sql.toLowerCase().startsWith("insert "));
+		expect(insertQueries).toHaveLength(1);
+		expect(created.map((row) => row.id)).toEqual(["c-3", "id-0001", "c-2"]);
+		expect(created.map((row) => row.name)).toEqual(["Third", "First", "Second"]);
+
+		const inQueries = session.queries.filter((q) => q.sql.toLowerCase().includes(" in ("));
+		expect(inQueries).toHaveLength(2);
+	});
+});

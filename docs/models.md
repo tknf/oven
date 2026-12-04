@@ -421,16 +421,23 @@ test("SQLiteModel's public surface hasn't grown past what TenantItemModel scopes
   that column is a string/text type. For an integer `AUTOINCREMENT`
   primary key, pass `id` explicitly (or don't rely on `create`'s
   auto-generation).
-- **MySQL's `create`/`update`/`upsert`/`delete` are not atomic with their
+- **MySQL's `create`/`createMany`/`update`/`upsert`/`delete` are not atomic with their
   read-back.** MySQL has no `RETURNING` clause, so `MySqlModel` re-`SELECT`s
-  by the already-known primary key after the write. Under concurrent writes
-  to the same row, the value returned can reflect a subsequent state rather
-  than the value actually written; running inside `with(tx)` mitigates this
-  within that transaction's isolation level but doesn't fully close the gap.
-  SQLite and Postgres don't have this caveat (both support `RETURNING`).
-- **`MySqlUpsertConflict` has no `target`.** `upsert` uses MySQL's
-  `ON DUPLICATE KEY UPDATE`, which applies to a conflict on any UNIQUE
-  constraint, including the primary key.
+  by the already-known key after the write (`createMany` issues a single
+  atomic multi-row `INSERT` before its `retrieveMany` read-back). Under
+  concurrent writes to the same row, the value returned can reflect a
+  subsequent state rather than the value actually written; running inside
+  `with(tx)` mitigates this within that transaction's isolation level but
+  doesn't fully close the gap. SQLite and Postgres don't have this caveat
+  (both support `RETURNING`).
+- **`MySqlUpsertConflict` has an optional `target` for re-`SELECT`.** `upsert`
+  always uses MySQL's `ON DUPLICATE KEY UPDATE`, which fires on a conflict
+  with any UNIQUE constraint, including the primary key. Unlike SQLite and
+  Postgres, `target` does not restrict which constraint triggers the update; it
+  identifies the UNIQUE column(s) used to re-`SELECT` the updated row after a
+  secondary UNIQUE conflict. When omitted, `upsert` checks the primary key
+  first and falls back to UNIQUE columns, constraints, and indexes declared
+  on the Drizzle table.
 - **On MySQL, `updateWhere` counts changed rows, not matched rows.** With
   mysql2's default connection flags, a patch that leaves a matching row
   unchanged counts as 0. Enable `CLIENT_FOUND_ROWS` on the connection when

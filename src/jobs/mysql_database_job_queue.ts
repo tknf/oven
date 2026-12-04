@@ -22,7 +22,7 @@
  * `mysql_model.ts`):
  * - `id` (VARCHAR NOT NULL, expected PRIMARY KEY)
  * - `name` (VARCHAR NOT NULL): the job name (must match the registration key in `JobRegistry`)
- * - `payload` (TEXT/VARCHAR NOT NULL): the payload string produced by `JSON.stringify`
+ * - `payload` (LONGTEXT/TEXT/VARCHAR NOT NULL): the payload string produced by `JSON.stringify`
  * - `runAt` (bigint mode number, NOT NULL): scheduled execution time (epoch ms)
  * - `priority` (INT NOT NULL): priority; lower is higher priority (default 0; kept as
  *   `int` since 32 bits is enough)
@@ -32,13 +32,13 @@
  *   `null` means unclaimed
  * - `failedAt` (bigint mode number, nullable): time of the final failure; rows with a
  *   non-null value are never retried by `MySqlDatabaseJobWorker`
- * - `lastError` (TEXT/VARCHAR, nullable): the most recent error content
+ * - `lastError` (LONGTEXT/TEXT/VARCHAR, nullable): the most recent error content
  * - `createdAt` (bigint mode number, NOT NULL): time the job was enqueued (epoch ms)
  *
  * ID generation follows the same convention as `MySqlModel` (default
  * `SnowflakeIdGenerator`; the `id` column is assumed to be a string type).
  */
-import { bigint, index, int, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { bigint, index, int, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -135,13 +135,13 @@ export const mysqlJobsTable = (tableName = "jobs") =>
 		{
 			id: varchar("id", { length: 255 }).primaryKey(),
 			name: varchar("name", { length: 255 }).notNull(),
-			payload: text("payload").notNull(),
+			payload: longtext("payload").notNull(),
 			runAt: bigint("run_at", { mode: "number" }).notNull(),
 			priority: int("priority").notNull(),
 			attempts: int("attempts").notNull(),
 			lockedAt: bigint("locked_at", { mode: "number" }),
 			failedAt: bigint("failed_at", { mode: "number" }),
-			lastError: text("last_error"),
+			lastError: longtext("last_error"),
 			createdAt: bigint("created_at", { mode: "number" }).notNull(),
 		},
 		(t) => [

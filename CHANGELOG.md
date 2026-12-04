@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `MySqlModel#upsert` re-`SELECT` failing when `ON DUPLICATE KEY UPDATE` updates an existing row via a non-primary-key UNIQUE constraint by falling back to declared Drizzle UNIQUE columns/constraints/indexes and adding optional `conflict.target` guidance.
+- Changed `MySqlModel#createMany` to issue a single multi-row `INSERT` followed by chunked `retrieveMany` read-back in input order, matching SQLite/Postgres write atomicity.
+- Widened unbounded MySQL default-table `text` (64 KiB) columns to `longtext` in `mysqlKeyValueTable`, `mysqlSessionsTable`, `mysqlBroadcastsTable`, `mysqlJobsTable` (`payload`, `lastError`), and `mysqlAuditsTable` (`changes`).
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed
