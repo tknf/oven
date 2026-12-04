@@ -105,13 +105,28 @@ export class KeyValueSessionStorage extends SessionStorage {
 	}
 
 	/**
-	 * When `session.needsRegeneration` is set, issues a new id as a defense against
-	 * session fixation attacks, deletes the record under the old id, and saves under
-	 * the new id (never leaving the old id behind).
+	 * Persists session changes.
+	 *
+	 * - New sessions (`!session.id`) or regenerated sessions (`session.needsRegeneration`)
+	 *   save under a fresh id (deleting the old key first on regeneration).
+	 * - Existing sessions check for key presence before overwriting so a destroyed or
+	 *   expired session is not resurrected (best-effort on `KeyValueStore`, which has no
+	 *   atomic conditional write).
 	 */
 	async commit(session: Session): Promise<string> {
+		if (session.isDestroyed) return this.buildDestroyCookie();
+
 		const oldId = session.id;
-		const id = session.needsRegeneration || !oldId ? generateSessionId() : oldId;
+		const isNewOrRegenerated = session.needsRegeneration || !oldId;
+		if (!isNewOrRegenerated) {
+			const existing = await this.store.get(this.storeKey(oldId));
+			if (existing === null) {
+				session.markDestroyed();
+				return this.buildDestroyCookie();
+			}
+		}
+
+		const id = isNewOrRegenerated ? generateSessionId() : oldId;
 		const record: StoredRecord = { data: session.data, refreshedAt: Date.now() };
 
 		if (session.needsRegeneration && oldId) await this.store.delete(this.storeKey(oldId));

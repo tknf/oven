@@ -36,6 +36,7 @@ const buildApp = (
 	if (beforeCsrf) app.use(beforeCsrf);
 	app.use(csrf.verify);
 	app.get("/form", (c) => c.text(csrf.csrfToken(c)));
+	app.post("/rotate", (c) => c.text(csrf.rotate(c)));
 	app.post("/action", (c) => c.text("done"));
 	app.post("/callback", (c) => c.text("done"));
 	app.post("/body", async (c) => c.text(await c.req.text()));
@@ -355,6 +356,31 @@ describe("Csrf", () => {
 		});
 
 		expect(res.status).toBe(403);
+	});
+
+	test("rotate replaces the session secret, invalidating prior tokens while accepting new tokens", async () => {
+		const app = buildApp();
+		const { token: oldToken, cookieHeader } = await issueToken(app);
+
+		const rotateRes = await app.request("/rotate", {
+			method: "POST",
+			headers: { Cookie: cookieHeader, "X-CSRF-Token": oldToken },
+		});
+		expect(rotateRes.status).toBe(200);
+		const rotatedToken = await rotateRes.text();
+		expect(rotatedToken).not.toBe(oldToken);
+
+		const staleAttempt = await app.request("/action", {
+			method: "POST",
+			headers: { Cookie: cookieHeader, "X-CSRF-Token": oldToken },
+		});
+		expect(staleAttempt.status).toBe(403);
+
+		const validAttempt = await app.request("/action", {
+			method: "POST",
+			headers: { Cookie: cookieHeader, "X-CSRF-Token": rotatedToken },
+		});
+		expect(validAttempt.status).toBe(200);
 	});
 });
 

@@ -22,7 +22,7 @@
  * `sqlite_database_key_value_store.ts`).
  */
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
-import { eq } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { bigint, index, pgTable, text } from "drizzle-orm/pg-core";
 import type { AnyPgColumn, PgTable, TableConfig } from "drizzle-orm/pg-core";
 import { KeyValueStore } from "./key_value_store.js";
@@ -56,8 +56,11 @@ export class PgDatabaseKeyValueStore<TQueryResult extends PgQueryResultHKT> exte
 		const row = rows[0];
 		if (!row) return null;
 
-		if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
-			await this.db.delete(this.table).where(eq(this.table.key, key));
+		const now = Date.now();
+		if (row.expiresAt !== null && row.expiresAt <= now) {
+			await this.db
+				.delete(this.table)
+				.where(and(eq(this.table.key, key), lte(this.table.expiresAt, now)));
 			return null;
 		}
 

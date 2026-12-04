@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
+- Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation.
+- Added optional `waitUntil` / `onDeliveryError` request options to `PasswordReset#request` and `PasswordlessLogin#request` (`@tknf/oven/auth`) for uniform-timing background delivery.
+
+### Changed
+
+- Changed `CacheControl#use` (`@tknf/oven/cache`) to automatically downgrade `Cache-Control` (`public` / `s-maxage`) to `private` and suppress non-private `CDN-Cache-Control` when `Set-Cookie` is present on the response.
+
+### Fixed
+
+- Rotated existing session CSRF secrets automatically on `Guard` remember-token login and `AdminPanel` login / TOTP completion to prevent CSRF secret fixation via subdomain cookie tossing.
+- Fixed concurrent `SessionStorage#commit` resurrection after `destroy()` across SQLite, PostgreSQL, MySQL, KV, and in-memory storages by updating existing sessions conditionally instead of blindly upserting.
+- Fixed `{SQLite,Pg,MySql}DatabaseKeyValueStore#get` lazy expired-row cleanup to require `expires_at <= now`, preventing deletion of concurrently written fresh values.
+- Fixed `Cache#get` to return `null` on corrupt JSON and fixed `Cache#remember` SWR to bound stale serving and physical TTL by a hard `staleUntil` deadline while failing soft when inline revalidation throws within the grace window.
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed

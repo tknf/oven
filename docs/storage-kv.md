@@ -331,9 +331,17 @@ const report = await cache.remember(
   value is handed back as-is and recomputed on the next call.
 - **Don't toggle stale-while-revalidate on and off for the same cache key.**
   Enabling `options` changes the stored shape to an envelope
-  (`{ value, freshUntil }`); a plain JSON value read back under SWR mode is
-  treated as a miss and overwritten, and once a key is in envelope format
-  it stays there.
+  (`{ value, freshUntil, staleUntil? }`); a plain JSON value read back under
+  SWR mode is treated as a miss and overwritten, and once a key is in envelope
+  format it stays there. Stale values are bounded by a hard `staleUntil`
+  deadline (`ttlSeconds + staleWhileRevalidateSeconds`), even when
+  revalidation fails repeatedly, while `Cache#get` treats corrupt JSON as a
+  cache miss (`null`).
+- **`CacheControl#use` downgrades shared directives when `Set-Cookie` is present.**
+  Any `public` or `s-maxage` directive is rewritten to `private` and non-private
+  `CDN-Cache-Control` headers are suppressed when `Set-Cookie` appears on the
+  response. Register `cacheControl.use` outside cookie-setting middleware such as
+  `SessionAccessor#register` so it observes `Set-Cookie` after `next()`.
 - **`FeatureFlags#enabled` is fail-closed** — any stored value other than
   `"1"` (unset, `"0"`, or anything unexpected) reads as disabled. If the
   underlying store throws, that error propagates to the caller rather than

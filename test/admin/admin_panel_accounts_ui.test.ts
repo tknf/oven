@@ -247,7 +247,7 @@ describe("AdminPanel accounts management UI", () => {
 		const pageRes = await app.request("/admin/login");
 		const pageCookie = pageRes.headers.get("Set-Cookie");
 		if (!pageCookie) throw new Error("Set-Cookie was not issued on GET /admin/login");
-		const token = extractCsrfToken(await pageRes.text());
+		const preLoginToken = extractCsrfToken(await pageRes.text());
 
 		const loginRes = await app.request("/admin/login", {
 			method: "POST",
@@ -255,10 +255,18 @@ describe("AdminPanel accounts management UI", () => {
 				"content-type": "application/x-www-form-urlencoded",
 				Cookie: toCookieHeader(pageCookie),
 			},
-			body: new URLSearchParams({ username, password, csrf_token: token }).toString(),
+			body: new URLSearchParams({ username, password, csrf_token: preLoginToken }).toString(),
 		});
 		const loginCookie = loginRes.headers.get("Set-Cookie");
 		const cookie = toCookieHeader(loginCookie ?? pageCookie);
+		let token = preLoginToken;
+		if (loginRes.status === 303) {
+			const nextRes = await app.request(loginRes.headers.get("location") ?? "/admin", {
+				headers: { Cookie: cookie },
+			});
+			const match = (await nextRes.text()).match(/name="csrf_token" value="([^"]+)"/);
+			if (match?.[1]) token = match[1];
+		}
 		return { loginRes, cookie, token };
 	};
 
@@ -980,7 +988,7 @@ describe("requiredPermission mapping (route-to-permission table)", () => {
 		const pageRes = await app.request("/admin/login");
 		const pageCookie = pageRes.headers.get("Set-Cookie");
 		if (!pageCookie) throw new Error("Set-Cookie was not issued on GET /admin/login");
-		const token = extractCsrfToken(await pageRes.text());
+		const preLoginToken = extractCsrfToken(await pageRes.text());
 
 		const loginRes = await app.request("/admin/login", {
 			method: "POST",
@@ -988,10 +996,18 @@ describe("requiredPermission mapping (route-to-permission table)", () => {
 				"content-type": "application/x-www-form-urlencoded",
 				Cookie: toCookieHeader(pageCookie),
 			},
-			body: new URLSearchParams({ username, password, csrf_token: token }).toString(),
+			body: new URLSearchParams({ username, password, csrf_token: preLoginToken }).toString(),
 		});
 		const loginCookie = loginRes.headers.get("Set-Cookie");
 		const cookie = toCookieHeader(loginCookie ?? pageCookie);
+		let token = preLoginToken;
+		if (loginRes.status === 303) {
+			const nextRes = await app.request(loginRes.headers.get("location") ?? "/admin", {
+				headers: { Cookie: cookie },
+			});
+			const match = (await nextRes.text()).match(/name="csrf_token" value="([^"]+)"/);
+			if (match?.[1]) token = match[1];
+		}
 		return { cookie, token };
 	};
 

@@ -1,12 +1,29 @@
 # Gotchas and security defaults
 
 - **`secure` cookie attribute is OFF by default** (session cookie, remember
-  token). Set `secure: true` explicitly in production via the cookie options.
+  token). Set `secure: true` explicitly in production via the cookie options,
+  and prefer a `__Host-` prefix when untrusted subdomains share the apex
+  domain.
+- **Rotate CSRF secrets alongside `session.regenerate()` (`Csrf#rotate`).**
+  `AdminPanel` logins/TOTP completion and `Guard` remember-token login rotate
+  any session-bound CSRF secret automatically; custom login handlers should
+  call `csrf.rotate(c)` after authentication.
+- **`RememberToken` supports per-identity revocation (`forgetAll`) and
+  credential binding (`fingerprint`).** Pair `rotationGraceSeconds` (default
+  10s) for concurrent requests with `forgetAll(identity)` or a hashed
+  `fingerprint` callback when password changes or global logouts must revoke
+  outstanding remember cookies.
+- **`CacheControl#use` downgrades shared caching on `Set-Cookie`.** Register
+  it outside `SessionAccessor#register` so responses carrying `Set-Cookie`
+  receive `private` `Cache-Control` and suppress non-private
+  `CDN-Cache-Control`.
 - **`storage.destroy(session)` always wins over `SessionAccessor`'s auto-commit.**
   `destroy` marks the `Session` instance destroyed (`session.isDestroyed`), so a
   `set`/`flash` made on that same instance earlier or later in the request (e.g.
   a "logged out" flash before destroying) does not get auto-committed and
-  re-append a reviving `Set-Cookie` after the `Max-Age=0` destroy cookie.
+  re-append a reviving `Set-Cookie` after the `Max-Age=0` destroy cookie. Existing
+  DB/in-memory session rows are updated conditionally rather than upserted, so a
+  concurrent request cannot resurrect a destroyed session row after logout.
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).

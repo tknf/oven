@@ -251,7 +251,12 @@ exist, so PBKDF2 always runs the same amount of work.
 import { RememberToken } from "@tknf/oven/auth";
 import { InMemoryKeyValueStore } from "@tknf/oven/kv";
 
-const rememberToken = new RememberToken<AppEnv>({ store: new InMemoryKeyValueStore() });
+const rememberToken = new RememberToken<AppEnv>({
+  store: new InMemoryKeyValueStore(),
+  // Optional: bind tokens to the current credential fingerprint so a password
+  // reset or change invalidates previously issued remember cookies.
+  fingerprint: (identity) => accounts.get(identity)?.passwordHash,
+});
 
 const accountGuard = new Guard<AppEnv, "account">("account", {
   session: sessionAccessor.use,
@@ -266,12 +271,19 @@ export const accountsRoutes = new Hono<AppEnv>()
     const session = sessionAccessor.use(c);
     session.set("accountId", "acc_1");
     session.regenerate();
+    csrf.rotate(c); // rotate CSRF secret on privilege transition
     await rememberToken.issue(c, "acc_1"); // sets a rotating cookie
     return c.redirect("/dashboard");
   })
   .post("/logout", async (c) => {
     await rememberToken.forget(c);
     const cookie = await sessionStorage.destroy(sessionAccessor.use(c)); // see the session guide
+    c.header("Set-Cookie", cookie, { append: true });
+    return c.redirect("/login");
+  })
+  .post("/logout-all", async (c) => {
+    await rememberToken.forgetAll(accountGuard.use(c).id); // revoke every device's remember token
+    const cookie = await sessionStorage.destroy(sessionAccessor.use(c));
     c.header("Set-Cookie", cookie, { append: true });
     return c.redirect("/login");
   });
@@ -309,7 +321,9 @@ const passwordReset = new PasswordReset<Account>({
   },
 });
 
-await passwordReset.request(email); // same response whether or not the email exists
+await passwordReset.request(email, {
+  waitUntil: c.executionCtx.waitUntil.bind(c.executionCtx), // uniform response timing
+});
 const preview = await passwordReset.verify(token); // display/pre-check only, does not consume
 const account = await passwordReset.reset(token, validatedPassword);
 // null for an invalid token, removed account, or a concurrent reset/password change
@@ -530,7 +544,11 @@ login second step) instead of wiring the primitives above by hand.
 
 - **`RememberToken`'s cookie `secure` attribute is not on by default**,
   same as the session cookie — pass `cookie: { secure: true }` explicitly
-  in production.
+  in production, and consider a `__Host-` cookie name on HTTPS subdomains.
+  Configure `fingerprint` or call `forgetAll(identity)` when password changes
+  or "log out everywhere" actions must invalidate existing remember tokens;
+  `rotationGraceSeconds` (default `10`, set `0` to disable) avoids false
+  revocation when concurrent requests race on the same rotating selector.
 - **Request authentication verifies every request.** Return only validated
   subjects from `authenticate`; return nullish values for invalid credentials
   and propagate service errors. Authentication does not remove the need for

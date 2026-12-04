@@ -59,6 +59,7 @@
  */
 import type { Context, Env, MiddlewareHandler, Next } from "hono";
 import { ContextAccessor } from "../routing/context_accessor.js";
+import { rotateCsrfSecretIfPresent } from "../security/csrf_secret.js";
 import type { Session } from "../session/session.js";
 
 type GuardSessionOptions<E extends Env, K extends keyof E["Variables"] & string> = {
@@ -201,6 +202,7 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 				if (typeof rememberedIdentity === "string") {
 					session.set(identityKey, rememberedIdentity);
 					session.regenerate();
+					rotateCsrfSecretIfPresent(session);
 					identity = rememberedIdentity;
 				}
 			}
