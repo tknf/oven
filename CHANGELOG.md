@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Security:** `AdminPanel` now parses `POST /resources/<key>` bodies identically (`parseBody({ all: true })`) in both `requiredPermission` and `actions.create`, rejecting duplicate or non-string `action` values with `403`/`400` and re-checking `create`/`delete` permissions in the handlers so repeated `action` fields cannot bypass `resource.<key>.create` permission.
+- **Security:** `AdminPanel#requiredPermission` now normalizes `HEAD` requests to `GET`, enforcing `view`/`create`/`update`/`delete` permissions on `HEAD` routes.
+- **Security:** `AdminPanel` inline submission planning now caps `${key}-__total` at `1,000` rows and pre-indexes submitted row keys in one pass, preventing memory/CPU exhaustion from forged row counts.
+- `AdminPanel`'s built-in `/login` rate-limit key hashes oversized usernames (`> 128` normalized or percent-encoded characters) with SHA-256 (`admin-login:sha256:<digest>`) so keys stay within KV, SQL, and filesystem store limits.
+- `AdminPanel` list pagination and CSV export now append a primary-key descending tiebreaker whenever sorting by another display column via `?o=`.
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed
