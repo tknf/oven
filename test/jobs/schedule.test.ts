@@ -149,26 +149,113 @@ describe("Schedule", () => {
 
 	test("the run loop fires runDue-equivalent processing at the top of the minute, and stops on abort", async () => {
 		vi.useFakeTimers();
-		vi.setSystemTime(new Date("2026-07-07T09:30:15.000"));
+		try {
+			vi.setSystemTime(new Date("2026-07-07T09:30:15.000"));
 
-		const calls: string[] = [];
-		const schedule = new Schedule([
-			{ name: "everyMinute", cron: "* * * * *", run: () => void calls.push("run") },
-		]);
-		const controller = new AbortController();
+			const calls: string[] = [];
+			const schedule = new Schedule([
+				{ name: "everyMinute", cron: "* * * * *", run: () => void calls.push("run") },
+			]);
+			const controller = new AbortController();
 
-		const runPromise = schedule.run({ signal: controller.signal });
+			const runPromise = schedule.run({ signal: controller.signal });
 
-		/** 45 seconds remain until the top of the minute (09:31:00). Advance to there first and confirm the first firing. */
-		await vi.advanceTimersByTimeAsync(45_000);
-		expect(calls).toEqual(["run"]);
+			/** 45 seconds remain until the top of the minute (09:31:00). Advance to there first and confirm the first firing. */
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(calls).toEqual(["run"]);
 
-		/** Confirm the second firing 60 seconds later, then abort to stop the loop. */
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect(calls).toEqual(["run", "run"]);
+			/** Confirm the second firing 60 seconds later, then abort to stop the loop. */
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(calls).toEqual(["run", "run"]);
 
-		controller.abort();
-		await vi.advanceTimersByTimeAsync(0);
-		await runPromise;
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			await runPromise;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("the run loop does not double-fire when a timer wakes slightly before the minute boundary", async () => {
+		vi.useFakeTimers();
+		const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+		let skewedOnce = false;
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			...args: Parameters<typeof realSetTimeout>
+		) => {
+			const [handler, delay, ...rest] = args;
+			if (!skewedOnce && delay === 2000) {
+				skewedOnce = true;
+				return realSetTimeout(handler, 1995, ...rest);
+			}
+			return realSetTimeout(...args);
+		}) as typeof setTimeout);
+
+		try {
+			vi.setSystemTime(new Date("2026-07-07T09:30:58.000Z"));
+			const calls: string[] = [];
+			const schedule = new Schedule([
+				{ name: "everyMinute", cron: "* * * * *", run: () => void calls.push("run") },
+			]);
+			const controller = new AbortController();
+			const runPromise = schedule.run({ signal: controller.signal });
+
+			await vi.advanceTimersByTimeAsync(1995);
+			expect(skewedOnce).toBe(true);
+			expect(calls).toEqual([]);
+
+			await vi.advanceTimersByTimeAsync(5);
+			expect(calls).toEqual(["run"]);
+
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(calls).toEqual(["run", "run"]);
+
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			await runPromise;
+		} finally {
+			setTimeoutSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	test("the run loop catches up a missed minute when runDue takes longer than 60 seconds", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date("2026-07-07T09:30:00.000Z"));
+			let runs = 0;
+			const schedule = new Schedule([
+				{
+					name: "slowMinute",
+					cron: "* * * * *",
+					run: async () => {
+						runs += 1;
+						if (runs === 1) {
+							await new Promise((resolve) => setTimeout(resolve, 75_000));
+						}
+					},
+				},
+			]);
+			const controller = new AbortController();
+			const runPromise = schedule.run({ signal: controller.signal });
+
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(runs).toBe(1);
+
+			await vi.advanceTimersByTimeAsync(74_999);
+			expect(runs).toBe(1);
+
+			await vi.advanceTimersByTimeAsync(1);
+			expect(runs).toBe(2);
+
+			await vi.advanceTimersByTimeAsync(45_000);
+			expect(runs).toBe(3);
+
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
+			await runPromise;
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
