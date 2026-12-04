@@ -33,8 +33,15 @@ import {
 } from "../mailer/mailer.js";
 
 /** Decodes a standard Base64 string into raw bytes. */
-const decodeBase64 = (value: string): Uint8Array<ArrayBuffer> => {
-	const binary = atob(value);
+const decodeBase64 = (value: string, filename: string): Uint8Array<ArrayBuffer> => {
+	let binary: string;
+	try {
+		binary = atob(value);
+	} catch (error) {
+		throw new Error(`CloudflareEmailMailer: invalid base64 content for attachment "${filename}"`, {
+			cause: error,
+		});
+	}
 	const bytes = new Uint8Array(binary.length);
 	for (let i = 0; i < binary.length; i += 1) {
 		bytes[i] = binary.charCodeAt(i);
@@ -49,7 +56,7 @@ const decodeBase64 = (value: string): Uint8Array<ArrayBuffer> => {
  */
 const toAttachmentBytes = (attachment: MailAttachment): Uint8Array<ArrayBuffer> =>
 	attachment.encoding === "base64"
-		? decodeBase64(attachment.content)
+		? decodeBase64(attachment.content, attachment.filename)
 		: new TextEncoder().encode(attachment.content);
 
 /** Converts `MailMessage.attachments` into the binding's `EmailAttachment[]` shape. */

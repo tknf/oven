@@ -275,7 +275,7 @@ describe("CloudflareEmailMailer", () => {
 					},
 				],
 			}),
-		).rejects.toThrow();
+		).rejects.toThrow(/invalid base64 content.*"broken\.bin"/);
 		expect(send).not.toHaveBeenCalled();
 	});
 
