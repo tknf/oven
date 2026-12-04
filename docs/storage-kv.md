@@ -148,8 +148,9 @@ const url = await signer.presignGet("reports/2026-07.pdf", 300); // expires in 5
 ```
 
 **Uploading large objects in one `put` call** — the remote adapters below switch to a
-multi-request upload API once a `put` body crosses 100 MiB, but the protocol
-and the streaming story differ per backend, so pick the adapter with your
+multi-request upload API once a `put` body crosses a threshold (100 MiB for
+known-size bodies, or 5 MiB for unknown-length streams on `R2Storage`), and the
+protocol and streaming story differ per backend, so pick the adapter with your
 upload shape in mind:
 
 - **`S3Storage`** buffers a `ReadableStream` fully into memory first (SigV4
@@ -175,11 +176,18 @@ upload shape in mind:
   stays on the simple `uploadType=media` upload, passed through to `fetch`
   unbuffered, regardless of size — this is the one adapter where a stream
   never triggers the large-object path.
-- **`R2Storage`** (under `@tknf/oven/cloudflare`) switches to R2's Multipart
-  Upload API above 100 MiB for all three body types, including a
-  `ReadableStream`, which is read in 100 MiB parts (holding up to two parts
-  in memory to choose between a single put and a multipart upload) rather
-  than buffered whole the way `S3Storage` does.
+- **`R2Storage`** (under `@tknf/oven/cloudflare`) handles each body type by how
+  much size information is available:
+  - **`Blob`/`File`/`ArrayBuffer`:** pass `File`/`Blob` directly rather than
+    calling `.stream()`. Known-size bodies go straight to `bucket.put` up to
+    100 MiB and slice into 100 MiB Multipart Upload parts above 100 MiB without
+    stream buffering.
+  - **Known-length `ReadableStream`** (`Request`/`Response` body with
+    `Content-Length`, or the readable half of a `FixedLengthStream`): passed
+    straight to `bucket.put` without JavaScript buffering.
+  - **Unknown-length `ReadableStream`:** falls back to O(n) chunking in 5 MiB
+    parts (holding at most one full part in memory at a time), using a single
+    `bucket.put` up to 5 MiB and R2's Multipart Upload API above 5 MiB.
 
 None of this changes the call site — `storage.put(key, data, contentType)`
 looks the same either way.

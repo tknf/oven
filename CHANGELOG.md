@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `R2Storage#put` now passes known-length `ReadableStream` inputs (`Request`/`Response` bodies with `Content-Length`, `FixedLengthStream`) directly to `bucket.put` without buffering, chunks unknown-length streams in O(n) time instead of copying on every read, and reduces the unknown-length stream chunk and multipart threshold to 5 MiB while holding at most one full part in memory at a time.
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed
