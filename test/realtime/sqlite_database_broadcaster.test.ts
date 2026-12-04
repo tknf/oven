@@ -239,4 +239,82 @@ describe("SQLiteDatabaseBroadcaster", () => {
 			{ timeout: 2000, interval: 20 },
 		);
 	});
+
+	test("ignores stale in-flight polls after unsubscribe and re-subscribe without cursor corruption or duplicate loops", async () => {
+		const broadcaster = new SQLiteDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 30,
+		});
+		const receivedFirst: BroadcastMessage[] = [];
+		const unsubFirst = broadcaster.subscribe("room:1", (message) => receivedFirst.push(message));
+		await sleep(60);
+
+		const originalExecute = ctx.client.execute.bind(ctx.client);
+		let intercepted = false;
+		let forwardPollQueries = 0;
+		let resolveGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		let markInFlight: (() => void) | undefined;
+		const inFlight = new Promise<void>((resolve) => {
+			markInFlight = resolve;
+		});
+
+		const executeSpy = vi.spyOn(ctx.client, "execute").mockImplementation((async (
+			...args: Parameters<typeof originalExecute>
+		) => {
+			const rawStmt: unknown = args[0];
+			const sqlText = (
+				typeof rawStmt === "string"
+					? rawStmt
+					: typeof rawStmt === "object" &&
+						  rawStmt !== null &&
+						  "sql" in rawStmt &&
+						  typeof rawStmt.sql === "string"
+						? rawStmt.sql
+						: ""
+			).toLowerCase();
+			if (sqlText.includes("where") && sqlText.includes("broadcasts")) {
+				forwardPollQueries += 1;
+			}
+			const result = await originalExecute(...args);
+			if (!intercepted && sqlText.includes("where") && result.rows.length > 0) {
+				intercepted = true;
+				markInFlight?.();
+				await gate;
+			}
+			return result;
+		}) as typeof ctx.client.execute);
+
+		let unsubSecond: (() => void) | undefined;
+		try {
+			await broadcaster.publish("room:1", { data: "stale-before-unsub" });
+			await inFlight;
+
+			unsubFirst();
+			await broadcaster.publish("room:1", { data: "between-subs" });
+
+			const receivedSecond: BroadcastMessage[] = [];
+			unsubSecond = broadcaster.subscribe("room:1", (message) => receivedSecond.push(message));
+			await sleep(60);
+
+			resolveGate?.();
+			await sleep(80);
+			expect(receivedSecond).toEqual([]);
+
+			const queriesBeforeSteadyWindow = forwardPollQueries;
+			await sleep(100);
+			expect(forwardPollQueries - queriesBeforeSteadyWindow).toBeLessThanOrEqual(5);
+
+			await broadcaster.publish("room:1", { data: "after-resub" });
+			await vi.waitFor(
+				() => expect(receivedSecond).toEqual([{ data: "after-resub", event: undefined }]),
+				{ timeout: 2000, interval: 20 },
+			);
+		} finally {
+			resolveGate?.();
+			unsubSecond?.();
+			executeSpy.mockRestore();
+		}
+	});
 });

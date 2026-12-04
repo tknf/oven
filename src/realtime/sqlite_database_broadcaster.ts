@@ -122,6 +122,13 @@ export type DatabaseBroadcasterOptions = {
 	 * `publish` call (PER-005).
 	 */
 	gcInterval?: number;
+	/**
+	 * Lookback window (ms) for out-of-order auto-increment commits on PostgreSQL
+	 * and MySQL (`id` gaps below the cursor from concurrent transactions finishing
+	 * out of order). Ignored by SQLite. Defaults to 5000; pass `0` to disable gap
+	 * lookback.
+	 */
+	commitLagMs?: number;
 };
 
 /** Optional hooks for bridging polling events to logging, etc. */
@@ -134,6 +141,7 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_RETENTION_SECONDS = 60;
 const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
+const DEFAULT_COMMIT_LAG_MS = 5000;
 
 type Listener = (message: BroadcastMessage) => void;
 
@@ -148,6 +156,7 @@ export class SQLiteDatabaseBroadcaster<
 
 	private readonly listenersByChannel = new Map<string, Set<Listener>>();
 	private polling = false;
+	private pollGeneration = 0;
 	private cursor: number | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private publishCount = 0;
@@ -159,6 +168,10 @@ export class SQLiteDatabaseBroadcaster<
 		hooks: DatabaseBroadcasterHooks = {},
 	) {
 		super();
+		const commitLagMs = options.commitLagMs ?? DEFAULT_COMMIT_LAG_MS;
+		if (!Number.isInteger(commitLagMs) || commitLagMs < 0) {
+			throw new RangeError("commitLagMs must be a non-negative integer");
+		}
 		this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 		this.retentionSeconds = options.retentionSeconds ?? DEFAULT_RETENTION_SECONDS;
 		this.pollLimit = options.pollLimit ?? DEFAULT_POLL_LIMIT;
@@ -225,12 +238,14 @@ export class SQLiteDatabaseBroadcaster<
 	 * point" holds from that resumption point.
 	 */
 	private startPolling(): void {
+		this.pollGeneration += 1;
 		this.polling = true;
 		this.cursor = undefined;
-		this.scheduleNextPoll(0);
+		this.scheduleNextPoll(0, this.pollGeneration);
 	}
 
 	private stopPolling(): void {
+		this.pollGeneration += 1;
 		this.polling = false;
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer);
@@ -238,29 +253,44 @@ export class SQLiteDatabaseBroadcaster<
 		}
 	}
 
-	private scheduleNextPoll(delayMs: number): void {
+	private scheduleNextPoll(delayMs: number, generation: number): void {
+		if (!this.polling || generation !== this.pollGeneration) return;
+		if (this.timer !== undefined) {
+			clearTimeout(this.timer);
+		}
 		this.timer = setTimeout(() => {
-			void this.poll();
+			this.timer = undefined;
+			void this.poll(generation);
 		}, delayMs);
+	}
+
+	private isStaleGeneration(generation: number): boolean {
+		return !this.polling || generation !== this.pollGeneration;
 	}
 
 	/**
 	 * Runs a single poll, and regardless of whether an error was reported to
 	 * `hooks.onPollError`, schedules the next poll as long as subscriptions
-	 * remain (so a throwing query doesn't stop the loop). If `pollOnce` reports
-	 * "fetched exactly `pollLimit` rows, so there may be more", the next poll
-	 * runs immediately (delay 0) instead of waiting for `pollIntervalMs`
-	 * (PER-006: drain the backlog quickly instead of letting it build up).
+	 * remain (so a throwing query doesn't stop the loop). Stale generations from a
+	 * stopped/restarted subscription cycle exit without mutating state or scheduling
+	 * duplicates. If `pollOnce` reports "fetched exactly `pollLimit` rows, so there
+	 * may be more", the next poll runs immediately (delay 0) instead of waiting for
+	 * `pollIntervalMs` (PER-006: drain the backlog quickly instead of letting it build up).
 	 */
-	private async poll(): Promise<void> {
+	private async poll(generation: number): Promise<void> {
+		if (this.isStaleGeneration(generation)) return;
+
 		let hasMore = false;
 		try {
-			hasMore = await this.pollOnce();
+			hasMore = await this.pollOnce(generation);
 		} catch (error) {
+			if (this.isStaleGeneration(generation)) return;
 			this.hooks.onPollError?.(error);
 		}
 
-		if (this.polling) this.scheduleNextPoll(hasMore ? 0 : this.pollIntervalMs);
+		if (!this.isStaleGeneration(generation)) {
+			this.scheduleNextPoll(hasMore ? 0 : this.pollIntervalMs, generation);
+		}
 	}
 
 	/**
@@ -271,9 +301,12 @@ export class SQLiteDatabaseBroadcaster<
 	 * channel's `listener`s, and advances the cursor. Returns whether the
 	 * fetched row count exactly equalled `pollLimit` (i.e. whether there may be more).
 	 */
-	private async pollOnce(): Promise<boolean> {
+	private async pollOnce(generation: number): Promise<boolean> {
+		if (this.isStaleGeneration(generation)) return false;
+
 		if (this.cursor === undefined) {
 			const [row] = await this.db.select({ maxId: max(this.table.id) }).from(this.table);
+			if (this.isStaleGeneration(generation)) return false;
 			this.cursor = row?.maxId ?? 0;
 			return false;
 		}
@@ -293,9 +326,12 @@ export class SQLiteDatabaseBroadcaster<
 			.orderBy(asc(this.table.id))
 			.limit(this.pollLimit);
 
+		if (this.isStaleGeneration(generation)) return false;
+
 		for (const row of rows) {
 			this.cursor = row.id;
 			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			if (this.isStaleGeneration(generation)) return false;
 		}
 
 		return rows.length === this.pollLimit;

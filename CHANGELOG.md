@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `{SQLite,Pg,MySql}DatabaseBroadcaster` polling lifecycle so in-flight queries from an unsubscribed generation cannot mutate cursor state, deliver messages after re-subscribing, or start duplicate poll timers.
+- Fixed `PgDatabaseBroadcaster` and `MySqlDatabaseBroadcaster` missing concurrent transactions committed out of auto-increment `id` order by tracking skipped ID intervals for `DatabaseBroadcasterOptions.commitLagMs` (default `5000`, `0` to disable).
+- Fixed `broadcastSse` unhandled stream write rejections, CR/LF `event` crashes, and unbounded buffering by writing sequentially through a bounded queue (`BroadcastSseOptions.maxQueueSize`, default `100`) and reporting validation, overflow, or write errors to `BroadcastSseOptions.onError`.
+
 ## [3.1.0] - 2026-10-03
 
 ### Changed

@@ -36,7 +36,7 @@
  * types, so they are imported and reused from `sqlite_database_broadcaster.ts`
  * (not redefined here).
  */
-import { and, asc, gt, inArray, lt, max } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, lte, max, or } from "drizzle-orm";
 import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
@@ -72,8 +72,11 @@ const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_RETENTION_SECONDS = 60;
 const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
+const DEFAULT_COMMIT_LAG_MS = 5000;
+const MAX_PENDING_GAP_RANGES = 64;
 
 type Listener = (message: BroadcastMessage) => void;
+type PendingGapRange = { fromId: number; toId: number; expiresAt: number };
 
 export class MySqlDatabaseBroadcaster<
 	TQueryResult extends MySqlQueryResultHKT,
@@ -84,10 +87,13 @@ export class MySqlDatabaseBroadcaster<
 	private readonly retentionSeconds: number;
 	private readonly pollLimit: number;
 	private readonly gcInterval: number;
+	private readonly commitLagMs: number;
 	private readonly hooks: DatabaseBroadcasterHooks;
 
 	private readonly listenersByChannel = new Map<string, Set<Listener>>();
+	private readonly pendingGaps: PendingGapRange[] = [];
 	private polling = false;
+	private pollGeneration = 0;
 	private cursor: number | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private publishCount = 0;
@@ -99,10 +105,15 @@ export class MySqlDatabaseBroadcaster<
 		hooks: DatabaseBroadcasterHooks = {},
 	) {
 		super();
+		const commitLagMs = options.commitLagMs ?? DEFAULT_COMMIT_LAG_MS;
+		if (!Number.isInteger(commitLagMs) || commitLagMs < 0) {
+			throw new RangeError("commitLagMs must be a non-negative integer");
+		}
 		this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 		this.retentionSeconds = options.retentionSeconds ?? DEFAULT_RETENTION_SECONDS;
 		this.pollLimit = options.pollLimit ?? DEFAULT_POLL_LIMIT;
 		this.gcInterval = options.gcInterval ?? DEFAULT_GC_INTERVAL;
+		this.commitLagMs = commitLagMs;
 		this.hooks = hooks;
 	}
 
@@ -158,58 +169,162 @@ export class MySqlDatabaseBroadcaster<
 		};
 	}
 
-	/** Same contract as the like-named method in `sqlite_database_broadcaster.ts` (resets the cursor and starts). */
+	/** Same contract as the like-named method in `sqlite_database_broadcaster.ts` (resets cursor/gaps and starts). */
 	private startPolling(): void {
+		this.pollGeneration += 1;
 		this.polling = true;
 		this.cursor = undefined;
-		this.scheduleNextPoll(0);
+		this.pendingGaps.length = 0;
+		this.scheduleNextPoll(0, this.pollGeneration);
 	}
 
 	private stopPolling(): void {
+		this.pollGeneration += 1;
 		this.polling = false;
+		this.pendingGaps.length = 0;
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
 		}
 	}
 
-	private scheduleNextPoll(delayMs: number): void {
+	private scheduleNextPoll(delayMs: number, generation: number): void {
+		if (!this.polling || generation !== this.pollGeneration) return;
+		if (this.timer !== undefined) {
+			clearTimeout(this.timer);
+		}
 		this.timer = setTimeout(() => {
-			void this.poll();
+			this.timer = undefined;
+			void this.poll(generation);
 		}, delayMs);
+	}
+
+	private isStaleGeneration(generation: number): boolean {
+		return !this.polling || generation !== this.pollGeneration;
+	}
+
+	private recordPendingGap(fromId: number, toId: number, expiresAt: number): void {
+		this.pendingGaps.push({ fromId, toId, expiresAt });
+		while (this.pendingGaps.length > MAX_PENDING_GAP_RANGES) {
+			this.pendingGaps.shift();
+		}
+	}
+
+	private removeIdFromPendingGaps(id: number): void {
+		for (let i = this.pendingGaps.length - 1; i >= 0; i -= 1) {
+			const gap = this.pendingGaps[i];
+			if (!gap || id < gap.fromId || id > gap.toId) continue;
+
+			if (gap.fromId === gap.toId) {
+				this.pendingGaps.splice(i, 1);
+			} else if (id === gap.fromId) {
+				gap.fromId = id + 1;
+			} else if (id === gap.toId) {
+				gap.toId = id - 1;
+			} else {
+				this.pendingGaps.splice(
+					i,
+					1,
+					{ fromId: gap.fromId, toId: id - 1, expiresAt: gap.expiresAt },
+					{ fromId: id + 1, toId: gap.toId, expiresAt: gap.expiresAt },
+				);
+			}
+		}
+		while (this.pendingGaps.length > MAX_PENDING_GAP_RANGES) {
+			this.pendingGaps.shift();
+		}
+	}
+
+	private pruneExpiredGaps(now: number): void {
+		for (let i = this.pendingGaps.length - 1; i >= 0; i -= 1) {
+			const gap = this.pendingGaps[i];
+			if (gap && gap.expiresAt <= now) {
+				this.pendingGaps.splice(i, 1);
+			}
+		}
 	}
 
 	/**
 	 * Same contract as the like-named method in `sqlite_database_broadcaster.ts`
-	 * (errors are reported to `hooks.onPollError` while the loop continues; if
+	 * (errors are reported to `hooks.onPollError` while the loop continues; stale
+	 * generations exit without mutating state or scheduling duplicates; if
 	 * `pollOnce` reports "there may be more", the next poll runs immediately
 	 * instead of waiting for `pollIntervalMs`. PER-006).
 	 */
-	private async poll(): Promise<void> {
+	private async poll(generation: number): Promise<void> {
+		if (this.isStaleGeneration(generation)) return;
+
 		let hasMore = false;
 		try {
-			hasMore = await this.pollOnce();
+			hasMore = await this.pollOnce(generation);
 		} catch (error) {
+			if (this.isStaleGeneration(generation)) return;
 			this.hooks.onPollError?.(error);
 		}
 
-		if (this.polling) this.scheduleNextPoll(hasMore ? 0 : this.pollIntervalMs);
+		if (!this.isStaleGeneration(generation)) {
+			this.scheduleNextPoll(hasMore ? 0 : this.pollIntervalMs, generation);
+		}
 	}
 
 	/**
-	 * Same algorithm as the like-named method in `sqlite_database_broadcaster.ts`.
-	 * Fetches up to `pollLimit` rows (PER-006), and returns whether the fetched
-	 * row count exactly equalled `pollLimit`.
+	 * Fetches pending out-of-order commit gaps (within `commitLagMs`) followed by up
+	 * to `pollLimit` new rows (`id > cursor`) for the subscribed channels (PER-006),
+	 * delivers each row, records any skipped ID intervals, and advances `cursor`.
 	 */
-	private async pollOnce(): Promise<boolean> {
+	private async pollOnce(generation: number): Promise<boolean> {
+		if (this.isStaleGeneration(generation)) return false;
+
 		if (this.cursor === undefined) {
 			const [row] = await this.db.select({ maxId: max(this.table.id) }).from(this.table);
+			if (this.isStaleGeneration(generation)) return false;
 			this.cursor = row?.maxId ?? 0;
 			return false;
 		}
 
 		const channels = [...this.listenersByChannel.keys()];
 		if (channels.length === 0) return false;
+
+		let hasMore = false;
+		if (this.pendingGaps.length > 0) {
+			const gapPredicates = this.pendingGaps.map((gap) =>
+				gap.fromId === gap.toId
+					? eq(this.table.id, gap.fromId)
+					: and(gte(this.table.id, gap.fromId), lte(this.table.id, gap.toId)),
+			);
+			const gapCondition = gapPredicates.length === 1 ? gapPredicates[0] : or(...gapPredicates);
+			const gapRows = await this.db
+				.select({
+					id: this.table.id,
+					channel: this.table.channel,
+					data: this.table.data,
+					event: this.table.event,
+				})
+				.from(this.table)
+				.where(and(inArray(this.table.channel, channels), gapCondition))
+				.orderBy(asc(this.table.id))
+				.limit(this.pollLimit);
+
+			if (this.isStaleGeneration(generation)) return false;
+
+			for (const row of gapRows) {
+				this.removeIdFromPendingGaps(row.id);
+				this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+				if (this.isStaleGeneration(generation)) return false;
+			}
+
+			if (gapRows.length === this.pollLimit) {
+				hasMore = true;
+			} else {
+				this.pruneExpiredGaps(Date.now());
+			}
+		}
+
+		const activeChannels = [...this.listenersByChannel.keys()];
+		let cursor = this.cursor;
+		if (activeChannels.length === 0 || cursor === undefined || this.isStaleGeneration(generation)) {
+			return false;
+		}
 
 		const rows = await this.db
 			.select({
@@ -219,16 +334,24 @@ export class MySqlDatabaseBroadcaster<
 				event: this.table.event,
 			})
 			.from(this.table)
-			.where(and(gt(this.table.id, this.cursor), inArray(this.table.channel, channels)))
+			.where(and(gt(this.table.id, cursor), inArray(this.table.channel, activeChannels)))
 			.orderBy(asc(this.table.id))
 			.limit(this.pollLimit);
 
+		if (this.isStaleGeneration(generation)) return false;
+
+		const recordedAt = Date.now();
 		for (const row of rows) {
-			this.cursor = row.id;
+			if (this.commitLagMs > 0 && row.id > cursor + 1) {
+				this.recordPendingGap(cursor + 1, row.id - 1, recordedAt + this.commitLagMs);
+			}
+			cursor = row.id;
+			this.cursor = cursor;
 			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			if (this.isStaleGeneration(generation)) return false;
 		}
 
-		return rows.length === this.pollLimit;
+		return hasMore || rows.length === this.pollLimit;
 	}
 
 	/** Calls every listener of `channel`. Exceptions inside a listener are swallowed (per the `Broadcaster` base contract). */
