@@ -7,7 +7,7 @@
  * sidecar file and read back in `get`.
  */
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
@@ -53,9 +53,21 @@ export class FileStorage extends Storage {
 		await this.assertRealPathWithinRoot(path);
 		if (!existsSync(path)) return null;
 
+		let stats: Awaited<ReturnType<typeof stat>>;
+		try {
+			stats = await stat(path);
+		} catch (error) {
+			if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+				return null;
+			}
+			throw error;
+		}
+
+		const lastModifiedMs = Math.trunc(stats.mtimeMs);
+		const etag = `W/"${stats.size.toString(16)}-${lastModifiedMs.toString(16)}"`;
 		const contentType = await this.readContentType(path);
 		const body = Readable.toWeb(createReadStream(path)) as ReadableStream;
-		return { body, contentType };
+		return { body, contentType, size: stats.size, etag, lastModifiedMs };
 	}
 
 	async delete(key: string): Promise<void> {

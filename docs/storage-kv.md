@@ -72,6 +72,7 @@ export const storage: Storage = new InMemoryStorage();
 
 ```ts
 // src/domains/uploads/routes.ts
+import { storageResponse } from "@tknf/oven/storage";
 import { Hono } from "hono";
 import { storage } from "../../lib/storage.js";
 
@@ -82,11 +83,7 @@ export const uploadsRoutes = new Hono()
     return c.body(null, 204);
   })
   .get("/:key", async (c) => {
-    const object = await storage.get(c.req.param("key"));
-    if (!object) return c.notFound();
-    return new Response(object.body, {
-      headers: { "content-type": object.contentType ?? "application/octet-stream" },
-    });
+    return storageResponse(c, storage, c.req.param("key"));
   });
 ```
 
@@ -268,6 +265,42 @@ all parts and does not simulate R2 size/count limits, expiry, or provider error
 types. Use R2 binding integration tests for those backend behaviors.
 `S3Storage`, `GoogleCloudStorage`, and `FileStorage` do not implement this capability.
 
+### Serving files safely over HTTP (`storageResponse`)
+
+Use `storageResponse(c, storage, key, options?)` from `@tknf/oven/storage`
+when serving stored objects from a Hono route instead of constructing a raw
+`Response` manually:
+
+```ts
+import { storageResponse } from "@tknf/oven/storage";
+
+app.get("/files/:key", (c) =>
+  storageResponse(c, storage, c.req.param("key"), {
+    disposition: "inline",
+    filename: "report.pdf",
+    cacheControl: "private, max-age=300",
+  }),
+);
+```
+
+- **Security headers & disposition:** `X-Content-Type-Options: nosniff` is set
+  on every response (`200`, `206`, `304`, `404`, `416`). `Content-Disposition`
+  defaults to `"attachment"`; `filename` is stripped of directory segments,
+  control/BiDi characters, and leading dots, with RFC 5987 `filename*` encoding
+  for non-ASCII names.
+- **Safe `inline` allowlisting:** `disposition: "inline"` takes effect only when
+  the resolved `Content-Type` matches `options.inlineTypes`
+  (`DEFAULT_SAFE_INLINE_TYPES` by default) and never applies to active-content
+  types (`image/svg+xml`, `text/html`, `application/xhtml+xml`, `text/xml`,
+  `application/xml`, `*+xml`, `*+html`, or JavaScript MIME types).
+- **Conditional GET & byte `Range`:** uses optional `size`, `etag`, and
+  `lastModifiedMs` from `StorageObject` (populated automatically by
+  `InMemoryStorage`, `S3Storage`, `GoogleCloudStorage`, `R2Storage`, and
+  `FileStorage`) or `options` overrides to handle `If-None-Match` /
+  `If-Modified-Since` (`304 Not Modified` via `freshWhen`) and single-byte
+  `Range` / `If-Range` requests (`206 Partial Content` / `416 Range Not Satisfiable`).
+  Unused upstream streams on `HEAD`, `304`, and `416` are canceled automatically.
+
 **Reading and writing a KV entry with a TTL:**
 
 ```ts
@@ -338,6 +371,15 @@ const report = await cache.remember(
   before using them as file names. These are backend-specific safety nets, not
   a substitute for validating input at the application boundary — apply the same
   discipline to every `KeyValueStore` key.
+- **`storageResponse` does not authorize requests or allow active inline content.**
+  Authorize the caller and sanitize user-derived keys before calling
+  `storageResponse(c, storage, key, options?)`. Even if `inlineTypes` includes
+  wildcards such as `"image/*"` or explicitly lists `"image/svg+xml"` or
+  `"text/html"`, `storageResponse` forces active-content MIME types back to
+  `"attachment"`. `Range` handling streams slices without full buffering when
+  `StorageObject#size` is known (all built-in adapters populate it); custom
+  `Storage` adapters that omit `size` fall back to buffering in memory to
+  compute total length for single-range requests.
 - **`Cache` values must be JSON-serializable, and `null`/`undefined` can't
   be cached.** `put` throws if `JSON.stringify` would produce `undefined`.
   `remember`'s `compute` returning `null`/`undefined` is not stored — the

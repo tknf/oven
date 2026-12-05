@@ -17,6 +17,8 @@ import { Storage, type StorageObject } from "./storage.js";
 type Entry = {
 	bytes: Uint8Array;
 	contentType: string;
+	etag: string;
+	lastModifiedMs: number;
 };
 
 type PendingUpload = {
@@ -35,7 +37,13 @@ export class InMemoryStorage extends Storage implements MultipartUploader {
 		data: Blob | ReadableStream | ArrayBuffer,
 		contentType: string,
 	): Promise<void> {
-		this.store.set(key, { bytes: await InMemoryStorage.toBytes(data), contentType });
+		const bytes = await InMemoryStorage.toBytes(data);
+		this.store.set(key, {
+			bytes,
+			contentType,
+			etag: await InMemoryStorage.computeEtag(bytes),
+			lastModifiedMs: Date.now(),
+		});
 	}
 
 	async get(key: string): Promise<StorageObject | null> {
@@ -51,6 +59,9 @@ export class InMemoryStorage extends Storage implements MultipartUploader {
 				},
 			}),
 			contentType: entry.contentType,
+			size: bytes.byteLength,
+			etag: entry.etag,
+			lastModifiedMs: entry.lastModifiedMs,
 		};
 	}
 
@@ -104,7 +115,12 @@ export class InMemoryStorage extends Storage implements MultipartUploader {
 			bytes.set(part, offset);
 			offset += part.byteLength;
 		}
-		this.store.set(upload.key, { bytes, contentType: pending.contentType });
+		this.store.set(upload.key, {
+			bytes,
+			contentType: pending.contentType,
+			etag: await InMemoryStorage.computeEtag(bytes),
+			lastModifiedMs: Date.now(),
+		});
 		this.uploads.delete(upload.uploadId);
 		return { size: bytes.byteLength };
 	};
@@ -121,6 +137,14 @@ export class InMemoryStorage extends Storage implements MultipartUploader {
 		if (!pending || pending.key !== upload.key) throw new Error("Multipart upload not found");
 		return pending;
 	};
+
+	private static async computeEtag(bytes: Uint8Array): Promise<string> {
+		const copy = new Uint8Array(bytes.byteLength);
+		copy.set(bytes);
+		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", copy.buffer));
+		const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+		return `"${hex}"`;
+	}
 
 	private static async toBytes(data: Blob | ReadableStream | ArrayBuffer): Promise<Uint8Array> {
 		if (data instanceof ArrayBuffer) return new Uint8Array(data);

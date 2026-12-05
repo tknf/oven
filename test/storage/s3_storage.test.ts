@@ -402,4 +402,25 @@ describe("S3Storage", () => {
 		).rejects.toThrow(/exceeds the limit/);
 		expect(fetch).not.toHaveBeenCalled();
 	});
+
+	test("get extracts optional size, etag, and lastModifiedMs from response headers", async () => {
+		const fetch = vi.fn<typeof globalThis.fetch>(
+			async () =>
+				new Response("hello", {
+					status: 200,
+					headers: {
+						"content-type": "text/plain",
+						"content-length": "5",
+						etag: '"s3-etag"',
+						"last-modified": "Wed, 01 Jul 2026 12:00:00 GMT",
+					},
+				}),
+		);
+		const storage = buildStorage(fetch);
+
+		const object = await storage.get("key");
+		expect(object?.size).toBe(5);
+		expect(object?.etag).toBe('"s3-etag"');
+		expect(object?.lastModifiedMs).toBe(Date.parse("2026-07-01T12:00:00.000Z"));
+	});
 });

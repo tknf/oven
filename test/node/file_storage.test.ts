@@ -44,6 +44,9 @@ describe("FileStorage", () => {
 		const object = await storage.get("greetings/hello.txt");
 		expect(object).not.toBeNull();
 		expect(object?.contentType).toBe("text/plain");
+		expect(object?.size).toBe(5);
+		expect(object?.etag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+		expect(typeof object?.lastModifiedMs).toBe("number");
 		expect(await readBodyAsText(object?.body as ReadableStream)).toBe("hello");
 	});
 
