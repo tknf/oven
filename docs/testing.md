@@ -150,6 +150,8 @@ import { actingAs } from "@tknf/oven/test";
 const { cookie } = await actingAs(storage, {
   identityKey: "accountId",
   identity: "acc_1",
+  // When the Guard uses `stamp`, pass the matching raw stamp (and optional `stampKey`):
+  // stamp: account.passwordHash,
 });
 const res = await app.request("/protected", { headers: { Cookie: cookie } });
 ```

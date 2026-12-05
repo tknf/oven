@@ -128,6 +128,10 @@ describe("R2Storage", () => {
 		const object = await storage.get("test/array-buffer");
 		expect(object).not.toBeNull();
 		expect(object?.contentType).toBe("application/octet-stream");
+		expect(object?.size).toBe("array-buffer-bytes".length);
+		expect(typeof object?.etag).toBe("string");
+		expect(object?.etag?.length).toBeGreaterThan(0);
+		expect(typeof object?.lastModifiedMs).toBe("number");
 		expect(await new Response(object?.body).text()).toBe("array-buffer-bytes");
 	});
 

@@ -9,10 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `rateLimit`, `normalizeRateLimitKey`, and `RateLimiter#attempt` (`@tknf/oven/security`) for Hono rate-limit middleware with fixed-length SHA-256 composite keys and quota metadata.
+- Added `AtomicFixedWindowCounter` (`@tknf/oven/kv`) and implemented atomic fixed-window increments across `{SQLite,Pg,MySql}DatabaseKeyValueStore` and `InMemoryKeyValueStore`.
 - Added `OAuthFlow` and `OAuthFlowError` (plus `OAuthClient#clientId` and `generateNonce`) under `@tknf/oven/auth` for session-bound OAuth 2.0 / OIDC login flows with PKCE, constant-time single-use `state` consumption, and `hono/jwt` `verifyWithJwks` ID token verification.
 - Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
+- Added `WebhookVerifier` (`@tknf/oven/security`) for HMAC-SHA256 webhook signature verification, secret rotation, timestamp tolerance validation, bounded raw-body reads, and optional `KeyValueStore` replay protection.
+- Added `IdempotencyKeys` (`@tknf/oven/security`) middleware backed by `KeyValueStore` for `Idempotency-Key` response replay, request body-hash mismatch detection (`422`), and in-flight conflict (`409`) handling.
 - Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation.
 - Added optional `waitUntil` / `onDeliveryError` request options to `PasswordReset#request` and `PasswordlessLogin#request` (`@tknf/oven/auth`) for uniform-timing background delivery.
+- Added transactional enqueue (`{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`), pending-job per-name deduplication (`EnqueueOptions#uniqueKey` backed by a composite `(name, unique_key)` unique index on `{sqlite,pg,mysql}JobsTable`, with worker release on permanent failure), and optional `StandardSchemaV1` payload validation (`Job#schema`, `validateJobPayload`, `JobPayloadValidationError`) (`@tknf/oven/jobs`). **Upgrade migration required:** apps using `{sqlite,pg,mysql}JobsTable()` must generate and apply a database migration adding the nullable `unique_key` column and `(name, unique_key)` unique index.
+- Added `storageResponse` and `DEFAULT_SAFE_INLINE_TYPES` (`@tknf/oven/storage`) for safe HTTP file delivery (`X-Content-Type-Options: nosniff`, sanitized `Content-Disposition`, active-content MIME downgrade, `ETag`/`Last-Modified` conditional responses, and `Range`/`If-Range`), along with optional `size`, `etag`, and `lastModifiedMs` metadata on `StorageObject`.
+- Added credential-stamp revocation across `Guard` sessions and `RememberToken` (`Guard#stamp`, `Guard#stampKey`, `Guard#login`, `RememberToken#issue(..., { stamp })`, `RememberToken#consume(..., { expectedStamp })`, plus `stamp`/`stampKey` on `actingAs`) (`@tknf/oven/auth`, `@tknf/oven/test`).
 
 ### Changed
 

@@ -22,10 +22,25 @@
  * `sqlite_database_key_value_store.ts`).
  */
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { bigint, index, pgTable, text } from "drizzle-orm/pg-core";
 import type { AnyPgColumn, PgTable, TableConfig } from "drizzle-orm/pg-core";
+import type { FixedWindowState } from "./fixed_window_state.js";
+import {
+	assertValidWindowSeconds,
+	clampRateLimitCeiling,
+	parseFixedWindowState,
+} from "./fixed_window_state.js";
+import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
+
+/**
+ * Matches serialized `{ count, resetAt }` JSON before casting to `jsonb`,
+ * keeping PostgreSQL from raising an error on corrupt or non-JSON values
+ * (including leading-zero tokens like `01`, which are invalid JSON).
+ */
+const FIXED_WINDOW_JSON_PATTERN =
+	'^\\s*\\{\\s*("count"\\s*:\\s*(0|[1-9][0-9]{0,14})\\s*,\\s*"resetAt"\\s*:\\s*(0|[1-9][0-9]{0,14})|"resetAt"\\s*:\\s*(0|[1-9][0-9]{0,14})\\s*,\\s*"count"\\s*:\\s*(0|[1-9][0-9]{0,14}))\\s*\\}\\s*$';
 
 /**
  * Type of a Drizzle table holding the columns `PgDatabaseKeyValueStore`
@@ -39,7 +54,10 @@ export type PgKeyValueRecordTable = PgTable<TableConfig> & {
 };
 
 /** `KeyValueStore` backed by an injected Drizzle pg-core table (see module doc). */
-export class PgDatabaseKeyValueStore<TQueryResult extends PgQueryResultHKT> extends KeyValueStore {
+export class PgDatabaseKeyValueStore<TQueryResult extends PgQueryResultHKT>
+	extends KeyValueStore
+	implements AtomicFixedWindowCounter
+{
 	constructor(
 		private readonly db: PgDatabase<TQueryResult>,
 		private readonly table: PgKeyValueRecordTable,
@@ -80,6 +98,82 @@ export class PgDatabaseKeyValueStore<TQueryResult extends PgQueryResultHKT> exte
 	/** Deletes `key`. Does not throw if the key does not exist. */
 	async delete(key: string): Promise<void> {
 		await this.db.delete(this.table).where(eq(this.table.key, key));
+	}
+
+	/**
+	 * Atomically checks and increments a fixed-window counter in a single SQL
+	 * `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statement.
+	 */
+	async consumeFixedWindow(
+		key: string,
+		limit: number,
+		windowSeconds: number,
+	): Promise<FixedWindowConsumeResult> {
+		const windowSec = assertValidWindowSeconds(windowSeconds);
+		const nowMs = Date.now();
+		const nowSeconds = Math.floor(nowMs / 1000);
+
+		if (!Number.isFinite(limit) || limit <= 0) {
+			const active = await this.readActiveState(key, nowMs, nowSeconds);
+			return {
+				allowed: false,
+				count: active?.count ?? 0,
+				resetAt: active?.resetAt ?? nowSeconds,
+			};
+		}
+
+		const limitCeiling = clampRateLimitCeiling(limit);
+		const newResetAt = nowSeconds + windowSec;
+		const newExpiresAt = newResetAt * 1000;
+		const initialValue = JSON.stringify({ count: 1, resetAt: newResetAt });
+
+		const rows = await this.db
+			.insert(this.table)
+			.values({ key, value: initialValue, expiresAt: newExpiresAt })
+			.onConflictDoUpdate({
+				target: this.table.key,
+				set: {
+					value: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and ${this.table.value} ~ ${FIXED_WINDOW_JSON_PATTERN} then case when (${this.table.value}::jsonb ->> 'resetAt')::bigint > ${nowSeconds} then '{"count":' || ((${this.table.value}::jsonb ->> 'count')::bigint + 1)::text || ',"resetAt":' || ((${this.table.value}::jsonb ->> 'resetAt')::bigint)::text || '}' else ${initialValue} end else ${initialValue} end`,
+					expiresAt: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and ${this.table.value} ~ ${FIXED_WINDOW_JSON_PATTERN} then case when (${this.table.value}::jsonb ->> 'resetAt')::bigint > ${nowSeconds} then ${this.table.expiresAt} else ${newExpiresAt} end else ${newExpiresAt} end`,
+				},
+				setWhere: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and ${this.table.value} ~ ${FIXED_WINDOW_JSON_PATTERN} then case when (${this.table.value}::jsonb ->> 'resetAt')::bigint > ${nowSeconds} then (${this.table.value}::jsonb ->> 'count')::bigint < ${limitCeiling} else true end else true end`,
+			})
+			.returning({ value: this.table.value });
+
+		const updated = rows[0];
+		if (updated) {
+			const state = parseFixedWindowState(updated.value);
+			return {
+				allowed: true,
+				count: state?.count ?? 1,
+				resetAt: state?.resetAt ?? newResetAt,
+			};
+		}
+
+		const active = await this.readActiveState(key, nowMs, nowSeconds);
+		return {
+			allowed: false,
+			count: active?.count ?? limitCeiling,
+			resetAt: active?.resetAt ?? nowSeconds + 1,
+		};
+	}
+
+	private async readActiveState(
+		key: string,
+		nowMs: number,
+		nowSeconds: number,
+	): Promise<FixedWindowState | null> {
+		const rows = await this.db
+			.select({ value: this.table.value, expiresAt: this.table.expiresAt })
+			.from(this.table)
+			.where(eq(this.table.key, key));
+		const row = rows[0];
+		if (!row) return null;
+		if (row.expiresAt !== null && row.expiresAt <= nowMs) return null;
+
+		const state = parseFixedWindowState(row.value);
+		if (!state || state.resetAt <= nowSeconds) return null;
+		return state;
 	}
 }
 

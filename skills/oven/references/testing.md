@@ -23,7 +23,8 @@ limits, expiry, and provider error types require binding integration tests.
 For `Guard` request authentication, use a real Hono app with an environment that
 has the subject variable but no session. Supply the verifier callback explicitly;
 cover nullish results, propagated errors, sequential and overlapping requests,
-exact excluded paths, and no-store. `actingAs` applies to session authentication;
+exact excluded paths, and no-store. `actingAs` applies to session authentication
+(pass `stamp` and optional `stampKey` when targeting a `Guard` with `stamp`);
 it does not authenticate a request-mode guard. Test an independent `SessionAccessor`
 plus `Csrf` for browser forms, and keep mixed/incomplete mode type checks alongside
 runtime configuration tests.
