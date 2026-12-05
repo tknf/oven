@@ -511,26 +511,29 @@ describe("IdempotencyKeys", () => {
 			return c.json({ winner: calls }, 200);
 		});
 
-		const [p1, p2, p3] = [
-			app.request("/race", {
-				method: "POST",
-				headers: { "Idempotency-Key": "burst-1" },
-				body: "same",
-			}),
-			app.request("/race", {
-				method: "POST",
-				headers: { "Idempotency-Key": "burst-1" },
-				body: "same",
-			}),
-			app.request("/race", {
-				method: "POST",
-				headers: { "Idempotency-Key": "burst-1" },
-				body: "different",
-			}),
-		];
+		const reqA = app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "same",
+		});
+		const reqB = app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "same",
+		});
 		await req1Started.promise;
-		const [syncDup, syncMismatch] = await Promise.all([p2, p3]);
-		expect(syncDup.status).toBe(409);
+		const firstFinished = await Promise.race([
+			Promise.resolve(reqA).then((res) => ({ active: reqB, dup: res })),
+			Promise.resolve(reqB).then((res) => ({ active: reqA, dup: res })),
+		]);
+		expect(firstFinished.dup.status).toBe(409);
+		expect(calls).toBe(1);
+
+		const syncMismatch = await app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "different",
+		});
 		expect(syncMismatch.status).toBe(422);
 		expect(calls).toBe(1);
 
@@ -545,7 +548,7 @@ describe("IdempotencyKeys", () => {
 
 		// Stale request 1 finishes BEFORE request 2 finishes; must NOT clobber request 2's active lock.
 		req1Gate.resolve();
-		await p1;
+		await firstFinished.active;
 
 		const duringReq2 = await app.request("/race", {
 			method: "POST",
