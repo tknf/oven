@@ -105,6 +105,16 @@ const DEFAULT_PURPOSE = "oven:passwordless_login";
 const DEFAULT_EXPIRES_IN_SECONDS = 900;
 
 /**
+ * Options for `PasswordlessLogin#request`. Passing `waitUntil` offloads user lookup,
+ * token generation, and email delivery onto the runtime's background task queue so
+ * responses return immediately with uniform timing regardless of whether the email exists.
+ */
+export type PasswordlessLoginRequestOptions = {
+	waitUntil?: (promise: Promise<void>) => void;
+	onDeliveryError?: (error: unknown) => void;
+};
+
+/**
  * Runs the passwordless (magic-link) login flow. `request`/`verify`/`login`
  * are declared as arrow-function class fields because they may be passed by
  * reference from handlers.
@@ -125,20 +135,39 @@ export class PasswordlessLogin<TUser> {
 	/**
 	 * Sends a login email to `email`. If the target does not exist, does
 	 * nothing and `return`s (enumeration prevention; indistinguishable from a
-	 * success case by the caller). Since whether `deliver` is called can still
-	 * cause a difference in response time, it is recommended to enqueue email
-	 * sending to a background job such as `DeliverMailJob` so the handler's own
-	 * response always returns at the same timing.
+	 * success case by the caller). When `requestOptions.waitUntil` is supplied,
+	 * runs lookup, token generation, and `deliver` in the background (or enqueue
+	 * inside `deliver` to `DeliverMailJob`) so the handler's response timing does
+	 * not vary with account existence.
 	 */
-	readonly request = async (email: string): Promise<void> => {
-		const user = await this.options.findByEmail(email);
-		if (!user) return;
+	readonly request = async (
+		email: string,
+		requestOptions?: PasswordlessLoginRequestOptions,
+	): Promise<void> => {
+		const execute = async (): Promise<void> => {
+			const user = await this.options.findByEmail(email);
+			if (!user) {
+				await this.dataToken.generate("__missing__", "__missing__");
+				return;
+			}
 
-		const token = await this.dataToken.generate(
-			this.options.identityOf(user),
-			this.options.fingerprintOf(user),
-		);
-		await this.options.deliver(user, this.options.loginUrl(token));
+			const token = await this.dataToken.generate(
+				this.options.identityOf(user),
+				this.options.fingerprintOf(user),
+			);
+			await this.options.deliver(user, this.options.loginUrl(token));
+		};
+
+		if (requestOptions?.waitUntil) {
+			requestOptions.waitUntil(
+				execute().catch((error: unknown) => {
+					requestOptions.onDeliveryError?.(error);
+				}),
+			);
+			return;
+		}
+
+		await execute();
 	};
 
 	/**

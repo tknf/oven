@@ -1321,6 +1321,46 @@ describe("AdminPanel resource CRUD list: sorting and numbered pagination", () =>
 		expect(body).toContain(`<input type="hidden" name="o" value="-${NAME_COLUMN_INDEX}"`);
 		expect(body).toContain('<input type="hidden" name="status" value="active"');
 	});
+
+	test("single-column sort uses primary key descending as a deterministic tiebreaker across pages and CSV export", async () => {
+		for (let i = 1; i <= 25; i += 1) {
+			const id = `pub-${String(i).padStart(2, "0")}`;
+			await insertPublisher(ctx.db, {
+				id,
+				name: "Same Press",
+				contactEmail: `${id}@example.com`,
+			});
+		}
+
+		const resource = new PublisherResource(new PublisherModel(ctx.db));
+		const app = new Hono();
+		app.route("/admin", new AdminPanel({ authorize: () => true, resources: [resource] }));
+
+		const page0Html = await (
+			await app.request(`/admin/resources/publishers?o=${NAME_COLUMN_INDEX}&p=0`)
+		).text();
+		const page1Html = await (
+			await app.request(`/admin/resources/publishers?o=${NAME_COLUMN_INDEX}&p=1`)
+		).text();
+		const extractEmails = (html: string): string[] =>
+			Array.from(html.matchAll(/pub-(\d{2})@example\.com/g), (match) => `pub-${match[1]}`);
+
+		const page0Ids = extractEmails(page0Html);
+		const page1Ids = extractEmails(page1Html);
+		expect(page0Ids).toHaveLength(20);
+		expect(page1Ids).toHaveLength(5);
+
+		const combined = [...page0Ids, ...page1Ids];
+		expect(new Set(combined).size).toBe(25);
+		expect(page0Ids[0]).toBe("pub-25");
+		expect(page1Ids[page1Ids.length - 1]).toBe("pub-01");
+
+		const csv = await (
+			await app.request(`/admin/resources/publishers/export.csv?o=${NAME_COLUMN_INDEX}`)
+		).text();
+		const csvIds = extractEmails(csv);
+		expect(csvIds).toEqual(combined);
+	});
 });
 
 describe("AdminPanel resource CRUD list: CSV export", () => {
@@ -2105,6 +2145,24 @@ describe("AdminPanel resource CRUD inline relations (submission: create/update/d
 			expect(res.status).toBe(303);
 			const [book] = await ctx.db.select().from(schema.books).where(eq(schema.books.id, "book-1"));
 			expect(book).toMatchObject({ title: "Moved?", publisherId: "pub-1" });
+		});
+
+		test("clamps oversized __total inline submissions to 1,000 rows without hanging", async () => {
+			const app = buildApp(
+				new PublisherResourceWithInlines(new PublisherModel(ctx.db), new BookModel(ctx.db)),
+			);
+
+			const res = await post(app, "/admin/resources/publishers", [
+				["name", ""],
+				["contactEmail", "tknf@example.com"],
+				["status", "active"],
+				["books-__total", "1000000000"],
+				["books-0-title", "First Book"],
+			]);
+
+			expect(res.status).toBe(422);
+			const html = await res.text();
+			expect(html).toContain('<input type="hidden" name="books-__total" value="1000"');
 		});
 	});
 });

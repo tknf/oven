@@ -35,7 +35,12 @@ import type { FormError } from "./form.js";
 export type UploadedFileConstraints = {
 	/** The maximum allowed byte count. */
 	maxSizeBytes?: number;
-	/** Allowed MIME types. Accepts either an exact match (case-insensitive) or a `"image/*"`-style wildcard. */
+	/**
+	 * Allowed MIME types. Accepts either an exact match (case-insensitive) or a
+	 * `"image/*"`-style wildcard. Wildcard patterns exclude `"image/svg+xml"` by
+	 * default because inline SVG can carry scripts; pass `"image/svg+xml"` explicitly
+	 * to opt in.
+	 */
 	allowedMimeTypes?: string[];
 };
 
@@ -53,10 +58,16 @@ export type UploadedFileValidationFailure =
 /** The result of `validateUploadedFile`. */
 export type UploadedFileValidation = { ok: true; file: File } | UploadedFileValidationFailure;
 
+/** Active-content MIME types rejected under wildcard patterns like `"image/*"` unless explicitly listed. */
+const WILDCARD_EXCLUDED_MIME_TYPES = new Set(["image/svg+xml"]);
+
 /** Whether `mimeType` (already lowercased) matches `pattern` (either a `"image/*"`-style wildcard or an exact match). */
 const matchesMimePattern = (mimeType: string, pattern: string): boolean => {
 	const lowerPattern = pattern.toLowerCase();
-	if (lowerPattern.endsWith("/*")) return mimeType.startsWith(lowerPattern.slice(0, -1));
+	if (lowerPattern.endsWith("/*")) {
+		if (WILDCARD_EXCLUDED_MIME_TYPES.has(mimeType)) return false;
+		return mimeType.startsWith(lowerPattern.slice(0, -1));
+	}
 	return mimeType === lowerPattern;
 };
 
@@ -66,7 +77,7 @@ const matchesMimePattern = (mimeType: string, pattern: string): boolean => {
  * - `too-large` if `constraints.maxSizeBytes` is given and `file.size` exceeds it.
  * - `unsupported-type` if `constraints.allowedMimeTypes` is given and
  *   `file.type` (lowercased) matches none of the entries (`"image/*"`-style
- *   entries match by prefix, others by exact match).
+ *   entries match by prefix excluding `"image/svg+xml"`; others match exactly).
  * - When `constraints` is omitted (or each axis is), only the File type check runs.
  *
  * **Note**: `file.type` is a client-declared value the browser guesses from

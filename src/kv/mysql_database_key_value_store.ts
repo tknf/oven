@@ -12,7 +12,7 @@
  * `mysql_database_session_storage.ts`) and `table` are constructor-injected.
  * The column contract `table` must satisfy (`MySqlKeyValueRecordTable`):
  * - `key` (TEXT/VARCHAR NOT NULL, expected PRIMARY KEY)
- * - `value` (TEXT NOT NULL)
+ * - `value` (LONGTEXT/TEXT NOT NULL)
  * - `expiresAt` (numeric `bigint` column holding epoch ms; nullable):
  *   `null` means "never expires"
  *
@@ -23,8 +23,8 @@
  * `SQLiteDatabaseKeyValueStore` (see the module JSDoc in
  * `sqlite_database_key_value_store.ts`).
  */
-import { eq } from "drizzle-orm";
-import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { and, eq, lte } from "drizzle-orm";
+import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -68,8 +68,11 @@ export class MySqlDatabaseKeyValueStore<
 		const row = rows[0];
 		if (!row) return null;
 
-		if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
-			await this.db.delete(this.table).where(eq(this.table.key, key));
+		const now = Date.now();
+		if (row.expiresAt !== null && row.expiresAt <= now) {
+			await this.db
+				.delete(this.table)
+				.where(and(eq(this.table.key, key), lte(this.table.expiresAt, now)));
 			return null;
 		}
 
@@ -103,7 +106,7 @@ export const mysqlKeyValueTable = (tableName = "kv_entries") =>
 		tableName,
 		{
 			key: varchar("key", { length: 255 }).primaryKey(),
-			value: text("value").notNull(),
+			value: longtext("value").notNull(),
 			expiresAt: bigint("expires_at", { mode: "number" }),
 		},
 		(t) => [

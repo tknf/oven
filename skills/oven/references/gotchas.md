@@ -1,12 +1,29 @@
 # Gotchas and security defaults
 
 - **`secure` cookie attribute is OFF by default** (session cookie, remember
-  token). Set `secure: true` explicitly in production via the cookie options.
+  token). Set `secure: true` explicitly in production via the cookie options,
+  and prefer a `__Host-` prefix when untrusted subdomains share the apex
+  domain.
+- **Rotate CSRF secrets alongside `session.regenerate()` (`Csrf#rotate`).**
+  `AdminPanel` logins/TOTP completion and `Guard` remember-token login rotate
+  any session-bound CSRF secret automatically; custom login handlers should
+  call `csrf.rotate(c)` after authentication.
+- **`RememberToken` supports per-identity revocation (`forgetAll`) and
+  credential binding (`fingerprint`).** Pair `rotationGraceSeconds` (default
+  10s) for concurrent requests with `forgetAll(identity)` or a hashed
+  `fingerprint` callback when password changes or global logouts must revoke
+  outstanding remember cookies.
+- **`CacheControl#use` downgrades shared caching on `Set-Cookie`.** Register
+  it outside `SessionAccessor#register` so responses carrying `Set-Cookie`
+  receive `private` `Cache-Control` and suppress non-private
+  `CDN-Cache-Control`.
 - **`storage.destroy(session)` always wins over `SessionAccessor`'s auto-commit.**
   `destroy` marks the `Session` instance destroyed (`session.isDestroyed`), so a
   `set`/`flash` made on that same instance earlier or later in the request (e.g.
   a "logged out" flash before destroying) does not get auto-committed and
-  re-append a reviving `Set-Cookie` after the `Max-Age=0` destroy cookie.
+  re-append a reviving `Set-Cookie` after the `Max-Age=0` destroy cookie. Existing
+  DB/in-memory session rows are updated conditionally rather than upserted, so a
+  concurrent request cannot resurrect a destroyed session row after logout.
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
@@ -29,6 +46,15 @@
   statement. Prefer a full password-hash fingerprint and ensure custom hashing
   uses fresh salts so it changes even for the same password. Changing an existing
   fingerprint expression invalidates outstanding links; reissue them.
+- **`MySqlModel#upsert` fires on any UNIQUE constraint; `target` only guides
+  the post-write re-`SELECT`.** When `conflict.target` is omitted,
+  `MySqlModel#upsert` checks the primary key first and falls back to declared
+  UNIQUE columns, constraints, and indexes on the Drizzle table. Pass
+  `conflict.target` when conflicting on an undeclared UNIQUE index.
+- **`MySqlModel#createMany` issues one multi-row `INSERT`** and reads back
+  rows via `retrieveMany` in input order (chunked by `maxInValues`); the
+  read-back remains non-atomic without `with(tx)` because MySQL lacks
+  `RETURNING`.
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `CookieSessionStorage`, ...). Weak/short secrets only emit a `console.warn`,
   never throw — do not rely on the runtime to catch it.
@@ -67,7 +93,9 @@
   The older `widget: "input"` + `type: "file"` spelling still works.
 - **`validateUploadedFiles` (`@tknf/oven/form`) shares one
   `UploadedFileConstraints` across every file in a `multiple: true` field** —
-  there's no per-file override. Convert a failure with
+  there's no per-file override. Wildcard MIME entries such as `"image/*"`
+  exclude `"image/svg+xml"` by default (list `"image/svg+xml"` explicitly to
+  opt in). Convert a failure with
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
@@ -100,8 +128,8 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   `rateLimiter`** — a `RateLimiter` (`@tknf/oven/security`), applied to
   `POST /login` before `auth.authenticate` runs (5 attempts per submitted
   username per 5 minutes, key `` `admin-login:${normalizeAdminUsername(username)}` ``
-  — see `normalize_username.ts` — so case/whitespace variants of one username
-  share one budget instead of each getting their own); a rejected
+  or `` `admin-login:sha256:<digest>` `` when the normalized/encoded username
+  exceeds 128 chars, keeping keys bounded across KV/SQL/file stores); a rejected
   attempt re-renders the login screen with a generic message and `429`
   without calling `authenticate` at all, and a successful login resets the
   counter. Only meaningful when login is wired (`auth`/`accounts`); when it
@@ -306,8 +334,8 @@ code)` (verifies against the pending secret, only then sets
 - **`AdminPanel`'s list screen is numbered pagination + single-column sort**,
   built on `AdminModel#listPage` (not `Model#paginate`) — `?o=<i>`/`?o=-<i>`
   sorts the `i`-th display column (`AdminResource#columns()`'s order)
-  ascending/descending, falling back to primary key descending when absent or
-  out of range; `?p=<n>` selects the 0-based page. Clicking a column header or
+  ascending/descending with a primary-key descending tiebreaker (falling back
+  to primary key descending when absent or out of range); `?p=<n>` selects the 0-based page. Clicking a column header or
   a filter link resets to page 0; only the paginator's own page links keep the
   current sort/search/filters. Both the resource list and the accounts-user
   list render this pagination with `OffsetPaginationView`
@@ -330,7 +358,7 @@ code)` (verifies against the pending secret, only then sets
   no "add another row" JS. Row `i`'s fields use the name prefix
   `${key}-${i}`; an existing row additionally carries hidden
   `${key}-${i}-__pk` and a `${key}-${i}-__delete` checkbox, and the group
-  carries a hidden `${key}-__total`. Submitting the parent form validates
+  carries a hidden `${key}-__total` (clamped at 1,000 rows). Submitting the parent form validates
   the parent and every row first (re-rendering `422` with nothing written
   if any of them fails), then creates/updates/deletes each row via
   `inline.model` — a checked `__delete` on a row with `__pk` deletes it, a
@@ -357,19 +385,31 @@ code)` (verifies against the pending secret, only then sets
   reconnecting) is never redelivered. `onDisconnect`/`onReconnect` are
   observability-only hooks (logging/metrics); there's nothing to act on beyond
   that since the adapter retries on its own.
-- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..` or path
-  separators) at the application boundary.
+- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..`, path
+  separators, or `FileStorage`'s reserved `.oven-meta.json` suffix) at the
+  application boundary; `UpstashRedisStore` rejects `"."`/`".."` and
+  `FileStorage` checks symlinks on `get`/`put`/`delete`.
 - **The remote adapters below auto-switch `put` to a multi-request upload
-  above 100 MiB, but the protocol and streaming story differ per backend.**
+  above 100 MiB, but the threshold, protocol, and streaming story differ per
+  backend.**
   `S3Storage` buffers a `ReadableStream` fully first (SigV4 needs the whole
   body); configure `maxBytes` to reject and cancel a stream as soon as its
   running byte count crosses the cap, before signing or sending. This limits
-  accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above the threshold.
-  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above the threshold to
-  a resumable upload, but a `ReadableStream` always stays on the simple
-  upload regardless of size. `R2Storage` (`@tknf/oven/cloudflare`)
-  multiparts all three body types above the threshold, including a
-  `ReadableStream` (chunked on the fly, no full buffering).
+  accepted bytes, not producer allocations or buffering/signing copies. It then
+  multiparts a `Blob`/`ArrayBuffer` above 100 MiB.
+  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above 100 MiB to a
+  resumable upload, while a `ReadableStream` always stays on the simple upload
+  (with `duplex: "half"` for Node streaming, optional `maxBytes` byte capping
+  on the stream, and optional `timeoutMs`). `R2Storage`
+  (`@tknf/oven/cloudflare`) passes `Blob`/`File`/`ArrayBuffer` directly to
+  `bucket.put` up to 100 MiB and slices into 100 MiB multipart parts above
+  100 MiB — pass `File`/`Blob` directly rather than calling `.stream()`.
+  Known-length `ReadableStream`s (`Request`/`Response` bodies with
+  `Content-Length`, `FixedLengthStream`) pass straight to `bucket.put` without
+  buffering (up to ~5 GiB single-put limit; use `MultipartUploader` above that);
+  unknown-length streams fall back to O(n) 5 MiB chunking (holding at most one
+  full part in memory at a time) and switch to Multipart Upload above 5 MiB (up
+  to ~48.8 GiB across 10,000 parts).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
   (HTTP other than 404, or transport errors) warn without sensitive request
   details, preserving the original upload error. Monitor warnings and configure
@@ -417,7 +457,8 @@ code)` (verifies against the pending secret, only then sets
   `DatasourceValidationError` (distinct from `DatasourceError`, which covers
   non-2xx transport failures, and `DatasourceParseError`, for a 2xx response
   whose body isn't valid JSON). `RestDatasource#retrieve` returns `undefined`
-  only on `404`; other non-2xx statuses still throw. `DatasourceError#body`/
+  only on `404`; other non-2xx statuses still throw, and
+  `retrieve`/`update`/`delete` reject literal `"."` and `".."` IDs. `DatasourceError#body`/
   `DatasourceParseError#body` are truncated to 8192 characters — may still
   contain sensitive upstream data, so avoid forwarding them verbatim to logs.
 - **`Datasource` is the constraint layer, not just an escape hatch.** Beyond

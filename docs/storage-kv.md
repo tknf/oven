@@ -148,8 +148,9 @@ const url = await signer.presignGet("reports/2026-07.pdf", 300); // expires in 5
 ```
 
 **Uploading large objects in one `put` call** — the remote adapters below switch to a
-multi-request upload API once a `put` body crosses 100 MiB, but the protocol
-and the streaming story differ per backend, so pick the adapter with your
+multi-request upload API once a `put` body crosses a threshold (100 MiB for
+known-size bodies, or 5 MiB for unknown-length streams on `R2Storage`), and the
+protocol and streaming story differ per backend, so pick the adapter with your
 upload shape in mind:
 
 - **`S3Storage`** buffers a `ReadableStream` fully into memory first (SigV4
@@ -173,13 +174,24 @@ upload shape in mind:
   the returned session URI, canceling the session on failure — mirroring
   `S3Storage`'s `AbortMultipartUpload` on failure). A `ReadableStream` always
   stays on the simple `uploadType=media` upload, passed through to `fetch`
-  unbuffered, regardless of size — this is the one adapter where a stream
-  never triggers the large-object path.
-- **`R2Storage`** (under `@tknf/oven/cloudflare`) switches to R2's Multipart
-  Upload API above 100 MiB for all three body types, including a
-  `ReadableStream`, which is read in 100 MiB parts (holding up to two parts
-  in memory to choose between a single put and a multipart upload) rather
-  than buffered whole the way `S3Storage` does.
+  unbuffered with `duplex: "half"` for Node compatibility, regardless of size
+  — this is the one adapter where a stream never triggers the large-object
+  path. Configure `maxBytes` to bound upload byte size (failing streams
+  on the fly without full buffering) and `timeoutMs` for HTTP timeouts.
+- **`R2Storage`** (under `@tknf/oven/cloudflare`) handles each body type by how
+  much size information is available:
+  - **`Blob`/`File`/`ArrayBuffer`:** pass `File`/`Blob` directly rather than
+    calling `.stream()`. Known-size bodies go straight to `bucket.put` up to
+    100 MiB and slice into 100 MiB Multipart Upload parts above 100 MiB without
+    stream buffering.
+  - **Known-length `ReadableStream`** (`Request`/`Response` body with
+    `Content-Length`, or the readable half of a `FixedLengthStream`): passed
+    straight to `bucket.put` without JavaScript buffering (up to R2's ~5 GiB
+    single-put limit; use `MultipartUploader` for larger known-length streams).
+  - **Unknown-length `ReadableStream`:** falls back to O(n) chunking in 5 MiB
+    parts (holding at most one full part in memory at a time), using a single
+    `bucket.put` up to 5 MiB and R2's Multipart Upload API above 5 MiB (up to
+    ~48.8 GiB across R2's 10,000-part limit).
 
 None of this changes the call site — `storage.put(key, data, contentType)`
 looks the same either way.
@@ -320,20 +332,29 @@ const report = await cache.remember(
   Neither abstraction rejects `..` or path separators in a key by default.
   `S3Storage`/`S3UrlSigner`/`GcsUrlSigner` reject `..` path segments
   internally (to stop bucket-prefix traversal through their signing/URL
-  logic), `FileStorage` rejects keys that resolve outside its root, and
-  `FileKeyValueStore` encodes keys before using them as file names. These are
-  backend-specific safety nets, not a substitute for validating input at the
-  application boundary — apply the same discipline to every `KeyValueStore`
-  key.
+  logic), `UpstashRedisStore` rejects `"."` and `".."` keys, `FileStorage`
+  rejects keys that resolve outside its root (including symlinks) or end with
+  the `.oven-meta.json` sidecar suffix, and `FileKeyValueStore` encodes keys
+  before using them as file names. These are backend-specific safety nets, not
+  a substitute for validating input at the application boundary — apply the same
+  discipline to every `KeyValueStore` key.
 - **`Cache` values must be JSON-serializable, and `null`/`undefined` can't
   be cached.** `put` throws if `JSON.stringify` would produce `undefined`.
   `remember`'s `compute` returning `null`/`undefined` is not stored — the
   value is handed back as-is and recomputed on the next call.
 - **Don't toggle stale-while-revalidate on and off for the same cache key.**
   Enabling `options` changes the stored shape to an envelope
-  (`{ value, freshUntil }`); a plain JSON value read back under SWR mode is
-  treated as a miss and overwritten, and once a key is in envelope format
-  it stays there.
+  (`{ value, freshUntil, staleUntil? }`); a plain JSON value read back under
+  SWR mode is treated as a miss and overwritten, and once a key is in envelope
+  format it stays there. Stale values are bounded by a hard `staleUntil`
+  deadline (`ttlSeconds + staleWhileRevalidateSeconds`), even when
+  revalidation fails repeatedly, while `Cache#get` treats corrupt JSON as a
+  cache miss (`null`).
+- **`CacheControl#use` downgrades shared directives when `Set-Cookie` is present.**
+  Any `public` or `s-maxage` directive is rewritten to `private` and non-private
+  `CDN-Cache-Control` headers are suppressed when `Set-Cookie` appears on the
+  response. Register `cacheControl.use` outside cookie-setting middleware such as
+  `SessionAccessor#register` so it observes `Set-Cookie` after `next()`.
 - **`FeatureFlags#enabled` is fail-closed** — any stored value other than
   `"1"` (unset, `"0"`, or anything unexpected) reads as disabled. If the
   underlying store throws, that error propagates to the caller rather than

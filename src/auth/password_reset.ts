@@ -71,6 +71,16 @@ const DEFAULT_PURPOSE = "oven:password_reset";
 const DEFAULT_EXPIRES_IN_SECONDS = 900;
 
 /**
+ * Options for `PasswordReset#request`. Passing `waitUntil` offloads user lookup,
+ * token generation, and email delivery onto the runtime's background task queue so
+ * responses return immediately with uniform timing regardless of whether the email exists.
+ */
+export type PasswordResetRequestOptions = {
+	waitUntil?: (promise: Promise<void>) => void;
+	onDeliveryError?: (error: unknown) => void;
+};
+
+/**
  * Runs the password reset flow. `request`/`verify`/`reset` are declared as
  * arrow-function class fields because they may be passed by reference from
  * handlers.
@@ -91,17 +101,38 @@ export class PasswordReset<TUser> {
 	/**
 	 * Sends a reset email to `email`. If the target does not exist, does
 	 * nothing and `return`s (enumeration prevention; indistinguishable from a
-	 * success case by the caller).
+	 * success case by the caller). When `requestOptions.waitUntil` is supplied,
+	 * runs lookup, token generation, and `deliver` in the background for uniform
+	 * response timing.
 	 */
-	readonly request = async (email: string): Promise<void> => {
-		const user = await this.options.findByEmail(email);
-		if (!user) return;
+	readonly request = async (
+		email: string,
+		requestOptions?: PasswordResetRequestOptions,
+	): Promise<void> => {
+		const execute = async (): Promise<void> => {
+			const user = await this.options.findByEmail(email);
+			if (!user) {
+				await this.dataToken.generate("__missing__", "__missing__");
+				return;
+			}
 
-		const token = await this.dataToken.generate(
-			this.options.identityOf(user),
-			this.options.fingerprintOf(user),
-		);
-		await this.options.deliver(user, this.options.resetUrl(token));
+			const token = await this.dataToken.generate(
+				this.options.identityOf(user),
+				this.options.fingerprintOf(user),
+			);
+			await this.options.deliver(user, this.options.resetUrl(token));
+		};
+
+		if (requestOptions?.waitUntil) {
+			requestOptions.waitUntil(
+				execute().catch((error: unknown) => {
+					requestOptions.onDeliveryError?.(error);
+				}),
+			);
+			return;
+		}
+
+		await execute();
 	};
 
 	/** Captures the exact verified fingerprint before asynchronous hashing or a concurrent update. */

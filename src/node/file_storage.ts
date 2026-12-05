@@ -13,6 +13,9 @@ import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { Storage, type StorageObject } from "../storage/storage.js";
 
+/** Reserved sidecar suffix for storing contentType alongside an object file. */
+const META_SUFFIX = ".oven-meta.json";
+
 /** Shape of the metadata stored in the sidecar file. */
 type Meta = { contentType: string | null };
 
@@ -47,6 +50,7 @@ export class FileStorage extends Storage {
 
 	async get(key: string): Promise<StorageObject | null> {
 		const path = this.resolveKeyPath(key);
+		await this.assertRealPathWithinRoot(path);
 		if (!existsSync(path)) return null;
 
 		const contentType = await this.readContentType(path);
@@ -61,25 +65,40 @@ export class FileStorage extends Storage {
 		await rm(this.metaPath(path), { force: true });
 	}
 
-	/** Reads back the contentType from the sidecar file. Returns `null` if it does not exist. */
+	/** Reads back the contentType from the sidecar file. Returns `null` if missing or malformed. */
 	private async readContentType(path: string): Promise<string | null> {
 		const metaPath = this.metaPath(path);
 		if (!existsSync(metaPath)) return null;
 
-		const raw = await readFile(metaPath, "utf-8");
-		const parsed = JSON.parse(raw) as Meta;
-		return parsed.contentType;
+		try {
+			const raw = await readFile(metaPath, "utf-8");
+			const parsed: unknown = JSON.parse(raw);
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				"contentType" in parsed &&
+				(typeof parsed.contentType === "string" || parsed.contentType === null)
+			) {
+				return parsed.contentType;
+			}
+			return null;
+		} catch {
+			return null;
+		}
 	}
 
 	private metaPath(path: string): string {
-		return `${path}.oven-meta.json`;
+		return `${path}${META_SUFFIX}`;
 	}
 
-	/** Resolves a key to an absolute path under root. Throws a clear error for keys that point outside root. */
+	/** Resolves a key to an absolute path under root. Throws for escapes or reserved metadata suffixes. */
 	private resolveKeyPath(key: string): string {
 		const resolved = resolve(join(this.root, key));
 		if (resolved !== this.root && !resolved.startsWith(this.root + sep)) {
 			throw new Error(`FileStorage: key "${key}" points outside the root directory`);
+		}
+		if (resolved.endsWith(META_SUFFIX)) {
+			throw new Error(`FileStorage: key "${key}" cannot end with reserved suffix "${META_SUFFIX}"`);
 		}
 		return resolved;
 	}
@@ -87,16 +106,15 @@ export class FileStorage extends Storage {
 	/**
 	 * `resolveKeyPath` only performs lexical path resolution, so an existing
 	 * symlink under root (e.g. `root/foo -> /etc`) could be used to actually
-	 * read or write outside root. Here, the deepest existing ancestor
-	 * directory of `path` is resolved with `realpath` and verified to be
-	 * under root's real path (a minimal safeguard specific to `FileStorage`'s
-	 * dev-server use case).
+	 * read or write outside root. Here, `path` or its deepest existing ancestor
+	 * is resolved with `realpath` and verified to be under root's real path
+	 * (a minimal safeguard specific to `FileStorage`'s dev-server use case).
 	 */
 	private async assertRealPathWithinRoot(path: string): Promise<void> {
-		const ancestor = FileStorage.nearestExistingAncestor(dirname(path));
-		const [realAncestor, realRoot] = await Promise.all([realpath(ancestor), realpath(this.root)]);
+		const target = FileStorage.nearestExistingAncestor(path);
+		const [realTarget, realRoot] = await Promise.all([realpath(target), realpath(this.root)]);
 
-		if (realAncestor !== realRoot && !realAncestor.startsWith(realRoot + sep)) {
+		if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
 			throw new Error(
 				`FileStorage: the parent directory of key "${path}" points outside the root directory via a symlink`,
 			);

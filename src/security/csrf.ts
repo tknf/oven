@@ -39,6 +39,7 @@ import { cloneRawRequest } from "hono/request";
 import { decodeBase64Url, encodeBase64Url } from "../support/base64url.js";
 import { constantTimeEqual } from "../support/constant_time.js";
 import type { Session } from "../session/session.js";
+import { CSRF_SESSION_SECRET_KEY, generateCsrfSecret, rotateCsrfSecret } from "./csrf_secret.js";
 
 /** An origin x path pair that is exempted from CSRF checks, for legitimate cross-site form posts (e.g. Apple OAuth callbacks). */
 export type CsrfExceptionPath = { origin: string; path: string };
@@ -55,9 +56,6 @@ export type CsrfOptions<E extends Env> = {
 	maxFormBodyBytes?: number;
 };
 
-const SESSION_SECRET_KEY = "csrfSecret";
-const SECRET_LENGTH_BYTES = 32;
-
 /** Form field name that carries the CSRF token in a form submission. */
 export const CSRF_FORM_FIELD_NAME = "csrf_token";
 /** Header name that carries the CSRF token on non-form requests (e.g. `fetch`). */
@@ -70,7 +68,7 @@ const FORM_CONTENT_TYPE_RE = /^\b(application\/x-www-form-urlencoded|multipart\/
 
 /** Retrieves the CSRF secret held by the session, generating and storing (marking dirty) one if absent. */
 const ensureSecret = (session: Session): Uint8Array => {
-	const stored = session.get(SESSION_SECRET_KEY);
+	const stored = session.get(CSRF_SESSION_SECRET_KEY);
 	if (typeof stored === "string") {
 		try {
 			return decodeBase64Url(stored);
@@ -79,8 +77,8 @@ const ensureSecret = (session: Session): Uint8Array => {
 		}
 	}
 
-	const secret = crypto.getRandomValues(new Uint8Array(SECRET_LENGTH_BYTES));
-	session.set(SESSION_SECRET_KEY, encodeBase64Url(secret));
+	const secret = generateCsrfSecret();
+	session.set(CSRF_SESSION_SECRET_KEY, encodeBase64Url(secret));
 	return secret;
 };
 
@@ -184,6 +182,14 @@ export class Csrf<E extends Env> {
 
 	/** An arrow-function class field so it can be passed by reference from handlers/views (Form/Layout). */
 	readonly csrfToken = (c: Context<E>): string => maskToken(ensureSecret(this.useSession(c)));
+
+	/**
+	 * Replaces the session's stored CSRF secret and returns a fresh masked token
+	 * bound to that new secret. Call on authentication or privilege transitions
+	 * (such as login) alongside `session.regenerate()`, and prefer a `__Host-`
+	 * prefix on session cookies so sibling subdomains cannot fixate cookies.
+	 */
+	readonly rotate = (c: Context<E>): string => maskToken(rotateCsrfSecret(this.useSession(c)));
 
 	/** An arrow-function class field so it can be passed by reference, e.g. `app.use(csrf.verify)`. */
 	readonly verify: MiddlewareHandler<E> = createMiddleware<E>(async (c, next) => {

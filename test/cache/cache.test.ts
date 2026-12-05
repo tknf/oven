@@ -197,9 +197,14 @@ describe("Cache", () => {
 
 			const raw = await store.get("cache:key");
 			expect(raw).not.toBeNull();
-			const envelope = JSON.parse(raw ?? "{}") as { value: string; freshUntil: number };
+			const envelope = JSON.parse(raw ?? "{}") as {
+				value: string;
+				freshUntil: number;
+				staleUntil: number;
+			};
 			expect(envelope.value).toBe("initial");
-			expect(envelope.freshUntil).toBe(Date.now() + 30_000);
+			expect(envelope.staleUntil).toBe(Date.now() + 30_000 - 1);
+			expect(envelope.freshUntil).toBe(envelope.staleUntil);
 
 			resolveCompute?.("revalidated");
 			await expect(pending).resolves.toBe("revalidated");
@@ -269,6 +274,68 @@ describe("Cache", () => {
 
 			expect(result).toBe("computed");
 			await expect(store.get("cache:key")).resolves.toBe(JSON.stringify("computed"));
+		});
+
+		test("get returns null when the stored JSON is corrupt", async () => {
+			const store = new InMemoryKeyValueStore();
+			const cache = new Cache(store);
+			await store.set("cache:broken", "{not valid json");
+
+			await expect(cache.get("broken")).resolves.toBeNull();
+		});
+
+		test("inline stale revalidation without waitUntil returns the stale value when compute throws", async () => {
+			const cache = new Cache(new InMemoryKeyValueStore());
+			await cache.remember("key", 60, async () => "initial", { staleWhileRevalidateSeconds: 30 });
+
+			vi.advanceTimersByTime(60_000 + 1);
+
+			const result = await cache.remember(
+				"key",
+				60,
+				async () => {
+					throw new Error("upstream down");
+				},
+				{ staleWhileRevalidateSeconds: 30 },
+			);
+			expect(result).toBe("initial");
+		});
+
+		test("repeatedly failing stale hits do not extend staleUntil or physical TTL past the hard deadline", async () => {
+			const store = new InMemoryKeyValueStore();
+			const setSpy = vi.spyOn(store, "set");
+			const cache = new Cache(store);
+			await cache.remember("key", 60, async () => "initial", { staleWhileRevalidateSeconds: 30 });
+
+			// Exceed fresh window + grace window twice with failing compute.
+			vi.advanceTimersByTime(60_000 + 1);
+			await expect(
+				cache.remember(
+					"key",
+					60,
+					async () => {
+						throw new Error("still failing");
+					},
+					{ staleWhileRevalidateSeconds: 30 },
+				),
+			).resolves.toBe("initial");
+
+			// Soft claim TTL on stale hit is capped to remaining ~30s rather than extending to 90s.
+			const lastCall = setSpy.mock.calls.at(-1);
+			expect(lastCall?.[2]).toBeLessThanOrEqual(30);
+
+			// Once past staleUntil (60s + 30s), entry is treated as a hard miss and error propagates.
+			vi.advanceTimersByTime(30_000);
+			await expect(
+				cache.remember(
+					"key",
+					60,
+					async () => {
+						throw new Error("expired completely");
+					},
+					{ staleWhileRevalidateSeconds: 30 },
+				),
+			).rejects.toThrow("expired completely");
 		});
 	});
 });

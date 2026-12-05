@@ -62,6 +62,8 @@ type StaleEnvelope<T> = {
 	value: T;
 	/** Fresh until this timestamp (epoch ms); treated as stale afterward. */
 	freshUntil: number;
+	/** Hard deadline (epoch ms) past which stale values must no longer be served. */
+	staleUntil?: number;
 };
 
 /** Upper bound (in seconds) for the grace period extended by a soft claim on a stale hit. */
@@ -80,15 +82,19 @@ export class Cache {
 	private key = (key: string): string => `${this.prefix}${key}`;
 
 	/**
-	 * Gets the value for `key`. Returns `null` if it does not exist or has
-	 * expired. The return value is the result of `JSON.parse` cast to `T`;
-	 * this is a type contract with the caller (it is the caller's
-	 * responsibility to match the type used with `put`).
+	 * Gets the value for `key`. Returns `null` if it does not exist, has
+	 * expired, or contains corrupt JSON. The return value is the result of
+	 * `JSON.parse` cast to `T`; this is a type contract with the caller (it is
+	 * the caller's responsibility to match the type used with `put`).
 	 */
 	get = async <T>(key: string): Promise<T | null> => {
 		const raw = await this.store.get(this.key(key));
 		if (raw === null) return null;
-		return JSON.parse(raw) as T;
+		try {
+			return JSON.parse(raw) as T;
+		} catch {
+			return null;
+		}
 	};
 
 	/**
@@ -151,12 +157,12 @@ export class Cache {
 
 	/**
 	 * Core implementation of `remember` in SWR mode. If a raw JSON value
-	 * (not an envelope) is read, it is treated as a miss and overwritten.
-	 * On a stale hit, a "soft claim" first re-puts the same value with
-	 * `freshUntil` extended by a short grace period before recomputing,
-	 * reducing duplicate `compute` execution from concurrent stale
-	 * detection (this is a best-effort mitigation under eventual
-	 * consistency; a handful of duplicate recomputations are tolerated).
+	 * (not an envelope) or an entry past its hard `staleUntil` deadline is read,
+	 * it is treated as a miss and recomputed synchronously. On a stale hit, a
+	 * "soft claim" re-puts the same value with `freshUntil` bounded to
+	 * `staleUntil` and a non-extending physical store TTL before recomputing,
+	 * reducing duplicate `compute` execution while preventing stale values from
+	 * being served indefinitely if `compute` keeps failing.
 	 */
 	private rememberStale = async <T>(
 		key: string,
@@ -164,35 +170,47 @@ export class Cache {
 		compute: () => T | Promise<T>,
 		options: RememberStaleOptions,
 	): Promise<T> => {
+		const now = Date.now();
 		const storeKey = this.key(key);
 		const raw = await this.store.get(storeKey);
-		const envelope = raw === null ? null : this.parseStaleEnvelope<T>(raw);
+		const parsedEnvelope = raw === null ? null : this.parseStaleEnvelope<T>(raw);
+		const envelope =
+			parsedEnvelope !== null &&
+			now <
+				(parsedEnvelope.staleUntil ??
+					parsedEnvelope.freshUntil + options.staleWhileRevalidateSeconds * 1000)
+				? parsedEnvelope
+				: null;
 
 		if (envelope === null) {
 			const value = await compute();
 			if (value === null || value === undefined) return value;
 
+			const freshUntil = Date.now() + ttlSeconds * 1000;
+			const staleUntil = freshUntil + options.staleWhileRevalidateSeconds * 1000;
 			await this.putStaleEnvelope(
 				storeKey,
-				{ value, freshUntil: Date.now() + ttlSeconds * 1000 },
-				ttlSeconds,
-				options.staleWhileRevalidateSeconds,
+				{ value, freshUntil, staleUntil },
+				ttlSeconds + options.staleWhileRevalidateSeconds,
 			);
 			return value;
 		}
 
-		if (Date.now() < envelope.freshUntil) {
+		if (now < envelope.freshUntil) {
 			return envelope.value;
 		}
 
-		// Stale hit: extend a soft claim to temporarily treat subsequent requests
-		// as fresh, preventing a rush of recomputation.
+		// Stale hit: extend a soft claim (clamped to staleUntil without extending physical TTL)
+		// to temporarily treat subsequent requests as fresh and prevent a recomputation stampede.
+		const staleUntil =
+			envelope.staleUntil ?? envelope.freshUntil + options.staleWhileRevalidateSeconds * 1000;
 		const graceSeconds = Math.min(ttlSeconds, MAX_SOFT_CLAIM_GRACE_SECONDS);
+		const softFreshUntil = Math.min(staleUntil, now + graceSeconds * 1000);
+		const remainingTtlSeconds = Math.max(1, Math.ceil((staleUntil - now) / 1000));
 		await this.putStaleEnvelope(
 			storeKey,
-			{ value: envelope.value, freshUntil: Date.now() + graceSeconds * 1000 },
-			ttlSeconds,
-			options.staleWhileRevalidateSeconds,
+			{ value: envelope.value, freshUntil: softFreshUntil, staleUntil },
+			remainingTtlSeconds,
 		);
 
 		/**
@@ -204,11 +222,12 @@ export class Cache {
 			const value = await compute();
 			if (value === null || value === undefined) return null;
 
+			const freshUntil = Date.now() + ttlSeconds * 1000;
+			const nextStaleUntil = freshUntil + options.staleWhileRevalidateSeconds * 1000;
 			await this.putStaleEnvelope(
 				storeKey,
-				{ value, freshUntil: Date.now() + ttlSeconds * 1000 },
-				ttlSeconds,
-				options.staleWhileRevalidateSeconds,
+				{ value, freshUntil, staleUntil: nextStaleUntil },
+				ttlSeconds + options.staleWhileRevalidateSeconds,
 			);
 			return value;
 		};
@@ -225,8 +244,12 @@ export class Cache {
 			return envelope.value;
 		}
 
-		const revalidated = await revalidate();
-		return revalidated === null ? envelope.value : revalidated;
+		try {
+			const revalidated = await revalidate();
+			return revalidated === null ? envelope.value : revalidated;
+		} catch {
+			return envelope.value;
+		}
 	};
 
 	/** Parses and validates the store's raw value as a `StaleEnvelope<T>`. Returns `null` if malformed. */
@@ -240,7 +263,19 @@ export class Cache {
 				"freshUntil" in parsed &&
 				typeof parsed.freshUntil === "number"
 			) {
-				return { value: parsed.value as T, freshUntil: parsed.freshUntil };
+				const record = parsed as Record<string, unknown>;
+				if (
+					"staleUntil" in record &&
+					record.staleUntil !== undefined &&
+					typeof record.staleUntil !== "number"
+				) {
+					return null;
+				}
+				return {
+					value: parsed.value as T,
+					freshUntil: parsed.freshUntil,
+					...(typeof record.staleUntil === "number" ? { staleUntil: record.staleUntil } : {}),
+				};
 			}
 			return null;
 		} catch {
@@ -249,22 +284,14 @@ export class Cache {
 	};
 
 	/**
-	 * Stores an envelope under `storeKey`, which is already prefixed.
-	 * Since `KeyValueStore`'s TTL is only a hint for "cleanup of keys no
-	 * longer needed" (see the contract in `key_value_store.ts`), the sum
-	 * of the fresh period and the stale grace period is passed (accurate
-	 * freshness judgment is handled via `freshUntil` instead).
+	 * Stores an envelope under `storeKey`, which is already prefixed, with
+	 * `physicalTtlSeconds` bounded to the caller-computed store cleanup deadline.
 	 */
 	private putStaleEnvelope = async <T>(
 		storeKey: string,
 		envelope: StaleEnvelope<T>,
-		ttlSeconds: number,
-		staleWhileRevalidateSeconds: number,
+		physicalTtlSeconds: number,
 	): Promise<void> => {
-		await this.store.set(
-			storeKey,
-			JSON.stringify(envelope),
-			ttlSeconds + staleWhileRevalidateSeconds,
-		);
+		await this.store.set(storeKey, JSON.stringify(envelope), physicalTtlSeconds);
 	};
 }

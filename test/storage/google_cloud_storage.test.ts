@@ -268,4 +268,78 @@ describe("GoogleCloudStorage", () => {
 			storage.put("media/big.bin", LARGE_BODY, "application/octet-stream"),
 		).rejects.toThrow(/GCS resumable upload failed to complete/);
 	});
+
+	test("sets duplex: half on ReadableStream put so Node Request construction succeeds, and omits it for Blob/ArrayBuffer", async () => {
+		type StreamingInit = RequestInit & { duplex?: string };
+		const observedInits: StreamingInit[] = [];
+		const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+			const streamingInit = init as StreamingInit;
+			observedInits.push(streamingInit);
+			// Verify Node's real Request constructor accepts a ReadableStream with these init options.
+			const req = new Request(input, init);
+			await req.arrayBuffer();
+			return new Response(null, { status: 200 });
+		});
+		const storage = buildStorage(fetch);
+
+		await storage.put("media/stream.bin", new Blob(["hello-stream"]).stream(), "text/plain");
+		await storage.put("media/blob.bin", new Blob(["hello-blob"]), "text/plain");
+
+		expect(observedInits[0]?.duplex).toBe("half");
+		expect(observedInits[1]?.duplex).toBeUndefined();
+	});
+
+	test("maxBytes rejects oversized ArrayBuffer/Blob before upload and cancels oversized streams during transfer", async () => {
+		const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+			if (init?.body instanceof ReadableStream) {
+				await new Response(init.body).arrayBuffer();
+			}
+			return new Response(null, { status: 200 });
+		});
+		const storage = new GoogleCloudStorage({
+			bucket: "dummy-bucket",
+			tokenProvider: async () => "dummy-access-token",
+			fetch,
+			maxBytes: 10,
+		});
+
+		await expect(
+			storage.put("media/too-big.bin", new ArrayBuffer(11), "application/octet-stream"),
+		).rejects.toThrow(/exceeds the limit \(10 bytes\)/);
+		expect(fetch).not.toHaveBeenCalled();
+
+		const oversizedStream = new ReadableStream<Uint8Array>({
+			start: (controller) => {
+				controller.enqueue(new Uint8Array(6));
+				controller.enqueue(new Uint8Array(6));
+				controller.close();
+			},
+		});
+		await expect(
+			storage.put("media/stream-too-big.bin", oversizedStream, "application/octet-stream"),
+		).rejects.toThrow(/exceeds the limit \(10 bytes\)/);
+	});
+
+	test("when timeoutMs is set, an AbortSignal is passed to get/put/delete fetch calls", async () => {
+		const signals: Array<AbortSignal | null | undefined> = [];
+		const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+			signals.push(init?.signal);
+			return new Response("ok", { status: 200 });
+		});
+		const storage = new GoogleCloudStorage({
+			bucket: "dummy-bucket",
+			tokenProvider: async () => "dummy-access-token",
+			fetch,
+			timeoutMs: 5000,
+		});
+
+		await storage.put("k", new ArrayBuffer(1), "text/plain");
+		await storage.get("k");
+		await storage.delete("k");
+
+		expect(signals).toHaveLength(3);
+		for (const signal of signals) {
+			expect(signal).toBeInstanceOf(AbortSignal);
+		}
+	});
 });
