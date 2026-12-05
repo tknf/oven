@@ -4,6 +4,7 @@
  * through this registry via the same "look up the job by name" path.
  */
 import type { Job } from "./job.js";
+import { validateJobPayload } from "./job.js";
 
 /**
  * The executable entry kept inside the registry. Keeping `Job<TPayload>`'s `TPayload`
@@ -12,6 +13,8 @@ import type { Job } from "./job.js";
  */
 export type RegisteredJob = {
 	readonly name: string;
+	validate?(payload: unknown): Promise<unknown>;
+	execute?(validatedPayload: unknown): Promise<void>;
 	perform(payload: unknown): Promise<void>;
 };
 
@@ -29,17 +32,27 @@ export class JobRegistry {
 			throw new Error(`Job "${job.name}" is already registered`);
 		}
 
+		const validate = async (payload: unknown): Promise<unknown> => validateJobPayload(job, payload);
+		const execute = async (validated: unknown): Promise<void> => {
+			await job.perform(validated as TPayload);
+		};
+
 		this.jobs.set(job.name, {
 			name: job.name,
+			validate,
+			execute,
 			/**
 			 * At enqueue time (via `JobQueue#enqueue<TPayload>`'s type parameter), the
 			 * Job instance and payload are guaranteed to match types. By the time the
 			 * consumer side sees them, they have passed through queue transport and a
-			 * JSON round-trip and are structurally `unknown`, so a boundary cast back
-			 * to `TPayload` is needed here (as noted in `Job`'s JSDoc, keeping the
-			 * payload JSON-serializable is the job implementation's responsibility).
+			 * JSON round-trip and are structurally `unknown`; when `job.schema` is
+			 * declared, `validateJobPayload` validates/normalizes before calling
+			 * `job.perform`.
 			 */
-			perform: (payload) => job.perform(payload as TPayload),
+			perform: async (payload) => {
+				const validated = await validate(payload);
+				await execute(validated);
+			},
 		});
 	}
 

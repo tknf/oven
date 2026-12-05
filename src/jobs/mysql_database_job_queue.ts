@@ -38,7 +38,16 @@
  * ID generation follows the same convention as `MySqlModel` (default
  * `SnowflakeIdGenerator`; the `id` column is assumed to be a string type).
  */
-import { bigint, index, int, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
+import { sql } from "drizzle-orm";
+import {
+	bigint,
+	index,
+	int,
+	longtext,
+	mysqlTable,
+	uniqueIndex,
+	varchar,
+} from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -48,6 +57,7 @@ import type {
 	TableConfig,
 } from "drizzle-orm/mysql-core";
 import type { Job } from "./job.js";
+import { validateJobPayload } from "./job.js";
 import type { EnqueueOptions } from "./job_queue.js";
 import { assertValidEnqueueOptions, JobQueue } from "./job_queue.js";
 import type { IdGenerator } from "../support/id_generator.js";
@@ -57,7 +67,8 @@ import { SnowflakeIdGenerator } from "../support/id_generator.js";
  * Type of a Drizzle table with the columns required by `MySqlDatabaseJobQueue`/
  * `MySqlDatabaseJobWorker`. Uses `AnyMySqlColumn` (same idea as
  * `MySqlKeyValueRecordTable` etc.), so the table name and other column layout are
- * unconstrained.
+ * unconstrained. `uniqueKey` is optional for backwards compatibility with tables
+ * defined before deduplication support; passing `options.uniqueKey` requires it.
  */
 export type MySqlJobRecordTable = MySqlTable<TableConfig> & {
 	id: AnyMySqlColumn<{ data: string; notNull: true }>;
@@ -69,6 +80,7 @@ export type MySqlJobRecordTable = MySqlTable<TableConfig> & {
 	lockedAt: AnyMySqlColumn<{ data: number; notNull: false }>;
 	failedAt: AnyMySqlColumn<{ data: number; notNull: false }>;
 	lastError: AnyMySqlColumn<{ data: string; notNull: false }>;
+	uniqueKey?: AnyMySqlColumn<{ data: string; notNull: false }>;
 	createdAt: AnyMySqlColumn<{ data: number; notNull: true }>;
 };
 
@@ -94,11 +106,21 @@ export class MySqlDatabaseJobQueue<
 	}
 
 	/**
-	 * JSON-stringifies `payload` and inserts a single row. `options.delaySeconds`
-	 * (default 0) sets `runAt` that many seconds into the future. `options.priority`
-	 * (default 0) is reflected in claim order (lower is higher priority). `payload`'s
-	 * JSON-serializable contract is the same as the `Job` base (`job.ts`) — this is the
-	 * same algorithm as `SQLiteDatabaseJobQueue#enqueue`.
+	 * Returns a queue instance bound to transaction `tx` (matching `MySqlModel#with`;
+	 * mysql-core's `MySqlTransaction` extends `MySqlDatabase`) so domain writes and
+	 * job enqueues commit or roll back atomically.
+	 */
+	with(
+		tx: MySqlDatabase<TQueryResult, TPreparedQueryHKT, TSchema>,
+	): MySqlDatabaseJobQueue<TQueryResult, TPreparedQueryHKT, TSchema> {
+		return new MySqlDatabaseJobQueue(tx, this.table, { idGenerator: this.idGenerator });
+	}
+
+	/**
+	 * Validates `options` and `payload` (via `job.schema` if declared),
+	 * JSON-stringifies the validated payload, and inserts a single row. When
+	 * `options.uniqueKey` is specified, duplicate enqueues while a pending row holds
+	 * the same key are ignored via `ON DUPLICATE KEY UPDATE` no-op on `id`.
 	 */
 	async enqueue<TPayload>(
 		job: Job<TPayload>,
@@ -106,20 +128,37 @@ export class MySqlDatabaseJobQueue<
 		options?: EnqueueOptions,
 	): Promise<void> {
 		assertValidEnqueueOptions(options);
+		if (options?.uniqueKey !== undefined && !this.table.uniqueKey) {
+			throw new Error(
+				"uniqueKey requires a jobs table with a uniqueKey column (e.g. from mysqlJobsTable())",
+			);
+		}
+		const validated = await validateJobPayload(job, payload);
 
 		const now = Date.now();
-		await this.db.insert(this.table).values({
+		const values = {
 			id: this.idGenerator.generate(),
 			name: job.name,
-			payload: JSON.stringify(payload),
+			payload: JSON.stringify(validated),
 			runAt: now + (options?.delaySeconds ?? 0) * 1000,
 			priority: options?.priority ?? 0,
 			attempts: 0,
 			lockedAt: null,
 			failedAt: null,
 			lastError: null,
+			...(this.table.uniqueKey ? { uniqueKey: options?.uniqueKey ?? null } : {}),
 			createdAt: now,
-		});
+		};
+
+		if (options?.uniqueKey !== undefined && this.table.uniqueKey) {
+			await this.db
+				.insert(this.table)
+				.values(values)
+				.onDuplicateKeyUpdate({ set: { id: sql`${this.table.id}` } });
+			return;
+		}
+
+		await this.db.insert(this.table).values(values);
 	}
 }
 
@@ -142,6 +181,7 @@ export const mysqlJobsTable = (tableName = "jobs") =>
 			lockedAt: bigint("locked_at", { mode: "number" }),
 			failedAt: bigint("failed_at", { mode: "number" }),
 			lastError: longtext("last_error"),
+			uniqueKey: varchar("unique_key", { length: 255 }),
 			createdAt: bigint("created_at", { mode: "number" }).notNull(),
 		},
 		(t) => [
@@ -151,5 +191,7 @@ export const mysqlJobsTable = (tableName = "jobs") =>
 			 * `WHERE failed_at IS NULL AND run_at <= now ... ORDER BY priority, run_at`.
 			 */
 			index(`${tableName}_priority_run_at_idx`).on(t.priority, t.runAt),
+			/** Unique index supporting pending per-job-name deduplication via `EnqueueOptions.uniqueKey`. */
+			uniqueIndex(`${tableName}_unique_key_idx`).on(t.name, t.uniqueKey),
 		],
 	) satisfies MySqlJobRecordTable;
