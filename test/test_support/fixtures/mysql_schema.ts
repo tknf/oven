@@ -16,7 +16,7 @@
  * `mysqlAuditsTable`/`mysqlAdminUsersTable`/`mysqlAdminGroupsTable`/
  * `mysqlAdminUserGroupsTable`) as-is. This verifies the factory-produced default schemas
  * themselves through the migration generation/application path. The hand-written definitions (`payload`/`data` as
- * `varchar(4096)`, `lastError` as `varchar(2048)`) are unified into the default schema's `text`
+ * `varchar(4096)`, `lastError` as `varchar(2048)`) are unified into the default schema's `longtext`
  * columns (this column type change is intentional).
  */
 import { bigint, mysqlTable, uniqueIndex, varchar } from "drizzle-orm/mysql-core";

@@ -15,7 +15,7 @@
  * injected via the constructor. The column contract `table` must satisfy
  * (`MySqlSessionRecordTable`):
  * - `id` (TEXT/VARCHAR NOT NULL, expected PRIMARY KEY): the session id
- * - `data` (TEXT NOT NULL): `session.data` serialized via `JSON.stringify`
+ * - `data` (LONGTEXT/TEXT NOT NULL): `session.data` serialized via `JSON.stringify`
  * - `expiresAt` (a numeric column holding epoch ms, `bigint`, NOT NULL): the expiry
  *   time. If this has already passed at read time, treat it as expired (empty
  *   session)
@@ -28,7 +28,7 @@
  * `sqlite_database_session_storage.ts`).
  */
 import { eq } from "drizzle-orm";
-import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -144,7 +144,7 @@ export const mysqlSessionsTable = (tableName = "sessions") =>
 		tableName,
 		{
 			id: varchar("id", { length: 255 }).primaryKey(),
-			data: text("data").notNull(),
+			data: longtext("data").notNull(),
 			expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
 		},
 		(t) => [

@@ -29,6 +29,15 @@
   statement. Prefer a full password-hash fingerprint and ensure custom hashing
   uses fresh salts so it changes even for the same password. Changing an existing
   fingerprint expression invalidates outstanding links; reissue them.
+- **`MySqlModel#upsert` fires on any UNIQUE constraint; `target` only guides
+  the post-write re-`SELECT`.** When `conflict.target` is omitted,
+  `MySqlModel#upsert` checks the primary key first and falls back to declared
+  UNIQUE columns, constraints, and indexes on the Drizzle table. Pass
+  `conflict.target` when conflicting on an undeclared UNIQUE index.
+- **`MySqlModel#createMany` issues one multi-row `INSERT`** and reads back
+  rows via `retrieveMany` in input order (chunked by `maxInValues`); the
+  read-back remains non-atomic without `with(tx)` because MySQL lacks
+  `RETURNING`.
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `CookieSessionStorage`, ...). Weak/short secrets only emit a `console.warn`,
   never throw — do not rely on the runtime to catch it.

@@ -24,6 +24,9 @@ import {
 	MySqlDatabaseKeyValueStore,
 	mysqlKeyValueTable,
 } from "../../src/kv/mysql_database_key_value_store.js";
+import { mysqlAuditsTable } from "../../src/audit/mysql_audit_log.js";
+import { mysqlJobsTable } from "../../src/jobs/mysql_database_job_queue.js";
+import { mysqlBroadcastsTable } from "../../src/realtime/mysql_database_broadcaster.js";
 import {
 	MySqlDatabaseSessionStorage,
 	mysqlSessionsTable,
@@ -40,6 +43,18 @@ const toCookieHeader = (setCookieValue: string): string => {
 	if (!pair) throw new Error("Set-Cookie value is empty");
 	return pair;
 };
+
+describe("MySQL default table column types", () => {
+	test("unbounded text payloads use longtext instead of 64 KiB text", () => {
+		expect(mysqlKeyValueTable().value.getSQLType()).toBe("longtext");
+		expect(mysqlSessionsTable().data.getSQLType()).toBe("longtext");
+		expect(mysqlBroadcastsTable().data.getSQLType()).toBe("longtext");
+		const jobs = mysqlJobsTable();
+		expect(jobs.payload.getSQLType()).toBe("longtext");
+		expect(jobs.lastError.getSQLType()).toBe("longtext");
+		expect(mysqlAuditsTable().changes.getSQLType()).toBe("longtext");
+	});
+});
 
 describe.skipIf(!OVEN_MYSQL_TEST_URL)("default schema factory tables in practice (MySQL)", () => {
 	let connection: Connection;

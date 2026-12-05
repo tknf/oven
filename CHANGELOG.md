@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Security:** `RestDatasource` now rejects `"."` and `".."` entity IDs in `retrieve`/`update`/`delete` so dot-segments cannot normalize to parent upstream paths.
 - **Security:** `FileStorage` now rejects keys ending with `.oven-meta.json` (protecting metadata sidecars from overwrite), verifies symlinks via `realpath` on `get` including direct file symlinks, and safely validates parsed metadata JSON.
 - **Security:** `UpstashRedisStore` now rejects `"."` and `".."` keys before issuing REST requests.
+- Fixed `MySqlModel#upsert` re-`SELECT` failing when `ON DUPLICATE KEY UPDATE` updates an existing row via a non-primary-key UNIQUE constraint by falling back to declared Drizzle UNIQUE columns/constraints/indexes and adding optional `conflict.target` guidance.
+- Changed `MySqlModel#createMany` to issue a single multi-row `INSERT` followed by chunked `retrieveMany` read-back in input order, matching SQLite/Postgres write atomicity.
+- Widened unbounded MySQL default-table `text` (64 KiB) columns to `longtext` in `mysqlKeyValueTable`, `mysqlSessionsTable`, `mysqlBroadcastsTable`, `mysqlJobsTable` (`payload`, `lastError`), and `mysqlAuditsTable` (`changes`).
 
 ### Changed
 
