@@ -843,6 +843,157 @@ describe("AdminPanel accounts management UI", () => {
 
 			expect(res.status).toBe(403);
 		});
+
+		test("a non-superuser without create permission cannot bypass the gate with duplicate action fields", async () => {
+			const { app, users } = buildBulkApp();
+			await users.createUser({
+				username: "viewer",
+				password: "password-1",
+				permissions: [resourcePermission("publishers", "view")],
+			});
+			const { cookie, token } = await loginAs(app, "viewer", "password-1");
+
+			const res = await app.request("/admin/resources/publishers", {
+				method: "POST",
+				headers: { Cookie: cookie, "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams([
+					["action", "x"],
+					["action", "x"],
+					["name", "Bypassed"],
+					["contactEmail", "bypass@example.com"],
+					["status", "active"],
+					["csrf_token", token],
+				]).toString(),
+			});
+
+			expect(res.status).toBe(403);
+			const rows = await ctx.db.select().from(schema.publishers);
+			expect(rows).toHaveLength(0);
+		});
+
+		test("an operator with create permission receives 400 (and creates no rows) on duplicate action fields", async () => {
+			const { app, users } = buildBulkApp();
+			await users.createUser({
+				username: "creator",
+				password: "password-1",
+				permissions: [resourcePermission("publishers", "create")],
+			});
+			const { cookie, token } = await loginAs(app, "creator", "password-1");
+
+			const res = await app.request("/admin/resources/publishers", {
+				method: "POST",
+				headers: { Cookie: cookie, "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams([
+					["action", "x"],
+					["action", "x"],
+					["name", "ShouldNotCreate"],
+					["contactEmail", "no@example.com"],
+					["status", "active"],
+					["csrf_token", token],
+				]).toString(),
+			});
+
+			expect(res.status).toBe(400);
+			const rows = await ctx.db.select().from(schema.publishers);
+			expect(rows).toHaveLength(0);
+		});
+
+		test("a non-string File value for action is denied without create permission and returns 400 with create permission", async () => {
+			const { app, users } = buildBulkApp();
+			await users.createUser({
+				username: "viewer",
+				password: "password-1",
+				permissions: [resourcePermission("publishers", "view")],
+			});
+			await users.createUser({
+				username: "creator",
+				password: "password-1",
+				permissions: [resourcePermission("publishers", "create")],
+			});
+
+			const viewerSession = await loginAs(app, "viewer", "password-1");
+			const viewerForm = new FormData();
+			viewerForm.set("action", new File(["x"], "action.txt", { type: "text/plain" }));
+			viewerForm.set("name", "Bypassed");
+			viewerForm.set("contactEmail", "bypass@example.com");
+			viewerForm.set("status", "active");
+			viewerForm.set("csrf_token", viewerSession.token);
+
+			const viewerRes = await app.request("/admin/resources/publishers", {
+				method: "POST",
+				headers: { Cookie: viewerSession.cookie },
+				body: viewerForm,
+			});
+			expect(viewerRes.status).toBe(403);
+
+			const creatorSession = await loginAs(app, "creator", "password-1");
+			const creatorForm = new FormData();
+			creatorForm.set("action", new File(["x"], "action.txt", { type: "text/plain" }));
+			creatorForm.set("name", "ShouldNotCreate");
+			creatorForm.set("contactEmail", "no@example.com");
+			creatorForm.set("status", "active");
+			creatorForm.set("csrf_token", creatorSession.token);
+
+			const creatorRes = await app.request("/admin/resources/publishers", {
+				method: "POST",
+				headers: { Cookie: creatorSession.cookie },
+				body: creatorForm,
+			});
+			expect(creatorRes.status).toBe(400);
+
+			const rows = await ctx.db.select().from(schema.publishers);
+			expect(rows).toHaveLength(0);
+		});
+
+		test("HEAD requests enforce the same view permissions as GET requests", async () => {
+			const storage = new InMemorySessionStorage();
+			const sessionAccessor = new SessionAccessor<SessionEnv, "session">("session", storage);
+			const csrf = new Csrf<SessionEnv>({ session: sessionAccessor.use });
+			const users = new SQLiteAdminAccounts(ctx.db, schema.adminUsers);
+			const app = new Hono<SessionEnv>();
+			app.use(sessionAccessor.register);
+			app.route(
+				"/admin",
+				new AdminPanel<SessionEnv>({
+					session: sessionAccessor.use,
+					csrf,
+					accounts: { users },
+					jobs: { console: buildFakeJobsConsole() },
+					resources: [new WritablePublisherResource(new PublisherModel(ctx.db))],
+				}),
+			);
+
+			await users.createUser({ username: "restricted", password: "password-1", permissions: [] });
+			await users.createUser({
+				username: "viewer",
+				password: "password-1",
+				permissions: [resourcePermission("publishers", "view"), "jobs.view"],
+			});
+
+			const restricted = await loginAs(app, "restricted", "password-1");
+			const deniedResource = await app.request("/admin/resources/publishers", {
+				method: "HEAD",
+				headers: { Cookie: restricted.cookie },
+			});
+			const deniedJobs = await app.request("/admin/jobs", {
+				method: "HEAD",
+				headers: { Cookie: restricted.cookie },
+			});
+			expect(deniedResource.status).toBe(403);
+			expect(deniedJobs.status).toBe(403);
+
+			const viewer = await loginAs(app, "viewer", "password-1");
+			const allowedResource = await app.request("/admin/resources/publishers", {
+				method: "HEAD",
+				headers: { Cookie: viewer.cookie },
+			});
+			const allowedJobs = await app.request("/admin/jobs", {
+				method: "HEAD",
+				headers: { Cookie: viewer.cookie },
+			});
+			expect(allowedResource.status).toBe(200);
+			expect(allowedJobs.status).toBe(200);
+		});
 	});
 });
 
