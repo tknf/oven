@@ -4,7 +4,7 @@
 
 `Broadcaster` is oven's pub/sub abstraction for pushing server-initiated
 updates to connected clients — a channel name in, a `BroadcastMessage`
-(`{ data: string; event?: string }`) out. It deliberately knows nothing
+(`{ id?: string; data: string; event?: string }`) out. It deliberately knows nothing
 about a specific frontend technology (Turbo Streams, htmx's SSE extension,
 plain JSON, etc.): `data` is treated as an opaque, technology-agnostic
 string whose interpretation is the caller's contract. Delivery is
@@ -87,10 +87,31 @@ export const notificationsRoutes = new Hono().get("/events", (c) =>
 
 `keepAliveSeconds`, when set, writes an SSE comment line (`: keep-alive`) on
 that interval so proxies don't close an otherwise-idle connection. Invalid
-`event` names containing CR or LF characters are reported to `onError` and
+`event` or `id` values containing CR or LF characters are reported to `onError` and
 skipped without closing the stream; if unread buffered frames reach
 `maxQueueSize` (or a stream write throws), `onError` is notified, channel
 subscriptions are removed, and the stream closes.
+
+**Replaying missed SSE events on reconnect with `Last-Event-ID`.** When messages
+carry `id` (as `{SQLite,Pg,MySql}DatabaseBroadcaster` always populate from row
+IDs), `broadcastSse` emits an `id:` field on each SSE event so browsers
+automatically send `Last-Event-ID` upon reconnecting. If the broadcaster
+implements `Broadcaster#replay(channel, afterId)`, `broadcastSse` subscribes to
+live events first, replays retained messages strictly after `Last-Event-ID`,
+deduplicates overlaps by channel and ID, and resumes live streaming (pass
+`lastEventId: null` to disable replay, or pass an explicit string to override
+the header):
+
+```ts
+export const roomEventsRoutes = new Hono().get("/:roomId/events", (c) =>
+  broadcastSse(c, databaseBroadcaster, [`rooms/${c.req.param("roomId")}`]),
+);
+```
+
+When reconnecting against `PgDatabaseBroadcaster` or `MySqlDatabaseBroadcaster`,
+`replay` also coordinates with `commitLagMs` so late-committing transactions in
+recently skipped ID ranges still arrive on the next poll without duplicating
+higher IDs or unrelated channels.
 
 **Accepting a WebSocket connection with per-channel authorization.**
 `BroadcastWebSocket` is a `WebSocketHandler` that wires `onOpen`/`onClose`/
@@ -240,14 +261,18 @@ beyond that, since the adapter already retries on its own.
 - **Set `keepAliveSeconds` below your proxy's idle timeout.** Each open
   `broadcastSse` connection holds one listener registration until the client
   disconnects. Configure `maxQueueSize` (default `100`) and `onError` to bound
-  buffering for slow clients and handle invalid CR/LF `event` names or write
-  failures cleanly.
+  buffering for slow clients and handle invalid CR/LF `event`/`id` values or write
+  failures cleanly. `Last-Event-ID` replay requires a persistent broadcaster
+  implementing `replay()` (`{SQLite,Pg,MySql}DatabaseBroadcaster`) and covers only
+  events still within `retentionSeconds` (up to `pollLimit`); `InMemoryBroadcaster`
+  and `DurableObjectBroadcaster` stay at-most-once without replay.
 - **Database broadcasters guard against stale polls and out-of-order commits.**
   Each subscribe/unsubscribe cycle advances a polling generation so an in-flight
   query cannot deliver stale messages or corrupt the new cursor after
   re-subscribing. PostgreSQL and MySQL also track skipped auto-increment ID
   ranges for `commitLagMs` (default `5000` ms) to catch late-committing
-  concurrent transactions without duplicating newer IDs.
+  concurrent transactions without duplicating newer IDs, including channel-scoped
+  gaps detected during `replay()`.
 - **`ChannelAuthorizer` fails closed.** A channel name that matches no
   registered pattern is never implicitly allowed — `authorize` returns
   `false`. Wildcards (`*`) in a pattern throw at construction time instead

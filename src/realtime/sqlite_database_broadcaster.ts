@@ -74,7 +74,7 @@
  * (exceptions from `listener` are swallowed and never propagate to other
  * listeners or the `publish` caller, per the `Broadcaster` base contract).
  */
-import { and, asc, gt, inArray, lt, max } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, max } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type {
 	AnySQLiteColumn,
@@ -142,6 +142,13 @@ const DEFAULT_RETENTION_SECONDS = 60;
 const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
 const DEFAULT_COMMIT_LAG_MS = 5000;
+const DECIMAL_ID_RE = /^[0-9]+$/;
+
+const parseAfterId = (afterId: string): number | null => {
+	if (!DECIMAL_ID_RE.test(afterId)) return null;
+	const parsed = Number(afterId);
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+};
 
 type Listener = (message: BroadcastMessage) => void;
 
@@ -229,6 +236,39 @@ export class SQLiteDatabaseBroadcaster<
 			if (listeners.size === 0) this.listenersByChannel.delete(channel);
 			if (this.listenersByChannel.size === 0) this.stopPolling();
 		};
+	}
+
+	/**
+	 * Replays retained messages on `channel` with `id > afterId` within
+	 * `retentionSeconds`, ordered ascending by `id` (bounded by `pollLimit`).
+	 */
+	async replay(channel: string, afterId: string): Promise<BroadcastMessage[]> {
+		const parsedAfterId = parseAfterId(afterId);
+		if (parsedAfterId === null) return [];
+
+		const cutoff = Date.now() - this.retentionSeconds * 1000;
+		const rows = await this.db
+			.select({
+				id: this.table.id,
+				data: this.table.data,
+				event: this.table.event,
+			})
+			.from(this.table)
+			.where(
+				and(
+					eq(this.table.channel, channel),
+					gt(this.table.id, parsedAfterId),
+					gte(this.table.createdAt, cutoff),
+				),
+			)
+			.orderBy(asc(this.table.id))
+			.limit(this.pollLimit);
+
+		return rows.map((row) => ({
+			id: String(row.id),
+			data: row.data,
+			event: row.event ?? undefined,
+		}));
 	}
 
 	/**
@@ -330,7 +370,11 @@ export class SQLiteDatabaseBroadcaster<
 
 		for (const row of rows) {
 			this.cursor = row.id;
-			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			this.dispatch(row.channel, {
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			});
 			if (this.isStaleGeneration(generation)) return false;
 		}
 

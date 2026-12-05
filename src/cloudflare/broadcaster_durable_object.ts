@@ -34,11 +34,12 @@
  */
 import type { BroadcastMessage } from "../realtime/broadcaster.js";
 
-/** Narrows an untrusted JSON value to `BroadcastMessage` (`data` must be a string; `event`, if present, must be a string). */
+/** Narrows an untrusted JSON value to `BroadcastMessage` (`data` must be a string; `id`/`event`, if present, must be strings). */
 const isBroadcastMessage = (value: unknown): value is BroadcastMessage => {
 	if (typeof value !== "object" || value === null) return false;
-	const { data, event } = value as Record<string, unknown>;
+	const { id, data, event } = value as Record<string, unknown>;
 	if (typeof data !== "string") return false;
+	if (id !== undefined && typeof id !== "string") return false;
 	return event === undefined || typeof event === "string";
 };
 

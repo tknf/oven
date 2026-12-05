@@ -67,9 +67,22 @@ const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
 const DEFAULT_COMMIT_LAG_MS = 5000;
 const MAX_PENDING_GAP_RANGES = 64;
+const DECIMAL_ID_RE = /^[0-9]+$/;
+
+const parseAfterId = (afterId: string): number | null => {
+	if (!DECIMAL_ID_RE.test(afterId)) return null;
+	const parsed = Number(afterId);
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+};
 
 type Listener = (message: BroadcastMessage) => void;
-type PendingGapRange = { fromId: number; toId: number; expiresAt: number };
+type PendingGapRange = {
+	fromId: number;
+	toId: number;
+	expiresAt: number;
+	channel?: string;
+	minCreatedAt?: number;
+};
 
 export class PgDatabaseBroadcaster<
 	TQueryResult extends PgQueryResultHKT,
@@ -161,6 +174,82 @@ export class PgDatabaseBroadcaster<
 		};
 	}
 
+	/**
+	 * Replays retained messages on `channel` with `id > afterId` within
+	 * `retentionSeconds`, ordered ascending by `id` (bounded by `pollLimit`).
+	 * When polling with `commitLagMs > 0`, also records any skipped ID intervals
+	 * up to the current tip ID so late-committing lower-ID transactions still
+	 * arrive on the subsequent poll.
+	 */
+	async replay(channel: string, afterId: string): Promise<BroadcastMessage[]> {
+		const parsedAfterId = parseAfterId(afterId);
+		if (parsedAfterId === null) return [];
+
+		const now = Date.now();
+		const cutoff = now - this.retentionSeconds * 1000;
+		const generation = this.polling ? this.pollGeneration : null;
+		const [maxRow] =
+			generation !== null && this.commitLagMs > 0
+				? await this.db.select({ maxId: max(this.table.id) }).from(this.table)
+				: [];
+
+		const rows = await this.db
+			.select({
+				id: this.table.id,
+				data: this.table.data,
+				event: this.table.event,
+				createdAt: this.table.createdAt,
+			})
+			.from(this.table)
+			.where(
+				and(
+					eq(this.table.channel, channel),
+					gt(this.table.id, parsedAfterId),
+					gte(this.table.createdAt, cutoff),
+				),
+			)
+			.orderBy(asc(this.table.id))
+			.limit(this.pollLimit);
+
+		if (
+			generation !== null &&
+			!this.isStaleGeneration(generation) &&
+			this.commitLagMs > 0 &&
+			rows.length < this.pollLimit
+		) {
+			const snapshotMaxId = maxRow?.maxId ?? 0;
+			if (this.cursor === undefined) {
+				this.cursor = snapshotMaxId;
+			}
+			const gapCeiling = Math.min(snapshotMaxId, this.cursor);
+			if (gapCeiling > parsedAfterId) {
+				const expiresAt = now + this.commitLagMs;
+				const recentCutoff = now - this.commitLagMs;
+				let prevId = parsedAfterId;
+				for (const row of rows) {
+					if (row.id > gapCeiling) break;
+					if (row.createdAt < recentCutoff) {
+						prevId = row.id;
+						continue;
+					}
+					if (row.id > prevId + 1) {
+						this.recordPendingGap(prevId + 1, row.id - 1, expiresAt, channel, cutoff);
+					}
+					prevId = row.id;
+				}
+				if (gapCeiling > prevId) {
+					this.recordPendingGap(prevId + 1, gapCeiling, expiresAt, channel, cutoff);
+				}
+			}
+		}
+
+		return rows.map((row) => ({
+			id: String(row.id),
+			data: row.data,
+			event: row.event ?? undefined,
+		}));
+	}
+
 	/** Same contract as the like-named method in `sqlite_database_broadcaster.ts` (resets cursor/gaps and starts). */
 	private startPolling(): void {
 		this.pollGeneration += 1;
@@ -195,17 +284,30 @@ export class PgDatabaseBroadcaster<
 		return !this.polling || generation !== this.pollGeneration;
 	}
 
-	private recordPendingGap(fromId: number, toId: number, expiresAt: number): void {
-		this.pendingGaps.push({ fromId, toId, expiresAt });
+	private recordPendingGap(
+		fromId: number,
+		toId: number,
+		expiresAt: number,
+		channel?: string,
+		minCreatedAt?: number,
+	): void {
+		this.pendingGaps.push({ fromId, toId, expiresAt, channel, minCreatedAt });
 		while (this.pendingGaps.length > MAX_PENDING_GAP_RANGES) {
 			this.pendingGaps.shift();
 		}
 	}
 
-	private removeIdFromPendingGaps(id: number): void {
+	private removeIdFromPendingGaps(id: number, channel: string): void {
 		for (let i = this.pendingGaps.length - 1; i >= 0; i -= 1) {
 			const gap = this.pendingGaps[i];
-			if (!gap || id < gap.fromId || id > gap.toId) continue;
+			if (
+				!gap ||
+				(gap.channel !== undefined && gap.channel !== channel) ||
+				id < gap.fromId ||
+				id > gap.toId
+			) {
+				continue;
+			}
 
 			if (gap.fromId === gap.toId) {
 				this.pendingGaps.splice(i, 1);
@@ -217,8 +319,20 @@ export class PgDatabaseBroadcaster<
 				this.pendingGaps.splice(
 					i,
 					1,
-					{ fromId: gap.fromId, toId: id - 1, expiresAt: gap.expiresAt },
-					{ fromId: id + 1, toId: gap.toId, expiresAt: gap.expiresAt },
+					{
+						fromId: gap.fromId,
+						toId: id - 1,
+						expiresAt: gap.expiresAt,
+						channel: gap.channel,
+						minCreatedAt: gap.minCreatedAt,
+					},
+					{
+						fromId: id + 1,
+						toId: gap.toId,
+						expiresAt: gap.expiresAt,
+						channel: gap.channel,
+						minCreatedAt: gap.minCreatedAt,
+					},
 				);
 			}
 		}
@@ -278,12 +392,23 @@ export class PgDatabaseBroadcaster<
 		if (channels.length === 0) return false;
 
 		let hasMore = false;
-		if (this.pendingGaps.length > 0) {
-			const gapPredicates = this.pendingGaps.map((gap) =>
-				gap.fromId === gap.toId
-					? eq(this.table.id, gap.fromId)
-					: and(gte(this.table.id, gap.fromId), lte(this.table.id, gap.toId)),
-			);
+		const activeGaps = this.pendingGaps.filter(
+			(gap) => gap.channel === undefined || this.listenersByChannel.has(gap.channel),
+		);
+		if (activeGaps.length > 0) {
+			const gapPredicates = activeGaps.map((gap) => {
+				const idCondition =
+					gap.fromId === gap.toId
+						? eq(this.table.id, gap.fromId)
+						: and(gte(this.table.id, gap.fromId), lte(this.table.id, gap.toId));
+				const scopedCondition =
+					gap.channel !== undefined
+						? and(eq(this.table.channel, gap.channel), idCondition)
+						: and(inArray(this.table.channel, channels), idCondition);
+				return gap.minCreatedAt !== undefined
+					? and(scopedCondition, gte(this.table.createdAt, gap.minCreatedAt))
+					: scopedCondition;
+			});
 			const gapCondition = gapPredicates.length === 1 ? gapPredicates[0] : or(...gapPredicates);
 			const gapRows = await this.db
 				.select({
@@ -293,15 +418,19 @@ export class PgDatabaseBroadcaster<
 					event: this.table.event,
 				})
 				.from(this.table)
-				.where(and(inArray(this.table.channel, channels), gapCondition))
+				.where(gapCondition)
 				.orderBy(asc(this.table.id))
 				.limit(this.pollLimit);
 
 			if (this.isStaleGeneration(generation)) return false;
 
 			for (const row of gapRows) {
-				this.removeIdFromPendingGaps(row.id);
-				this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+				this.removeIdFromPendingGaps(row.id, row.channel);
+				this.dispatch(row.channel, {
+					id: String(row.id),
+					data: row.data,
+					event: row.event ?? undefined,
+				});
 				if (this.isStaleGeneration(generation)) return false;
 			}
 
@@ -339,7 +468,11 @@ export class PgDatabaseBroadcaster<
 			}
 			cursor = row.id;
 			this.cursor = cursor;
-			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			this.dispatch(row.channel, {
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			});
 			if (this.isStaleGeneration(generation)) return false;
 		}
 

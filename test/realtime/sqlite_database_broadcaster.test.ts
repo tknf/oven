@@ -51,10 +51,13 @@ describe("SQLiteDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("does not deliver messages published before subscribe (verifies cursor initialization)", async () => {
@@ -87,8 +90,8 @@ describe("SQLiteDatabaseBroadcaster", () => {
 
 		await vi.waitFor(
 			() => {
-				expect(room1).toEqual([{ data: "for-room-1", event: undefined }]);
-				expect(room2).toEqual([{ data: "for-room-2", event: undefined }]);
+				expect(room1).toEqual([{ id: expect.any(String), data: "for-room-1", event: undefined }]);
+				expect(room2).toEqual([{ id: expect.any(String), data: "for-room-2", event: undefined }]);
 			},
 			{ timeout: 2000, interval: 20 },
 		);
@@ -136,10 +139,13 @@ describe("SQLiteDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("rows older than retentionSeconds are deleted on publish", async () => {
@@ -235,7 +241,10 @@ describe("SQLiteDatabaseBroadcaster", () => {
 		await publisher.publish("room:1", { data: "from-another-instance" });
 
 		await vi.waitFor(
-			() => expect(received).toEqual([{ data: "from-another-instance", event: undefined }]),
+			() =>
+				expect(received).toEqual([
+					{ id: expect.any(String), data: "from-another-instance", event: undefined },
+				]),
 			{ timeout: 2000, interval: 20 },
 		);
 	});
@@ -308,7 +317,10 @@ describe("SQLiteDatabaseBroadcaster", () => {
 
 			await broadcaster.publish("room:1", { data: "after-resub" });
 			await vi.waitFor(
-				() => expect(receivedSecond).toEqual([{ data: "after-resub", event: undefined }]),
+				() =>
+					expect(receivedSecond).toEqual([
+						{ id: expect.any(String), data: "after-resub", event: undefined },
+					]),
 				{ timeout: 2000, interval: 20 },
 			);
 		} finally {
@@ -316,5 +328,42 @@ describe("SQLiteDatabaseBroadcaster", () => {
 			unsubSecond?.();
 			executeSpy.mockRestore();
 		}
+	});
+
+	test("replay returns channel-scoped messages strictly after afterId within retentionSeconds and rejects malformed ids", async () => {
+		const broadcaster = new SQLiteDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			retentionSeconds: 10,
+		});
+
+		const now = Date.now();
+		await ctx.db.insert(schema.broadcasts).values([
+			{ channel: "room:1", data: "expired", event: null, createdAt: now - 20_000 },
+			{ channel: "room:1", data: "first", event: "msg", createdAt: now },
+			{ channel: "room:2", data: "other-channel", event: null, createdAt: now },
+			{ channel: "room:1", data: "second", event: null, createdAt: now },
+		]);
+
+		const allRoom1 = await broadcaster.replay("room:1", "0");
+		expect(allRoom1).toHaveLength(2);
+		expect(allRoom1[0]).toEqual({
+			id: expect.any(String),
+			data: "first",
+			event: "msg",
+		});
+		expect(allRoom1[1]).toEqual({
+			id: expect.any(String),
+			data: "second",
+			event: undefined,
+		});
+
+		const afterFirst = await broadcaster.replay("room:1", allRoom1[0]?.id ?? "0");
+		expect(afterFirst).toEqual([allRoom1[1]]);
+
+		expect(await broadcaster.replay("room:1", "")).toEqual([]);
+		expect(await broadcaster.replay("room:1", "-1")).toEqual([]);
+		expect(await broadcaster.replay("room:1", "1.5")).toEqual([]);
+		expect(await broadcaster.replay("room:1", "abc")).toEqual([]);
+		expect(await broadcaster.replay("room:1", "99999999999999999999")).toEqual([]);
 	});
 });

@@ -54,10 +54,13 @@ describe("PgDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("does not deliver messages published before subscribe (verifies cursor initialization)", async () => {
@@ -90,8 +93,8 @@ describe("PgDatabaseBroadcaster", () => {
 
 		await vi.waitFor(
 			() => {
-				expect(room1).toEqual([{ data: "for-room-1", event: undefined }]);
-				expect(room2).toEqual([{ data: "for-room-2", event: undefined }]);
+				expect(room1).toEqual([{ id: expect.any(String), data: "for-room-1", event: undefined }]);
+				expect(room2).toEqual([{ id: expect.any(String), data: "for-room-2", event: undefined }]);
 			},
 			{ timeout: 2000, interval: 20 },
 		);
@@ -139,10 +142,13 @@ describe("PgDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("rows older than retentionSeconds are deleted on publish", async () => {
@@ -236,7 +242,10 @@ describe("PgDatabaseBroadcaster", () => {
 		await publisher.publish("room:1", { data: "from-another-instance" });
 
 		await vi.waitFor(
-			() => expect(received).toEqual([{ data: "from-another-instance", event: undefined }]),
+			() =>
+				expect(received).toEqual([
+					{ id: expect.any(String), data: "from-another-instance", event: undefined },
+				]),
 			{ timeout: 2000, interval: 20 },
 		);
 	});
@@ -258,10 +267,13 @@ describe("PgDatabaseBroadcaster", () => {
 			createdAt: Date.now(),
 		});
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "tx-higher", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: "10", data: "tx-higher", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 
 		await ctx.db.insert(schema.broadcasts).values({
 			id: 5,
@@ -376,13 +388,125 @@ describe("PgDatabaseBroadcaster", () => {
 
 			await broadcaster.publish("room:1", { data: "after-resub" });
 			await vi.waitFor(
-				() => expect(receivedSecond).toEqual([{ data: "after-resub", event: undefined }]),
+				() =>
+					expect(receivedSecond).toEqual([
+						{ id: expect.any(String), data: "after-resub", event: undefined },
+					]),
 				{ timeout: 2000, interval: 20 },
 			);
 		} finally {
 			resolveGate?.();
 			unsubSecond?.();
 			querySpy.mockRestore();
+		}
+	});
+
+	test("replay returns channel-scoped messages after afterId within retentionSeconds and coordinates commitLagMs gaps", async () => {
+		const broadcaster = new PgDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			retentionSeconds: 10,
+			commitLagMs: 1000,
+		});
+
+		const now = Date.now();
+		await ctx.db.insert(schema.broadcasts).values([
+			{ channel: "room:1", data: "expired", event: null, createdAt: now - 20_000 },
+			{ channel: "room:1", data: "first", event: "msg", createdAt: now },
+			{ channel: "room:2", data: "other-channel", event: null, createdAt: now },
+			{ channel: "room:1", data: "second", event: null, createdAt: now },
+		]);
+
+		const allRoom1 = await broadcaster.replay("room:1", "0");
+		expect(allRoom1).toHaveLength(2);
+		expect(allRoom1[0]).toEqual({ id: expect.any(String), data: "first", event: "msg" });
+		expect(allRoom1[1]).toEqual({ id: expect.any(String), data: "second", event: undefined });
+		expect(await broadcaster.replay("room:1", allRoom1[0]?.id ?? "0")).toEqual([allRoom1[1]]);
+		expect(await broadcaster.replay("room:1", "bad-id")).toEqual([]);
+
+		// Late-commit gap coordination: subscribe on both rooms, insert higher committed row + gap,
+		// replay room:1 from before the gap, then insert late-committing row into the gap.
+		const room1Live: BroadcastMessage[] = [];
+		const room2Live: BroadcastMessage[] = [];
+		const unsub1 = broadcaster.subscribe("room:1", (m) => room1Live.push(m));
+		const unsub2 = broadcaster.subscribe("room:2", (m) => room2Live.push(m));
+		await sleep(50);
+
+		const highId = 100;
+		const siblingId = 96;
+		const lateId = 95;
+		await ctx.db.insert(schema.broadcasts).values([
+			{
+				id: siblingId,
+				channel: "room:2",
+				data: "room2-existing",
+				event: null,
+				createdAt: Date.now(),
+			},
+			{ id: highId, channel: "room:1", data: "room1-high", event: null, createdAt: Date.now() },
+		]);
+
+		const replayedGap = await broadcaster.replay("room:1", "93");
+		expect(replayedGap).toEqual([{ id: String(highId), data: "room1-high", event: undefined }]);
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: lateId,
+			channel: "room:1",
+			data: "room1-late-commit",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await vi.waitFor(
+			() =>
+				expect(
+					room1Live.some((m) => m.id === String(lateId) && m.data === "room1-late-commit"),
+				).toBe(true),
+			{ timeout: 2000, interval: 20 },
+		);
+		await sleep(60);
+		expect(room1Live.filter((m) => m.id === String(lateId))).toHaveLength(1);
+		expect(room2Live.filter((m) => m.id === String(siblingId)).length).toBeLessThanOrEqual(1);
+
+		unsub1();
+		unsub2();
+	});
+
+	test("replay gap tracking does not surface un-GCd expired rows on subsequent pollOnce", async () => {
+		const broadcaster = new PgDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			retentionSeconds: 10,
+			commitLagMs: 1000,
+		});
+
+		const now = Date.now();
+		await ctx.db.insert(schema.broadcasts).values([
+			{ id: 10, channel: "room:1", data: "client-last-seen", event: null, createdAt: now - 2_000 },
+			{ id: 11, channel: "room:1", data: "expired-ungcd", event: null, createdAt: now - 20_000 },
+			{ id: 12, channel: "room:1", data: "fresh-replayed", event: null, createdAt: now },
+		]);
+
+		const live: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+		try {
+			const replayed = await broadcaster.replay("room:1", "10");
+			expect(replayed).toEqual([{ id: "12", data: "fresh-replayed", event: undefined }]);
+
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 13,
+				channel: "room:1",
+				data: "after-replay",
+				event: null,
+				createdAt: Date.now(),
+			});
+
+			await vi.waitFor(
+				() => expect(live.some((m) => m.id === "13" && m.data === "after-replay")).toBe(true),
+				{ timeout: 2000, interval: 20 },
+			);
+			await sleep(60);
+			expect(live.some((m) => m.id === "11" || m.data === "expired-ungcd")).toBe(false);
+		} finally {
+			unsub();
 		}
 	});
 });
