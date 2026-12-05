@@ -67,9 +67,23 @@ const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
 const DEFAULT_COMMIT_LAG_MS = 5000;
 const MAX_PENDING_GAP_RANGES = 64;
+const MAX_RECENTLY_DELIVERED_GAP_IDS = 1024;
+const DECIMAL_ID_RE = /^[0-9]+$/;
+
+const parseAfterId = (afterId: string): number | null => {
+	if (!DECIMAL_ID_RE.test(afterId)) return null;
+	const parsed = Number(afterId);
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+};
 
 type Listener = (message: BroadcastMessage) => void;
-type PendingGapRange = { fromId: number; toId: number; expiresAt: number };
+type PendingGapRange = {
+	fromId: number;
+	toId: number;
+	expiresAt: number;
+	channel?: string;
+	minCreatedAt?: number;
+};
 
 export class PgDatabaseBroadcaster<
 	TQueryResult extends PgQueryResultHKT,
@@ -84,9 +98,12 @@ export class PgDatabaseBroadcaster<
 
 	private readonly listenersByChannel = new Map<string, Set<Listener>>();
 	private readonly pendingGaps: PendingGapRange[] = [];
+	private readonly recentlyDeliveredGapIds = new Map<number, number>();
 	private polling = false;
 	private pollGeneration = 0;
 	private cursor: number | undefined;
+	private activeReplays = 0;
+	private pendingReplayCursor: number | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private publishCount = 0;
 
@@ -161,19 +178,127 @@ export class PgDatabaseBroadcaster<
 		};
 	}
 
+	/**
+	 * Replays retained messages on `channel` with `id > afterId` within
+	 * `retentionSeconds`, ordered ascending by `id` (bounded by `pollLimit`).
+	 * When polling with `commitLagMs > 0`, also records any skipped ID intervals
+	 * up to the current tip ID so late-committing lower-ID transactions still
+	 * arrive on the subsequent poll.
+	 */
+	async replay(channel: string, afterId: string): Promise<BroadcastMessage[]> {
+		const parsedAfterId = parseAfterId(afterId);
+		if (parsedAfterId === null) return [];
+
+		const now = Date.now();
+		const cutoff = now - this.retentionSeconds * 1000;
+		const generation = this.polling ? this.pollGeneration : null;
+		if (generation !== null) {
+			this.activeReplays += 1;
+		}
+
+		try {
+			const [maxRow] =
+				generation !== null
+					? await this.db.select({ maxId: max(this.table.id) }).from(this.table)
+					: [];
+			const snapshotMaxId = maxRow?.maxId ?? 0;
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				this.pendingReplayCursor =
+					this.pendingReplayCursor === undefined
+						? snapshotMaxId
+						: Math.min(this.pendingReplayCursor, snapshotMaxId);
+			}
+
+			const rows = await this.db
+				.select({
+					id: this.table.id,
+					data: this.table.data,
+					event: this.table.event,
+					createdAt: this.table.createdAt,
+				})
+				.from(this.table)
+				.where(
+					and(
+						eq(this.table.channel, channel),
+						gt(this.table.id, parsedAfterId),
+						gte(this.table.createdAt, cutoff),
+					),
+				)
+				.orderBy(asc(this.table.id))
+				.limit(this.pollLimit);
+
+			if (
+				generation !== null &&
+				!this.isStaleGeneration(generation) &&
+				this.commitLagMs > 0 &&
+				rows.length < this.pollLimit
+			) {
+				this.pruneRecentlyDeliveredIds(now);
+				const effectiveCursor = this.cursor ?? this.pendingReplayCursor ?? snapshotMaxId;
+				const gapCeiling = Math.min(snapshotMaxId, effectiveCursor);
+				if (gapCeiling > parsedAfterId) {
+					const expiresAt = now + this.commitLagMs;
+					const recentCutoff = now - this.commitLagMs;
+					let prevId = parsedAfterId;
+					for (const row of rows) {
+						if (row.id > gapCeiling) break;
+						if (row.createdAt < recentCutoff) {
+							prevId = row.id;
+							continue;
+						}
+						if (row.id > prevId + 1) {
+							this.recordReplayGapRange(prevId + 1, row.id - 1, expiresAt, channel, cutoff, now);
+						}
+						prevId = row.id;
+					}
+					if (gapCeiling > prevId) {
+						this.recordReplayGapRange(prevId + 1, gapCeiling, expiresAt, channel, cutoff, now);
+					}
+				}
+			}
+
+			return rows.map((row) => ({
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			}));
+		} finally {
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				if (this.activeReplays > 0) {
+					this.activeReplays -= 1;
+				}
+				if (
+					this.activeReplays === 0 &&
+					this.cursor === undefined &&
+					this.pendingReplayCursor !== undefined
+				) {
+					this.cursor = this.pendingReplayCursor;
+					this.pendingReplayCursor = undefined;
+					this.scheduleNextPoll(0, generation);
+				}
+			}
+		}
+	}
+
 	/** Same contract as the like-named method in `sqlite_database_broadcaster.ts` (resets cursor/gaps and starts). */
 	private startPolling(): void {
 		this.pollGeneration += 1;
 		this.polling = true;
 		this.cursor = undefined;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		this.pendingGaps.length = 0;
+		this.recentlyDeliveredGapIds.clear();
 		this.scheduleNextPoll(0, this.pollGeneration);
 	}
 
 	private stopPolling(): void {
 		this.pollGeneration += 1;
 		this.polling = false;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		this.pendingGaps.length = 0;
+		this.recentlyDeliveredGapIds.clear();
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
@@ -195,17 +320,103 @@ export class PgDatabaseBroadcaster<
 		return !this.polling || generation !== this.pollGeneration;
 	}
 
-	private recordPendingGap(fromId: number, toId: number, expiresAt: number): void {
-		this.pendingGaps.push({ fromId, toId, expiresAt });
-		while (this.pendingGaps.length > MAX_PENDING_GAP_RANGES) {
-			this.pendingGaps.shift();
+	private evictGapForCapacity(incomingIsReplay: boolean): boolean {
+		if (this.pendingGaps.length < MAX_PENDING_GAP_RANGES) return true;
+		const replayIndex = this.pendingGaps.findIndex((gap) => gap.channel !== undefined);
+		if (replayIndex !== -1) {
+			this.pendingGaps.splice(replayIndex, 1);
+			return true;
+		}
+		if (incomingIsReplay) {
+			return false;
+		}
+		this.pendingGaps.shift();
+		return true;
+	}
+
+	private recordPendingGap(
+		fromId: number,
+		toId: number,
+		expiresAt: number,
+		channel?: string,
+		minCreatedAt?: number,
+	): void {
+		const existing = this.pendingGaps.find(
+			(gap) => gap.fromId === fromId && gap.toId === toId && gap.channel === channel,
+		);
+		if (existing) {
+			existing.expiresAt = Math.max(existing.expiresAt, expiresAt);
+			if (minCreatedAt !== undefined && existing.minCreatedAt !== undefined) {
+				existing.minCreatedAt = Math.min(existing.minCreatedAt, minCreatedAt);
+			}
+			return;
+		}
+
+		if (!this.evictGapForCapacity(channel !== undefined)) {
+			return;
+		}
+		this.pendingGaps.push({ fromId, toId, expiresAt, channel, minCreatedAt });
+	}
+
+	private recordReplayGapRange(
+		fromId: number,
+		toId: number,
+		expiresAt: number,
+		channel: string,
+		minCreatedAt: number,
+		now: number,
+	): void {
+		const blocked: number[] = [];
+		for (const [id, idExpiresAt] of this.recentlyDeliveredGapIds) {
+			if (idExpiresAt > now && id >= fromId && id <= toId) {
+				blocked.push(id);
+			}
+		}
+		if (blocked.length === 0) {
+			this.recordPendingGap(fromId, toId, expiresAt, channel, minCreatedAt);
+			return;
+		}
+		blocked.sort((a, b) => a - b);
+		let start = fromId;
+		for (const id of blocked) {
+			if (id > start) {
+				this.recordPendingGap(start, id - 1, expiresAt, channel, minCreatedAt);
+			}
+			start = id + 1;
+		}
+		if (start <= toId) {
+			this.recordPendingGap(start, toId, expiresAt, channel, minCreatedAt);
 		}
 	}
 
-	private removeIdFromPendingGaps(id: number): void {
+	private recordRecentlyDeliveredId(id: number, expiresAt: number): void {
+		this.recentlyDeliveredGapIds.set(id, expiresAt);
+		while (this.recentlyDeliveredGapIds.size > MAX_RECENTLY_DELIVERED_GAP_IDS) {
+			const oldestKey = this.recentlyDeliveredGapIds.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.recentlyDeliveredGapIds.delete(oldestKey);
+		}
+	}
+
+	private pruneRecentlyDeliveredIds(now: number): void {
+		for (const [id, expiresAt] of this.recentlyDeliveredGapIds) {
+			if (expiresAt <= now) {
+				this.recentlyDeliveredGapIds.delete(id);
+			}
+		}
+	}
+
+	private removeIdFromPendingGaps(id: number, channel: string): void {
 		for (let i = this.pendingGaps.length - 1; i >= 0; i -= 1) {
 			const gap = this.pendingGaps[i];
-			if (!gap || id < gap.fromId || id > gap.toId) continue;
+			if (
+				!gap ||
+				(gap.channel !== undefined && gap.channel !== channel) ||
+				id < gap.fromId ||
+				id > gap.toId
+			) {
+				continue;
+			}
 
 			if (gap.fromId === gap.toId) {
 				this.pendingGaps.splice(i, 1);
@@ -217,13 +428,30 @@ export class PgDatabaseBroadcaster<
 				this.pendingGaps.splice(
 					i,
 					1,
-					{ fromId: gap.fromId, toId: id - 1, expiresAt: gap.expiresAt },
-					{ fromId: id + 1, toId: gap.toId, expiresAt: gap.expiresAt },
+					{
+						fromId: gap.fromId,
+						toId: id - 1,
+						expiresAt: gap.expiresAt,
+						channel: gap.channel,
+						minCreatedAt: gap.minCreatedAt,
+					},
+					{
+						fromId: id + 1,
+						toId: gap.toId,
+						expiresAt: gap.expiresAt,
+						channel: gap.channel,
+						minCreatedAt: gap.minCreatedAt,
+					},
 				);
 			}
 		}
 		while (this.pendingGaps.length > MAX_PENDING_GAP_RANGES) {
-			this.pendingGaps.shift();
+			const replayIndex = this.pendingGaps.findIndex((gap) => gap.channel !== undefined);
+			if (replayIndex !== -1) {
+				this.pendingGaps.splice(replayIndex, 1);
+			} else {
+				this.pendingGaps.shift();
+			}
 		}
 	}
 
@@ -234,6 +462,7 @@ export class PgDatabaseBroadcaster<
 				this.pendingGaps.splice(i, 1);
 			}
 		}
+		this.pruneRecentlyDeliveredIds(now);
 	}
 
 	/**
@@ -268,8 +497,9 @@ export class PgDatabaseBroadcaster<
 		if (this.isStaleGeneration(generation)) return false;
 
 		if (this.cursor === undefined) {
+			if (this.activeReplays > 0) return false;
 			const [row] = await this.db.select({ maxId: max(this.table.id) }).from(this.table);
-			if (this.isStaleGeneration(generation)) return false;
+			if (this.isStaleGeneration(generation) || this.activeReplays > 0) return false;
 			this.cursor = row?.maxId ?? 0;
 			return false;
 		}
@@ -278,12 +508,23 @@ export class PgDatabaseBroadcaster<
 		if (channels.length === 0) return false;
 
 		let hasMore = false;
-		if (this.pendingGaps.length > 0) {
-			const gapPredicates = this.pendingGaps.map((gap) =>
-				gap.fromId === gap.toId
-					? eq(this.table.id, gap.fromId)
-					: and(gte(this.table.id, gap.fromId), lte(this.table.id, gap.toId)),
-			);
+		const activeGaps = this.pendingGaps.filter(
+			(gap) => gap.channel === undefined || this.listenersByChannel.has(gap.channel),
+		);
+		if (activeGaps.length > 0) {
+			const gapPredicates = activeGaps.map((gap) => {
+				const idCondition =
+					gap.fromId === gap.toId
+						? eq(this.table.id, gap.fromId)
+						: and(gte(this.table.id, gap.fromId), lte(this.table.id, gap.toId));
+				const scopedCondition =
+					gap.channel !== undefined
+						? and(eq(this.table.channel, gap.channel), idCondition)
+						: and(inArray(this.table.channel, channels), idCondition);
+				return gap.minCreatedAt !== undefined
+					? and(scopedCondition, gte(this.table.createdAt, gap.minCreatedAt))
+					: scopedCondition;
+			});
 			const gapCondition = gapPredicates.length === 1 ? gapPredicates[0] : or(...gapPredicates);
 			const gapRows = await this.db
 				.select({
@@ -293,15 +534,23 @@ export class PgDatabaseBroadcaster<
 					event: this.table.event,
 				})
 				.from(this.table)
-				.where(and(inArray(this.table.channel, channels), gapCondition))
+				.where(gapCondition)
 				.orderBy(asc(this.table.id))
 				.limit(this.pollLimit);
 
 			if (this.isStaleGeneration(generation)) return false;
 
+			const gapNow = Date.now();
 			for (const row of gapRows) {
-				this.removeIdFromPendingGaps(row.id);
-				this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+				this.removeIdFromPendingGaps(row.id, row.channel);
+				if (this.commitLagMs > 0) {
+					this.recordRecentlyDeliveredId(row.id, gapNow + this.commitLagMs);
+				}
+				this.dispatch(row.channel, {
+					id: String(row.id),
+					data: row.data,
+					event: row.event ?? undefined,
+				});
 				if (this.isStaleGeneration(generation)) return false;
 			}
 
@@ -334,12 +583,19 @@ export class PgDatabaseBroadcaster<
 
 		const recordedAt = Date.now();
 		for (const row of rows) {
-			if (this.commitLagMs > 0 && row.id > cursor + 1) {
-				this.recordPendingGap(cursor + 1, row.id - 1, recordedAt + this.commitLagMs);
+			if (this.commitLagMs > 0) {
+				if (row.id > cursor + 1) {
+					this.recordPendingGap(cursor + 1, row.id - 1, recordedAt + this.commitLagMs);
+				}
+				this.recordRecentlyDeliveredId(row.id, recordedAt + this.commitLagMs);
 			}
 			cursor = row.id;
 			this.cursor = cursor;
-			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			this.dispatch(row.channel, {
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			});
 			if (this.isStaleGeneration(generation)) return false;
 		}
 

@@ -70,10 +70,13 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("does not deliver messages published before subscribe (verifies cursor initialization)", async () => {
@@ -106,8 +109,8 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 
 		await vi.waitFor(
 			() => {
-				expect(room1).toEqual([{ data: "for-room-1", event: undefined }]);
-				expect(room2).toEqual([{ data: "for-room-2", event: undefined }]);
+				expect(room1).toEqual([{ id: expect.any(String), data: "for-room-1", event: undefined }]);
+				expect(room2).toEqual([{ id: expect.any(String), data: "for-room-2", event: undefined }]);
 			},
 			{ timeout: 2000, interval: 20 },
 		);
@@ -155,10 +158,13 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 
 		await broadcaster.publish("room:1", { data: "hello" });
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "hello", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: expect.any(String), data: "hello", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 	});
 
 	test("rows older than retentionSeconds are deleted on publish", async () => {
@@ -254,7 +260,10 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 		await publisher.publish("room:1", { data: "from-another-instance" });
 
 		await vi.waitFor(
-			() => expect(received).toEqual([{ data: "from-another-instance", event: undefined }]),
+			() =>
+				expect(received).toEqual([
+					{ id: expect.any(String), data: "from-another-instance", event: undefined },
+				]),
 			{ timeout: 2000, interval: 20 },
 		);
 	});
@@ -276,10 +285,13 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 			createdAt: Date.now(),
 		});
 
-		await vi.waitFor(() => expect(received).toEqual([{ data: "tx-higher", event: undefined }]), {
-			timeout: 2000,
-			interval: 20,
-		});
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: "10", data: "tx-higher", event: undefined }]),
+			{
+				timeout: 2000,
+				interval: 20,
+			},
+		);
 
 		await ctx.db.insert(schema.broadcasts).values({
 			id: 5,
@@ -391,13 +403,266 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 
 			await broadcaster.publish("room:1", { data: "after-resub" });
 			await vi.waitFor(
-				() => expect(receivedSecond).toEqual([{ data: "after-resub", event: undefined }]),
+				() =>
+					expect(receivedSecond).toEqual([
+						{ id: expect.any(String), data: "after-resub", event: undefined },
+					]),
 				{ timeout: 2000, interval: 20 },
 			);
 		} finally {
 			resolveGate?.();
 			unsubSecond?.();
 			querySpy.mockRestore();
+		}
+	});
+
+	test("replay returns channel-scoped messages after afterId within retentionSeconds and coordinates commitLagMs gaps", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			retentionSeconds: 10,
+			commitLagMs: 1000,
+		});
+
+		const now = Date.now();
+		await ctx.db.insert(schema.broadcasts).values([
+			{ channel: "room:1", data: "expired", event: null, createdAt: now - 20_000 },
+			{ channel: "room:1", data: "first", event: "msg", createdAt: now },
+			{ channel: "room:2", data: "other-channel", event: null, createdAt: now },
+			{ channel: "room:1", data: "second", event: null, createdAt: now },
+		]);
+
+		const allRoom1 = await broadcaster.replay("room:1", "0");
+		expect(allRoom1).toHaveLength(2);
+		expect(allRoom1[0]).toEqual({ id: expect.any(String), data: "first", event: "msg" });
+		expect(allRoom1[1]).toEqual({ id: expect.any(String), data: "second", event: undefined });
+		expect(await broadcaster.replay("room:1", allRoom1[0]?.id ?? "0")).toEqual([allRoom1[1]]);
+		expect(await broadcaster.replay("room:1", "bad-id")).toEqual([]);
+
+		const room1Live: BroadcastMessage[] = [];
+		const room2Live: BroadcastMessage[] = [];
+		const unsub1 = broadcaster.subscribe("room:1", (m) => room1Live.push(m));
+		const unsub2 = broadcaster.subscribe("room:2", (m) => room2Live.push(m));
+		await sleep(50);
+
+		const highId = 100;
+		const siblingId = 96;
+		const lateId = 95;
+		await ctx.db.insert(schema.broadcasts).values([
+			{
+				id: siblingId,
+				channel: "room:2",
+				data: "room2-existing",
+				event: null,
+				createdAt: Date.now(),
+			},
+			{ id: highId, channel: "room:1", data: "room1-high", event: null, createdAt: Date.now() },
+		]);
+
+		const replayedGap = await broadcaster.replay("room:1", "93");
+		expect(replayedGap).toEqual([{ id: String(highId), data: "room1-high", event: undefined }]);
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: lateId,
+			channel: "room:1",
+			data: "room1-late-commit",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await vi.waitFor(
+			() =>
+				expect(
+					room1Live.some((m) => m.id === String(lateId) && m.data === "room1-late-commit"),
+				).toBe(true),
+			{ timeout: 2000, interval: 20 },
+		);
+		await sleep(60);
+		expect(room1Live.filter((m) => m.id === String(lateId))).toHaveLength(1);
+		expect(room2Live.filter((m) => m.id === String(siblingId)).length).toBeLessThanOrEqual(1);
+
+		unsub1();
+		unsub2();
+	});
+
+	test("replay gap tracking does not surface un-GCd expired rows on subsequent pollOnce", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			retentionSeconds: 10,
+			commitLagMs: 1000,
+		});
+
+		const now = Date.now();
+		await ctx.db.insert(schema.broadcasts).values([
+			{ id: 10, channel: "room:1", data: "client-last-seen", event: null, createdAt: now - 2_000 },
+			{ id: 11, channel: "room:1", data: "expired-ungcd", event: null, createdAt: now - 20_000 },
+			{ id: 12, channel: "room:1", data: "fresh-replayed", event: null, createdAt: now },
+		]);
+
+		const live: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+		try {
+			const replayed = await broadcaster.replay("room:1", "10");
+			expect(replayed).toEqual([{ id: "12", data: "fresh-replayed", event: undefined }]);
+
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 13,
+				channel: "room:1",
+				data: "after-replay",
+				event: null,
+				createdAt: Date.now(),
+			});
+
+			await vi.waitFor(
+				() => expect(live.some((m) => m.id === "13" && m.data === "after-replay")).toBe(true),
+				{ timeout: 2000, interval: 20 },
+			);
+			await sleep(60);
+			expect(live.some((m) => m.id === "11" || m.data === "expired-ungcd")).toBe(false);
+		} finally {
+			unsub();
+		}
+	});
+
+	test("defers cold-start cursor initialization during active replay so concurrent publishes are never skipped", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 0,
+		});
+		await broadcaster.publish("room:1", { data: "before-sub" });
+		const [beforeRow] = await ctx.db.select({ id: schema.broadcasts.id }).from(schema.broadcasts);
+		if (!beforeRow) throw new Error("expected before-sub row to be inserted");
+		const beforeSubId = String(beforeRow.id);
+
+		const originalQuery = ctx.connection.query.bind(ctx.connection);
+		let replayIntercepted = false;
+		let resolveGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		let markReplayRead: (() => void) | undefined;
+		const replayRead = new Promise<void>((resolve) => {
+			markReplayRead = resolve;
+		});
+
+		const querySpy = vi.spyOn(ctx.connection, "query").mockImplementation((async (
+			...args: Parameters<typeof originalQuery>
+		) => {
+			const [firstArg] = args;
+			const sqlText = (
+				typeof firstArg === "string"
+					? firstArg
+					: typeof firstArg === "object" &&
+						  firstArg !== null &&
+						  "sql" in firstArg &&
+						  typeof firstArg.sql === "string"
+						? firstArg.sql
+						: ""
+			).toLowerCase();
+			const result = await originalQuery(...args);
+			if (!replayIntercepted && sqlText.includes("created_at") && sqlText.includes("where")) {
+				replayIntercepted = true;
+				markReplayRead?.();
+				await gate;
+			}
+			return result;
+		}) as typeof ctx.connection.query);
+
+		const live: BroadcastMessage[] = [];
+		let unsub: (() => void) | undefined;
+		try {
+			unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+			const replayPromise = broadcaster.replay("room:1", beforeSubId);
+
+			await replayRead;
+			await broadcaster.publish("room:1", { data: "concurrent-live" });
+			await sleep(50);
+			resolveGate?.();
+
+			expect(await replayPromise).toEqual([]);
+			await vi.waitFor(() => expect(live.some((m) => m.data === "concurrent-live")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+		} finally {
+			resolveGate?.();
+			unsub?.();
+			querySpy.mockRestore();
+		}
+	});
+
+	test("replay avoids re-registering recently delivered gap IDs and never evicts live gaps", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 1000,
+			pollLimit: 100,
+		});
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 93,
+			channel: "room:1",
+			data: "base",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		const live: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+		try {
+			await sleep(40);
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 96,
+				channel: "room:1",
+				data: "m-96",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "96")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 95,
+				channel: "room:1",
+				data: "m-95",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "95")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			const liveRows = Array.from({ length: 64 }, (_, i) => ({
+				id: 102 + i * 2,
+				channel: "room:1",
+				data: `live-${102 + i * 2}`,
+				event: null,
+				createdAt: Date.now(),
+			}));
+			await ctx.db.insert(schema.broadcasts).values(liveRows);
+			await vi.waitFor(() => expect(live.some((m) => m.id === "228")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			await broadcaster.replay("room:1", "93");
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 101,
+				channel: "room:1",
+				data: "late-live-101",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "101")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+			await sleep(60);
+			expect(live.filter((m) => m.id === "95")).toHaveLength(1);
+			expect(live.filter((m) => m.id === "101")).toHaveLength(1);
+		} finally {
+			unsub();
 		}
 	});
 });

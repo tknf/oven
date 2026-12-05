@@ -440,13 +440,19 @@ code)` (verifies against the pending secret, only then sets
 - **Database broadcasters guard against stale polls and out-of-order commits.**
   `{SQLite,Pg,MySql}DatabaseBroadcaster` tag each subscribe/unsubscribe cycle
   with a polling generation so an in-flight query cannot leak across
-  re-subscriptions, and PostgreSQL/MySQL track skipped auto-increment ID ranges
+  re-subscriptions, emit `BroadcastMessage.id` as stringified row IDs, and
+  implement `replay(channel, afterId)` bounded by `retentionSeconds` and
+  `pollLimit`. PostgreSQL and MySQL also track skipped auto-increment ID ranges
   for `commitLagMs` (default `5000`, `0` to disable) to deliver late-committing
-  transactions without duplicating higher IDs.
-- **`broadcastSse` bounds per-connection buffering (`maxQueueSize`, default `100`)
-  and skips invalid CR/LF `event` names.** Both conditions (plus stream write
-  failures) report via `options.onError`; queue overflow and write failures tear
-  down subscriptions and close the stream.
+  transactions without duplicating higher IDs, including channel-scoped gaps
+  discovered during `replay()`.
+- **`broadcastSse` emits `id:` fields, replays on `Last-Event-ID`, bounds
+  per-connection buffering (`maxQueueSize`, default `100`), and skips invalid
+  CR/LF/NUL `event`/`id` values.** Live subscriptions are registered before `replay()`
+  runs so concurrent live events are buffered and deduplicated against replayed IDs
+  (`options.lastEventId: null` disables replay). Overflow, validation errors,
+  replay failures, and stream write errors report via `options.onError`; queue
+  overflow, replay failures, and write failures close the stream cleanly.
 - **`DurableObjectBroadcaster` reconnects automatically with exponential
   backoff** (`reconnectInitialDelayMs`/`reconnectMaxDelayMs`, `reconnect: false`
   to opt out) — still at-most-once: a `publish` while the socket is down (or

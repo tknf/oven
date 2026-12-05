@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `rateLimit`, `normalizeRateLimitKey`, and `RateLimiter#attempt` (`@tknf/oven/security`) for Hono rate-limit middleware with fixed-length SHA-256 composite keys and quota metadata.
 - Added `AtomicFixedWindowCounter` (`@tknf/oven/kv`) and implemented atomic fixed-window increments across `{SQLite,Pg,MySql}DatabaseKeyValueStore` and `InMemoryKeyValueStore`.
 - Added `OAuthFlow` and `OAuthFlowError` (plus `OAuthClient#clientId` and `generateNonce`) under `@tknf/oven/auth` for session-bound OAuth 2.0 / OIDC login flows with PKCE, constant-time single-use `state` consumption, and `hono/jwt` `verifyWithJwks` ID token verification.
+- Added SSE `Last-Event-ID` emission and reconnect replay support (`BroadcastMessage#id`, `Broadcaster#replay`, `BroadcastSseOptions#lastEventId`, and `{SQLite,Pg,MySql}DatabaseBroadcaster#replay` with `commitLagMs` gap coordination under `@tknf/oven/realtime`).
 - Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
 - Added `WebhookVerifier` (`@tknf/oven/security`) for HMAC-SHA256 webhook signature verification, secret rotation, timestamp tolerance validation, bounded raw-body reads, and optional `KeyValueStore` replay protection.
 - Added `IdempotencyKeys` (`@tknf/oven/security`) middleware backed by `KeyValueStore` for `Idempotency-Key` response replay, request body-hash mismatch detection (`422`), and in-flight conflict (`409`) handling.

@@ -99,8 +99,9 @@ const DEFAULT_RECONNECT_MAX_DELAY_MS = 30000;
 /** Narrows an untrusted JSON value received over the WebSocket to `BroadcastMessage`. */
 const isBroadcastMessage = (value: unknown): value is BroadcastMessage => {
 	if (typeof value !== "object" || value === null) return false;
-	const { data, event } = value as Record<string, unknown>;
+	const { id, data, event } = value as Record<string, unknown>;
 	if (typeof data !== "string") return false;
+	if (id !== undefined && typeof id !== "string") return false;
 	return event === undefined || typeof event === "string";
 };
 

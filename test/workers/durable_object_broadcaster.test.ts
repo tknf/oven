@@ -248,4 +248,30 @@ describe("DurableObjectBroadcaster", () => {
 		await sleep(150);
 		expect(received).toEqual([]);
 	});
+
+	test("propagates optional message id and rejects non-string id payloads with 400", async () => {
+		const channel = "room:id-propagation";
+		const id = env.BROADCASTER.idFromName(channel);
+		const stub = env.BROADCASTER.get(id);
+
+		const badId = await stub.fetch("https://broadcaster/publish", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ id: 123, data: "wrong-id-type" }),
+		});
+		expect(badId.status).toBe(400);
+
+		const broadcaster = new DurableObjectBroadcaster(env.BROADCASTER);
+		const received: BroadcastMessage[] = [];
+		const unsubscribe = broadcaster.subscribe(channel, (message) => received.push(message));
+		await sleep(100);
+
+		await broadcaster.publish(channel, { id: "evt-42", event: "ping", data: "hello" });
+
+		await vi.waitFor(
+			() => expect(received).toEqual([{ id: "evt-42", event: "ping", data: "hello" }]),
+			{ timeout: 2000, interval: 20 },
+		);
+		unsubscribe();
+	});
 });

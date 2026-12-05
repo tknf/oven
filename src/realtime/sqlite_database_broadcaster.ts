@@ -74,7 +74,7 @@
  * (exceptions from `listener` are swallowed and never propagate to other
  * listeners or the `publish` caller, per the `Broadcaster` base contract).
  */
-import { and, asc, gt, inArray, lt, max } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, lt, max } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type {
 	AnySQLiteColumn,
@@ -142,6 +142,13 @@ const DEFAULT_RETENTION_SECONDS = 60;
 const DEFAULT_POLL_LIMIT = 1000;
 const DEFAULT_GC_INTERVAL = 100;
 const DEFAULT_COMMIT_LAG_MS = 5000;
+const DECIMAL_ID_RE = /^[0-9]+$/;
+
+const parseAfterId = (afterId: string): number | null => {
+	if (!DECIMAL_ID_RE.test(afterId)) return null;
+	const parsed = Number(afterId);
+	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+};
 
 type Listener = (message: BroadcastMessage) => void;
 
@@ -158,6 +165,8 @@ export class SQLiteDatabaseBroadcaster<
 	private polling = false;
 	private pollGeneration = 0;
 	private cursor: number | undefined;
+	private activeReplays = 0;
+	private pendingReplayCursor: number | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private publishCount = 0;
 
@@ -232,6 +241,73 @@ export class SQLiteDatabaseBroadcaster<
 	}
 
 	/**
+	 * Replays retained messages on `channel` with `id > afterId` within
+	 * `retentionSeconds`, ordered ascending by `id` (bounded by `pollLimit`).
+	 */
+	async replay(channel: string, afterId: string): Promise<BroadcastMessage[]> {
+		const parsedAfterId = parseAfterId(afterId);
+		if (parsedAfterId === null) return [];
+
+		const cutoff = Date.now() - this.retentionSeconds * 1000;
+		const generation = this.polling ? this.pollGeneration : null;
+		if (generation !== null) {
+			this.activeReplays += 1;
+		}
+
+		try {
+			const [maxRow] =
+				generation !== null
+					? await this.db.select({ maxId: max(this.table.id) }).from(this.table)
+					: [];
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				const snapshotMaxId = maxRow?.maxId ?? 0;
+				this.pendingReplayCursor =
+					this.pendingReplayCursor === undefined
+						? snapshotMaxId
+						: Math.min(this.pendingReplayCursor, snapshotMaxId);
+			}
+
+			const rows = await this.db
+				.select({
+					id: this.table.id,
+					data: this.table.data,
+					event: this.table.event,
+				})
+				.from(this.table)
+				.where(
+					and(
+						eq(this.table.channel, channel),
+						gt(this.table.id, parsedAfterId),
+						gte(this.table.createdAt, cutoff),
+					),
+				)
+				.orderBy(asc(this.table.id))
+				.limit(this.pollLimit);
+
+			return rows.map((row) => ({
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			}));
+		} finally {
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				if (this.activeReplays > 0) {
+					this.activeReplays -= 1;
+				}
+				if (
+					this.activeReplays === 0 &&
+					this.cursor === undefined &&
+					this.pendingReplayCursor !== undefined
+				) {
+					this.cursor = this.pendingReplayCursor;
+					this.pendingReplayCursor = undefined;
+					this.scheduleNextPoll(0, generation);
+				}
+			}
+		}
+	}
+
+	/**
 	 * Resets the cursor to the uninitialized state and starts polling. The
 	 * cursor reset is so that when subscriptions reach zero and stop, and then
 	 * `subscribe` is called again, "only receive messages after this restart
@@ -241,12 +317,16 @@ export class SQLiteDatabaseBroadcaster<
 		this.pollGeneration += 1;
 		this.polling = true;
 		this.cursor = undefined;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		this.scheduleNextPoll(0, this.pollGeneration);
 	}
 
 	private stopPolling(): void {
 		this.pollGeneration += 1;
 		this.polling = false;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
@@ -305,8 +385,9 @@ export class SQLiteDatabaseBroadcaster<
 		if (this.isStaleGeneration(generation)) return false;
 
 		if (this.cursor === undefined) {
+			if (this.activeReplays > 0) return false;
 			const [row] = await this.db.select({ maxId: max(this.table.id) }).from(this.table);
-			if (this.isStaleGeneration(generation)) return false;
+			if (this.isStaleGeneration(generation) || this.activeReplays > 0) return false;
 			this.cursor = row?.maxId ?? 0;
 			return false;
 		}
@@ -330,7 +411,11 @@ export class SQLiteDatabaseBroadcaster<
 
 		for (const row of rows) {
 			this.cursor = row.id;
-			this.dispatch(row.channel, { data: row.data, event: row.event ?? undefined });
+			this.dispatch(row.channel, {
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			});
 			if (this.isStaleGeneration(generation)) return false;
 		}
 

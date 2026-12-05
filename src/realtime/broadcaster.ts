@@ -17,6 +17,11 @@
  * in `@tknf/oven/cloudflare`), and this abstraction itself does not depend on any of them.
  */
 export type BroadcastMessage = {
+	/**
+	 * Optional event identifier used for SSE `id:` emission and `Last-Event-ID`
+	 * replay. DB-backed broadcasters populate this from the persisted row ID.
+	 */
+	id?: string;
 	/** Message body. Format (HTML snippet, JSON string, etc.) is the caller's contract. */
 	data: string;
 	/** Optional event name. Only used by protocols that support it, such as the SSE `event` field. */
@@ -34,4 +39,11 @@ export abstract class Broadcaster {
 	 * listener invocations or to the `publish` caller.
 	 */
 	abstract subscribe(channel: string, listener: (message: BroadcastMessage) => void): () => void;
+
+	/**
+	 * Optional replay hook implemented by persistent broadcasters (such as DB-backed
+	 * adapters) to return messages on `channel` strictly after `afterId` within
+	 * the retention window, in delivery order.
+	 */
+	replay?(channel: string, afterId: string): Promise<BroadcastMessage[]>;
 }
