@@ -15,12 +15,14 @@
  * this adapter importing nothing from `cloudflare:email`, so it can be
  * exercised by ordinary Node-based tests instead of requiring workerd.
  *
- * `EmailAttachment.content` must be a base64 string when a plain `string` is
- * passed (the binding does not treat a `string` as raw UTF-8 text). Any
- * `MailAttachment` with `encoding` other than `"base64"` is therefore
- * base64-encoded before being handed to the binding. Every attachment is
- * sent with `disposition: "attachment"`, since `MailMessage` has no
- * vocabulary for inline attachments.
+ * Cloudflare's `SendEmail` binding Base64-encodes `EmailAttachment.content` when
+ * composing MIME (treating a plain `string` as raw content rather than
+ * pre-encoded Base64, which would double-encode attachments). Therefore,
+ * `CloudflareEmailMailer` always passes raw bytes (`Uint8Array`, satisfying
+ * `ArrayBufferView`): `"base64"` attachments are decoded to bytes, and default
+ * `"utf8"` attachments are encoded with `TextEncoder`. Every attachment is sent
+ * with `disposition: "attachment"`, since `MailMessage` has no vocabulary for
+ * inline attachments.
  */
 import {
 	assertNoMailHeaderInjection,
@@ -30,24 +32,32 @@ import {
 	normalizeMailAddresses,
 } from "../mailer/mailer.js";
 
-/** Encodes `bytes` as a standard Base64 string (with `+`/`/` and `=` padding). */
-const encodeBase64 = (bytes: Uint8Array): string => {
-	let binary = "";
-	for (const byte of bytes) binary += String.fromCharCode(byte);
-
-	return btoa(binary);
+/** Decodes a standard Base64 string into raw bytes. */
+const decodeBase64 = (value: string, filename: string): Uint8Array<ArrayBuffer> => {
+	let binary: string;
+	try {
+		binary = atob(value);
+	} catch (error) {
+		throw new Error(`CloudflareEmailMailer: invalid base64 content for attachment "${filename}"`, {
+			cause: error,
+		});
+	}
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) {
+		bytes[i] = binary.charCodeAt(i);
+	}
+	return bytes;
 };
 
 /**
- * Converts a `MailAttachment`'s `content` into the base64 string the binding
- * requires. `"base64"`-encoded content is passed through as-is; otherwise the
- * UTF-8 text is encoded to bytes first (via `TextEncoder`, so non-ASCII text
- * survives) and then base64-encoded.
+ * Converts a `MailAttachment`'s `content` into raw bytes (`Uint8Array`) for
+ * the binding. `"base64"`-encoded content is decoded into bytes; otherwise
+ * (default `"utf8"`) the text is UTF-8 encoded via `TextEncoder`.
  */
-const toBase64Content = (attachment: MailAttachment): string =>
+const toAttachmentBytes = (attachment: MailAttachment): Uint8Array<ArrayBuffer> =>
 	attachment.encoding === "base64"
-		? attachment.content
-		: encodeBase64(new TextEncoder().encode(attachment.content));
+		? decodeBase64(attachment.content, attachment.filename)
+		: new TextEncoder().encode(attachment.content);
 
 /** Converts `MailMessage.attachments` into the binding's `EmailAttachment[]` shape. */
 const buildAttachments = (
@@ -59,7 +69,7 @@ const buildAttachments = (
 		disposition: "attachment",
 		filename: attachment.filename,
 		type: attachment.contentType,
-		content: toBase64Content(attachment),
+		content: toAttachmentBytes(attachment),
 	}));
 };
 
