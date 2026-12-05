@@ -27,7 +27,7 @@
  * the same as for `SQLiteDatabaseSessionStorage` (see the module JSDoc in
  * `sqlite_database_session_storage.ts`).
  */
-import { eq } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
@@ -94,26 +94,47 @@ export class MySqlDatabaseSessionStorage<
 	}
 
 	/**
-	 * When `session.needsRegeneration` is set, issues a new id as a defense against
-	 * session fixation attacks, deletes the row under the old id, and saves under
-	 * the new id (never leaving the old id behind).
+	 * Persists session changes.
+	 *
+	 * - New sessions (`!session.id`) or regenerated sessions (`session.needsRegeneration`)
+	 *   insert a row under a fresh id (deleting the old id first on regeneration).
+	 * - Existing sessions issue a conditional `UPDATE` scoped to unexpired rows (which
+	 *   never inserts a deleted row) and re-verify row existence so a concurrent
+	 *   `destroy()` cannot be resurrected by an in-flight request.
 	 */
 	async commit(session: Session): Promise<string> {
+		if (session.isDestroyed) return this.buildDestroyCookie();
+
 		const oldId = session.id;
-		const id = session.needsRegeneration || !oldId ? generateSessionId() : oldId;
-		const expiresAt = Date.now() + this.ttlSeconds * 1000;
+		const now = Date.now();
+		const expiresAt = now + this.ttlSeconds * 1000;
 		const data = JSON.stringify(session.data);
 
-		if (session.needsRegeneration && oldId) {
-			await this.db.delete(this.table).where(eq(this.table.id, oldId));
+		if (session.needsRegeneration || !oldId) {
+			const id = generateSessionId();
+			if (session.needsRegeneration && oldId) {
+				await this.db.delete(this.table).where(eq(this.table.id, oldId));
+			}
+			await this.db.insert(this.table).values({ id, data, expiresAt });
+			session.acknowledgeRegeneration();
+			return this.buildCommitCookie(id);
 		}
-		await this.db
-			.insert(this.table)
-			.values({ id, data, expiresAt })
-			.onDuplicateKeyUpdate({ set: { data, expiresAt } });
-		session.acknowledgeRegeneration();
 
-		return this.buildCommitCookie(id);
+		await this.db
+			.update(this.table)
+			.set({ data, expiresAt })
+			.where(and(eq(this.table.id, oldId), gt(this.table.expiresAt, now)));
+		const [existing] = await this.db
+			.select({ id: this.table.id })
+			.from(this.table)
+			.where(and(eq(this.table.id, oldId), gt(this.table.expiresAt, now)))
+			.limit(1);
+		if (!existing) {
+			session.markDestroyed();
+			return this.buildDestroyCookie();
+		}
+
+		return this.buildCommitCookie(oldId);
 	}
 
 	async destroy(session: Session): Promise<string> {

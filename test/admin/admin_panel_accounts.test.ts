@@ -294,17 +294,15 @@ describe("AdminPanel accounts integration", () => {
 	};
 
 	/**
-	 * Runs the full built-in login flow: `GET /admin/login` for the session
-	 * cookie and CSRF token, then `POST /admin/login` with the credentials.
-	 * Returns the login response, the (post-regeneration) session cookie, and
-	 * the CSRF token — which stays valid after login because `Session#regenerate`
-	 * keeps the session data (including the CSRF secret).
+	 * Walks the full login UI flow (`GET /admin/login` -> extract CSRF -> `POST /admin/login`).
+	 * Because login rotates the CSRF secret, follows the post-login redirect to fetch the
+	 * fresh CSRF token when present, while also returning `preLoginToken`.
 	 */
 	const loginAs = async (app: Hono<SessionEnv>, username: string, password: string) => {
 		const pageRes = await app.request("/admin/login");
 		const pageCookie = pageRes.headers.get("Set-Cookie");
 		if (!pageCookie) throw new Error("Set-Cookie was not issued on GET /admin/login");
-		const token = extractCsrfToken(await pageRes.text());
+		const preLoginToken = extractCsrfToken(await pageRes.text());
 
 		const loginRes = await app.request("/admin/login", {
 			method: "POST",
@@ -312,11 +310,21 @@ describe("AdminPanel accounts integration", () => {
 				"content-type": "application/x-www-form-urlencoded",
 				Cookie: toCookieHeader(pageCookie),
 			},
-			body: new URLSearchParams({ username, password, csrf_token: token }).toString(),
+			body: new URLSearchParams({ username, password, csrf_token: preLoginToken }).toString(),
 		});
 		const loginCookie = loginRes.headers.get("Set-Cookie");
 		const cookie = toCookieHeader(loginCookie ?? pageCookie);
-		return { loginRes, cookie, token };
+
+		let token = preLoginToken;
+		if (loginRes.status === 303) {
+			const nextRes = await app.request(loginRes.headers.get("location") ?? "/admin", {
+				headers: { Cookie: cookie },
+			});
+			const match = (await nextRes.text()).match(/name="csrf_token" value="([^"]+)"/);
+			if (match?.[1]) token = match[1];
+		}
+
+		return { loginRes, cookie, token, preLoginToken };
 	};
 
 	describe("constructor validation", () => {
@@ -361,13 +369,27 @@ describe("AdminPanel accounts integration", () => {
 			const { app, users } = buildAccountsApp();
 			await users.createUser({ username: "alice", password: "password-1" });
 
-			const { loginRes, cookie } = await loginAs(app, "alice", "password-1");
+			const { loginRes, cookie, token, preLoginToken } = await loginAs(app, "alice", "password-1");
 
 			expect(loginRes.status).toBe(303);
 			expect(loginRes.headers.get("location")).toBe("/admin");
 
 			const dashboardRes = await app.request("/admin", { headers: { Cookie: cookie } });
 			expect(dashboardRes.status).toBe(200);
+
+			const preLoginTokenRes = await app.request("/admin/logout", {
+				method: "POST",
+				headers: { Cookie: cookie, "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ csrf_token: preLoginToken }).toString(),
+			});
+			expect(preLoginTokenRes.status).toBe(403);
+
+			const rotatedTokenRes = await app.request("/admin/logout", {
+				method: "POST",
+				headers: { Cookie: cookie, "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ csrf_token: token }).toString(),
+			});
+			expect(rotatedTokenRes.status).toBe(303);
 		});
 
 		test("POST /admin/login with wrong credentials re-renders the form with 401", async () => {
@@ -792,7 +814,7 @@ describe("AdminPanel accounts integration", () => {
 			const pageRes = await app.request("/admin/login");
 			const pageCookie = pageRes.headers.get("Set-Cookie");
 			if (!pageCookie) throw new Error("Set-Cookie was not issued on GET /admin/login");
-			const token = extractCsrfToken(await pageRes.text());
+			const preLoginToken = extractCsrfToken(await pageRes.text());
 
 			const loginRes = await app.request("/admin/login", {
 				method: "POST",
@@ -800,11 +822,22 @@ describe("AdminPanel accounts integration", () => {
 					"content-type": "application/x-www-form-urlencoded",
 					Cookie: toCookieHeader(pageCookie),
 				},
-				body: new URLSearchParams({ username, password, csrf_token: token }).toString(),
+				body: new URLSearchParams({ username, password, csrf_token: preLoginToken }).toString(),
 			});
 			const loginCookie = loginRes.headers.get("Set-Cookie");
 			const cookie = toCookieHeader(loginCookie ?? pageCookie);
-			return { loginRes, cookie, token };
+
+			let token = preLoginToken;
+			if (loginRes.status === 303) {
+				const nextRes = await app.request(loginRes.headers.get("location") ?? "/admin", {
+					headers: { Cookie: cookie },
+				});
+				const nextHtml = await nextRes.text();
+				const match = nextHtml.match(/name="csrf_token" value="([^"]+)"/);
+				if (match?.[1]) token = match[1];
+			}
+
+			return { loginRes, cookie, token, preLoginToken };
 		};
 
 		/** Enrolls and confirms TOTP for `userId`, returning the confirmed secret. */
@@ -921,15 +954,23 @@ describe("AdminPanel accounts integration", () => {
 			expect(res.status).toBe(303);
 			expect(res.headers.get("location")).toBe("/admin");
 			/**
-			 * A successful TOTP step regenerates the session id (session-fixation
-			 * defense, same as the password step), so the dashboard request must
-			 * carry the NEW cookie from this response rather than the one from
-			 * `loginAsTotp`'s password step.
+			 * A successful TOTP step regenerates the session id and rotates the
+			 * CSRF secret, so the dashboard request carries the NEW cookie and
+			 * submitting the pre-TOTP CSRF token afterward fails with 403.
 			 */
 			const postTotpCookie = toCookieHeader(res.headers.get("Set-Cookie") ?? cookie);
 			expect((await app.request("/admin", { headers: { Cookie: postTotpCookie } })).status).toBe(
 				200,
 			);
+			const staleCsrfLogout = await app.request("/admin/logout", {
+				method: "POST",
+				headers: {
+					Cookie: postTotpCookie,
+					"content-type": "application/x-www-form-urlencoded",
+				},
+				body: new URLSearchParams({ csrf_token: token }).toString(),
+			});
+			expect(staleCsrfLogout.status).toBe(403);
 		});
 
 		test("a replayed code is rejected even against a fresh pending state for the same user", async () => {
@@ -1105,6 +1146,8 @@ describe("AdminPanel accounts integration", () => {
 				expect(bobLogin.status).toBe(303);
 				expect(bobLogin.headers.get("location")).toBe("/admin");
 				const bobCookie = toCookieHeader(bobLogin.headers.get("Set-Cookie") ?? cookie);
+				const bobHome = await app.request("/admin", { headers: { Cookie: bobCookie } });
+				const bobToken = extractCsrfToken(await bobHome.text());
 
 				/** The pending step must have been cleared: no more code screen for alice. */
 				const totpPage = await app.request("/admin/login/totp", { headers: { Cookie: bobCookie } });
@@ -1113,7 +1156,7 @@ describe("AdminPanel accounts integration", () => {
 
 				/** Submitting alice's still-valid code must not switch the session's identity to her. */
 				const code = await generateTotpCode({ secret, timestampMs: Date.now() });
-				const totpPost = await submitTotpCode(app, bobCookie, token, code);
+				const totpPost = await submitTotpCode(app, bobCookie, bobToken, code);
 				expect(totpPost.status).toBe(303);
 				expect(totpPost.headers.get("location")).toBe("/admin");
 

@@ -23,7 +23,7 @@
  * `SQLiteDatabaseKeyValueStore` (see the module JSDoc in
  * `sqlite_database_key_value_store.ts`).
  */
-import { eq } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
@@ -68,8 +68,11 @@ export class MySqlDatabaseKeyValueStore<
 		const row = rows[0];
 		if (!row) return null;
 
-		if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
-			await this.db.delete(this.table).where(eq(this.table.key, key));
+		const now = Date.now();
+		if (row.expiresAt !== null && row.expiresAt <= now) {
+			await this.db
+				.delete(this.table)
+				.where(and(eq(this.table.key, key), lte(this.table.expiresAt, now)));
 			return null;
 		}
 

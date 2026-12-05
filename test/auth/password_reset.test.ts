@@ -330,4 +330,40 @@ describe("PasswordReset", () => {
 		await flow.request(users[0].email);
 		await expect(flow.reset(extractToken(delivered[0].url), "password")).rejects.toBe(error);
 	});
+
+	test("request with waitUntil offloads delivery and forwards errors to onDeliveryError", async () => {
+		const users = buildUsers();
+		const deliveryError = new Error("smtp down");
+		let deliverCompleted = false;
+		const flow = new PasswordReset<StubUser>({
+			secrets: ["secret-1"],
+			findByEmail: (email) => users.find((user) => user.email === email),
+			provider: (identity) => users.find((user) => user.id === identity),
+			identityOf: (user) => user.id,
+			fingerprintOf: (user) => user.passwordHash,
+			resetUrl: (token) => `https://example.com/reset?token=${token}`,
+			deliver: async () => {
+				await Promise.resolve();
+				deliverCompleted = true;
+				throw deliveryError;
+			},
+			updatePassword: () => true,
+		});
+
+		const background: Promise<void>[] = [];
+		const onDeliveryError = vi.fn();
+
+		await flow.request("user1@example.com", {
+			waitUntil: (promise) => {
+				background.push(promise);
+			},
+			onDeliveryError,
+		});
+
+		expect(deliverCompleted).toBe(false);
+		expect(background).toHaveLength(1);
+		await Promise.all(background);
+		expect(deliverCompleted).toBe(true);
+		expect(onDeliveryError).toHaveBeenCalledWith(deliveryError);
+	});
 });

@@ -108,4 +108,41 @@ describe("PgDatabaseKeyValueStore", () => {
 
 		await expect(store.delete("unknown")).resolves.toBeUndefined();
 	});
+
+	test("lazy delete of an expired key preserves a value concurrently updated by set", async () => {
+		const db = drizzle(client);
+		const store = new PgDatabaseKeyValueStore(db, entriesTable);
+		await store.set("k1", "stale", 10);
+		vi.advanceTimersByTime(10_000 + 1);
+
+		const originalQuery = client.query.bind(client);
+		let raced = false;
+		const querySpy = vi.spyOn(client, "query").mockImplementation((async (
+			...args: Parameters<typeof originalQuery>
+		) => {
+			const [sqlText] = args;
+			if (
+				!raced &&
+				typeof sqlText === "string" &&
+				sqlText.toLowerCase().startsWith("delete from")
+			) {
+				raced = true;
+				await originalQuery("UPDATE kv_entries SET value = $1, expires_at = $2 WHERE key = $3", [
+					"fresh",
+					Date.now() + 60_000,
+					"k1",
+				]);
+			}
+			return originalQuery(...args);
+		}) as typeof client.query);
+
+		try {
+			expect(await store.get("k1")).toBeNull();
+			expect(raced).toBe(true);
+		} finally {
+			querySpy.mockRestore();
+		}
+
+		expect(await store.get("k1")).toBe("fresh");
+	});
 });

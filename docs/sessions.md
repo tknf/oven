@@ -170,6 +170,7 @@ export const accountsRoutes = new Hono<AppEnv>().post("/login", (c) => {
   const session = sessionAccessor.use(c);
   session.set("accountId", account.id);
   session.regenerate(); // reissues the id on the next commit; data is kept
+  csrf.rotate(c); // rotate CSRF secret alongside session id if using Csrf
   return c.redirect("/");
 });
 ```
@@ -198,7 +199,22 @@ data after the destroy `Set-Cookie` has already gone out.
 - **`secure` is not on by default** on the session cookie. In production,
   pass `secure: true` explicitly to your `SessionStorage` constructor's
   cookie options — leaving it unset only avoids breaking local HTTP
-  development, it is not a safe production default.
+  development, it is not a safe production default. When deploying behind
+  subdomains on HTTPS, name the cookie `__Host-session` (with `secure: true`,
+  `path: "/"`, and no `domain`) to prevent cookie tossing from untrusted
+  subdomains.
+- **Concurrent `destroy()` prevents session resurrection.** Database and
+  in-memory storages update existing session rows conditionally rather than
+  upserting them, so an in-flight request that read the session before logout
+  cannot recreate the destroyed session (`commit` detects the missing row and
+  returns a `Max-Age=0` deletion cookie instead). `KeyValueSessionStorage`
+  applies the same check best-effort, constrained by `KeyValueStore`'s
+  non-atomic `get`/`set` contract.
+- **Register `CacheControl#use` upstream of `SessionAccessor#register`.**
+  `CacheControl` checks `Set-Cookie` on the response after `next()` resumes
+  and automatically downgrades shared `public`/`s-maxage` caching to `private`
+  when cookies are emitted; ordering `SessionAccessor` outside it hides the
+  `Set-Cookie` header during cache evaluation.
 - **`secrets` (for `CookieSessionStorage` and any HMAC/AES-based class) must
   be high-entropy random values equivalent to ~32 bytes.** A human-chosen
   passphrase is not acceptable. Weak secrets only trigger a `console.warn`

@@ -67,6 +67,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { FormInput, FormInputValue, FormResult } from "../form/form.js";
 import type { Csrf } from "../security/csrf.js";
+import { rotateCsrfSecretIfPresent } from "../security/csrf_secret.js";
 import type { RateLimiter } from "../security/rate_limiter.js";
 import type { Session } from "../session/session.js";
 import { encodeBase64Url } from "../support/base64url.js";
@@ -2287,13 +2288,18 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (rateLimiter) await rateLimiter.reset(rateLimitKey);
 
 			/**
-			 * Reissues the session id on a successful login (session-fixation defense:
-			 * `Session#regenerate`), keeping the session's existing data (including any
-			 * CSRF secret already issued to this browser) but with a fresh id. Done
-			 * before branching into the TOTP second step too — a pending state is
-			 * just as much "a successful password check" as a completed login is.
+			 * Reissues the session id and rotates any session-bound CSRF secret on
+			 * a successful login (session-fixation and CSRF-secret-fixation defense).
+			 * Done before branching into the TOTP second step too — a pending state
+			 * is just as much "a successful password check" as a completed login is.
 			 */
-			options.session?.(c).regenerate();
+			const session = options.session?.(c);
+			session?.regenerate();
+			if (options.csrf) {
+				options.csrf.rotate(c);
+			} else if (session) {
+				rotateCsrfSecretIfPresent(session);
+			}
 
 			/**
 			 * `row` is guaranteed defined and active here whenever `accounts` is
@@ -2470,8 +2476,14 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 			if (rateLimiter) await rateLimiter.reset(rateLimitKey);
 			this.clearTotpPending(c);
-			/** Session-fixation defense, same as `POST /login`'s successful path. */
-			options.session?.(c).regenerate();
+			/** Session-fixation and CSRF-secret-fixation defense, same as `POST /login`'s successful path. */
+			const session = options.session?.(c);
+			session?.regenerate();
+			if (options.csrf) {
+				options.csrf.rotate(c);
+			} else if (session) {
+				rotateCsrfSecretIfPresent(session);
+			}
 			const sessionIdentity: AdminSessionIdentity = {
 				id: row.id,
 				label: row.label ?? row.username,

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
+- Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation.
+- Added optional `waitUntil` / `onDeliveryError` request options to `PasswordReset#request` and `PasswordlessLogin#request` (`@tknf/oven/auth`) for uniform-timing background delivery.
+
+### Changed
+
+- **Security:** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
+- Changed `CacheControl#use` (`@tknf/oven/cache`) to automatically downgrade `Cache-Control` (`public` / `s-maxage`) to `private` and suppress non-private `CDN-Cache-Control` when `Set-Cookie` is present on the response.
+
 ### Fixed
 
 - `CloudflareEmailMailer` now passes attachment content to the Cloudflare `SendEmail` binding as raw `Uint8Array` bytes (Base64-decoding `encoding: "base64"` attachments and UTF-8 encoding text attachments) instead of Base64 strings, preventing double Base64 encoding when the binding composes MIME.
@@ -23,10 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed `MySqlModel#upsert` re-`SELECT` failing when `ON DUPLICATE KEY UPDATE` updates an existing row via a non-primary-key UNIQUE constraint by falling back to declared Drizzle UNIQUE columns/constraints/indexes and adding optional `conflict.target` guidance.
 - Changed `MySqlModel#createMany` to issue a single multi-row `INSERT` followed by chunked `retrieveMany` read-back in input order, matching SQLite/Postgres write atomicity.
 - Widened unbounded MySQL default-table `text` (64 KiB) columns to `longtext` in `mysqlKeyValueTable`, `mysqlSessionsTable`, `mysqlBroadcastsTable`, `mysqlJobsTable` (`payload`, `lastError`), and `mysqlAuditsTable` (`changes`).
-
-### Changed
-
-- **Security:** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
+- Rotated existing session CSRF secrets automatically on `Guard` remember-token login and `AdminPanel` login / TOTP completion to prevent CSRF secret fixation via subdomain cookie tossing.
+- Fixed concurrent `SessionStorage#commit` resurrection after `destroy()` across SQLite, PostgreSQL, MySQL, KV, and in-memory storages by updating existing sessions conditionally instead of blindly upserting.
+- Fixed `{SQLite,Pg,MySql}DatabaseKeyValueStore#get` lazy expired-row cleanup to require `expires_at <= now`, preventing deletion of concurrently written fresh values.
+- Fixed `Cache#get` to return `null` on corrupt JSON and fixed `Cache#remember` SWR to bound stale serving and physical TTL by a hard `staleUntil` deadline while failing soft when inline revalidation throws within the grace window.
 
 ## [3.1.0] - 2026-10-03
 

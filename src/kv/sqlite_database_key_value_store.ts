@@ -29,7 +29,7 @@
  * unread expired rows.
  */
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
-import { eq } from "drizzle-orm";
+import { and, eq, lte } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type { AnySQLiteColumn, SQLiteTable, TableConfig } from "drizzle-orm/sqlite-core";
 import { KeyValueStore } from "./key_value_store.js";
@@ -64,8 +64,11 @@ export class SQLiteDatabaseKeyValueStore extends KeyValueStore {
 		const row = rows[0];
 		if (!row) return null;
 
-		if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
-			await this.db.delete(this.table).where(eq(this.table.key, key));
+		const now = Date.now();
+		if (row.expiresAt !== null && row.expiresAt <= now) {
+			await this.db
+				.delete(this.table)
+				.where(and(eq(this.table.key, key), lte(this.table.expiresAt, now)));
 			return null;
 		}
 

@@ -27,13 +27,20 @@ export class InMemorySessionStorage extends SessionStorage {
 	}
 
 	/**
-	 * When `session.needsRegeneration` is set, issues a new id as a defense against
-	 * session fixation attacks, deletes the entry under the old id, and saves under
-	 * the new id (never leaving the old id behind).
+	 * Persists session changes. Refuses to recreate an existing session whose entry
+	 * was already removed via `destroy()`, returning a deletion cookie instead.
 	 */
 	async commit(session: Session): Promise<string> {
+		if (session.isDestroyed) return this.buildDestroyCookie();
+
 		const oldId = session.id;
-		const id = session.needsRegeneration || !oldId ? generateSessionId() : oldId;
+		const isNewOrRegenerated = session.needsRegeneration || !oldId;
+		if (!isNewOrRegenerated && !this.store.has(oldId)) {
+			session.markDestroyed();
+			return this.buildDestroyCookie();
+		}
+
+		const id = isNewOrRegenerated ? generateSessionId() : oldId;
 
 		if (session.needsRegeneration && oldId) this.store.delete(oldId);
 		this.store.set(id, session.data);

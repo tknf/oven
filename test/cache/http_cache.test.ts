@@ -199,4 +199,43 @@ describe("CacheControl", () => {
 	test("throws when a seconds-based directive is not an integer", () => {
 		expect(() => new CacheControl({ directives: { public: true, maxAgeSeconds: 1.5 } })).toThrow();
 	});
+
+	test("downgrades public and s-maxage to private and suppresses non-private CDN-Cache-Control when Set-Cookie is present", async () => {
+		const cacheControl = new CacheControl({
+			directives: { public: true, maxAgeSeconds: 60, sMaxAgeSeconds: 120 },
+			cdn: { public: true, sMaxAgeSeconds: 3600 },
+		});
+		const app = new Hono();
+		app.use(cacheControl.use);
+		app.get("/with-cookie", (c) => {
+			c.header("Set-Cookie", "session=abc; Path=/; HttpOnly");
+			return c.text("ok");
+		});
+		app.get("/without-cookie", (c) => c.text("ok"));
+
+		const withCookie = await app.request("/with-cookie");
+		expect(withCookie.headers.get("Cache-Control")).toBe("private, max-age=60");
+		expect(withCookie.headers.get("CDN-Cache-Control")).toBeNull();
+
+		const withoutCookie = await app.request("/without-cookie");
+		expect(withoutCookie.headers.get("Cache-Control")).toBe("public, max-age=60, s-maxage=120");
+		expect(withoutCookie.headers.get("CDN-Cache-Control")).toBe("public, s-maxage=3600");
+	});
+
+	test("preserves no-store and private CDN-Cache-Control even when Set-Cookie is present", async () => {
+		const cacheControl = new CacheControl({
+			directives: { noStore: true },
+			cdn: { private: true, maxAgeSeconds: 30 },
+		});
+		const app = new Hono();
+		app.use(cacheControl.use);
+		app.get("/", (c) => {
+			c.header("Set-Cookie", "session=abc; Path=/");
+			return c.text("ok");
+		});
+
+		const res = await app.request("/");
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(res.headers.get("CDN-Cache-Control")).toBe("private, max-age=30");
+	});
 });

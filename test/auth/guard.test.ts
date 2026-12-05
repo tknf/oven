@@ -11,6 +11,7 @@ import type { Env } from "hono";
 import { Hono } from "hono";
 import { describe, expect, test } from "vite-plus/test";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
+import { Csrf } from "../../src/security/csrf.js";
 import { Guard } from "../../src/auth/guard.js";
 import { RememberToken } from "../../src/auth/remember_token.js";
 import { InMemorySessionStorage } from "../../src/session/in_memory_session_storage.js";
@@ -323,6 +324,64 @@ describe("Guard", () => {
 
 		expect(res.status).toBe(200);
 		expect(postAuthSessionCookie).not.toBe(preAuthSessionCookie);
+	});
+
+	test("remember: rotates existing CSRF secret on login while leaving sessions without CSRF clean", async () => {
+		const storage = new InMemorySessionStorage();
+		const sessionAccessor = new SessionAccessor<AppEnv, "session">("session", storage);
+		const store = new InMemoryKeyValueStore();
+		const rememberToken = new RememberToken<AppEnv>({ store });
+		const csrf = new Csrf<AppEnv>({ session: sessionAccessor.use });
+		const accounts = new Map<string, Account>([["acc_1", { id: "acc_1", name: "Alice" }]]);
+
+		const accountGuard = new Guard<AppEnv, "account">("account", {
+			session: sessionAccessor.use,
+			identityKey: "accountId",
+			provider: (identity) => accounts.get(identity),
+			onFailure: (c) => c.redirect("/login", 303),
+			remember: rememberToken,
+		});
+
+		const app = new Hono<AppEnv>();
+		app.use(sessionAccessor.register);
+		app.use(csrf.verify);
+		app.get("/csrf-token", (c) => c.text(csrf.csrfToken(c)));
+		app.get("/issue-remember", async (c) => {
+			await rememberToken.issue(c, "acc_1");
+			return c.text("issued");
+		});
+		app.get("/protected", accountGuard.require, (c) => c.text(csrf.csrfToken(c)));
+		app.post("/action", accountGuard.require, (c) => c.text("ok"));
+
+		const preRes = await app.request("/csrf-token");
+		const preCookie = toCookieHeader(preRes.headers.get("Set-Cookie") ?? "");
+		const preToken = await preRes.text();
+
+		const rememberRes = await app.request("/issue-remember");
+		const rememberCookie = toCookieHeader(rememberRes.headers.get("Set-Cookie") ?? "");
+
+		const protectedRes = await app.request("/protected", {
+			headers: { Cookie: `${preCookie}; ${rememberCookie}` },
+		});
+		expect(protectedRes.status).toBe(200);
+		const postToken = await protectedRes.text();
+		const postSessionCookie =
+			protectedRes.headers
+				.getSetCookie()
+				.map(toCookieHeader)
+				.find((pair) => pair.startsWith("session=")) ?? preCookie;
+
+		const oldTokenRes = await app.request("/action", {
+			method: "POST",
+			headers: { Cookie: postSessionCookie, "X-CSRF-Token": preToken },
+		});
+		expect(oldTokenRes.status).toBe(403);
+
+		const newTokenRes = await app.request("/action", {
+			method: "POST",
+			headers: { Cookie: postSessionCookie, "X-CSRF-Token": postToken },
+		});
+		expect(newTokenRes.status).toBe(200);
 	});
 
 	test("behavior is unchanged from before when remember is not specified", async () => {
