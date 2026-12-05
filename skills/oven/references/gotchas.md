@@ -58,12 +58,15 @@
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `WebhookVerifier`, `CookieSessionStorage`, ...). Weak/short secrets only emit
   a `console.warn`, never throw — do not rely on the runtime to catch it.
-- **`WebhookVerifier#verify` reads the raw request body once** (parse payloads
-  from `result.rawBody`, capped at `maxBodyBytes` / 1 MiB default) and supports
-  combined (`t=...,v1=...`) or separate `timestampHeader` formats across
+- **`WebhookVerifier#verify` verifies raw-byte HMACs and preserves Hono `bodyCache`**
+  (capped at `maxBodyBytes` / 1 MiB default; calling `verify(rawRequest)` twice
+  on a consumed non-Hono `Request` throws `TypeError`) and supports combined
+  (`t=...,v1=...`) or separate `timestampHeader` formats across
   `hex`/`base64`/`base64url` encodings. `replayStore` entries are only recorded
-  after HMAC and timestamp verification pass, and `KeyValueStore` replay checks
-  are read-then-write (pair with a DB unique constraint if concurrent delivery
+  after HMAC and timestamp verification pass, always deduplicating on the
+  signed `(timestamp, rawBody)` digest first and additionally on `idHeader` when
+  present (note `idHeader` is unsigned). `KeyValueStore` replay checks are
+  read-then-write (pair with a DB unique constraint if concurrent delivery
   atomicity is required).
 - **`Model#paginate` is keyset (cursor) pagination**, not offset — options are
   `{ limit, cursor?, direction?, where? }`; there is no `page` number. For an

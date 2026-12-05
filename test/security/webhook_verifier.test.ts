@@ -29,6 +29,9 @@ describe("WebhookVerifier", () => {
 		);
 		expect(() => new WebhookVerifier({ secrets: [SECRET_A], idHeader: "  " })).toThrow(/idHeader/);
 		expect(() => new WebhookVerifier({ secrets: [SECRET_A], scheme: "" })).toThrow(/scheme/);
+		expect(() => new WebhookVerifier({ secrets: [SECRET_A], scheme: "t" })).toThrow(/scheme/);
+		expect(() => new WebhookVerifier({ secrets: [SECRET_A], scheme: "v1=" })).toThrow(/scheme/);
+		expect(() => new WebhookVerifier({ secrets: [SECRET_A], scheme: "a,b" })).toThrow(/scheme/);
 		expect(() => new WebhookVerifier({ secrets: [SECRET_A], toleranceSeconds: 0 })).toThrow(
 			/toleranceSeconds/,
 		);
@@ -385,18 +388,60 @@ describe("WebhookVerifier", () => {
 		expect(replay.ok).toBe(false);
 		if (!replay.ok) expect(replay.reason).toBe("replayed");
 
-		// Distinct delivery ID succeeds cleanly.
-		const second = await verifier.verify(
+		// Replayed signed payload with mutated X-Webhook-Id is rejected (cannot bypass via unsigned idHeader).
+		const mutatedId = await verifier.verify(
 			new Request("https://example.com/w", {
 				method: "POST",
 				headers: {
 					[signed.header]: signed.value,
-					"X-Webhook-Id": "deliv_456",
+					"X-Webhook-Id": "deliv_forged_future_id",
 				},
 				body: payload,
 			}),
 		);
-		expect(second.ok).toBe(true);
+		expect(mutatedId.ok).toBe(false);
+		if (!mutatedId.ok) expect(mutatedId.reason).toBe("replayed");
+
+		// Replayed signed payload with stripped X-Webhook-Id is also rejected.
+		const strippedId = await verifier.verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: { [signed.header]: signed.value },
+				body: payload,
+			}),
+		);
+		expect(strippedId.ok).toBe(false);
+		if (!strippedId.ok) expect(strippedId.reason).toBe("replayed");
+
+		// Because msgKey rejected before idKey was recorded, deliv_forged_future_id was NOT poisoned
+		// for a later distinct signed delivery.
+		const distinctSigned = await verifier.sign('{"event":"updated"}');
+		const distinctDelivery = await verifier.verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: {
+					[distinctSigned.header]: distinctSigned.value,
+					"X-Webhook-Id": "deliv_forged_future_id",
+				},
+				body: '{"event":"updated"}',
+			}),
+		);
+		expect(distinctDelivery.ok).toBe(true);
+
+		// A distinct signed payload reusing an already-seen X-Webhook-Id is rejected as replayed.
+		const anotherSigned = await verifier.sign('{"event":"another"}');
+		const reusedId = await verifier.verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: {
+					[anotherSigned.header]: anotherSigned.value,
+					"X-Webhook-Id": "deliv_123",
+				},
+				body: '{"event":"another"}',
+			}),
+		);
+		expect(reusedId.ok).toBe(false);
+		if (!reusedId.ok) expect(reusedId.reason).toBe("replayed");
 
 		// Without idHeader, identical signed message replays are rejected.
 		const noIdVerifier = new WebhookVerifier({
@@ -426,8 +471,39 @@ describe("WebhookVerifier", () => {
 		expect(dupNoId.ok).toBe(false);
 		if (!dupNoId.ok) expect(dupNoId.reason).toBe("replayed");
 
-		// TTL expires after toleranceSeconds * 2 (120s).
-		vi.advanceTimersByTime(121 * 1000);
+		// Future-skewed timestamp = now + toleranceSeconds cannot be replayed right at now + 2*toleranceSeconds.
+		const nowSec = Math.floor(Date.now() / 1000);
+		const futureSkewed = await verifier.sign('{"event":"skewed"}', { timestamp: nowSec + 60 });
+		expect(
+			(
+				await verifier.verify(
+					new Request("https://example.com/w", {
+						method: "POST",
+						headers: {
+							[futureSkewed.header]: futureSkewed.value,
+							"X-Webhook-Id": "deliv_skew_1",
+						},
+						body: '{"event":"skewed"}',
+					}),
+				)
+			).ok,
+		).toBe(true);
+		vi.advanceTimersByTime(120 * 1000);
+		const replayAtBoundary = await verifier.verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: {
+					[futureSkewed.header]: futureSkewed.value,
+					"X-Webhook-Id": "deliv_skew_1",
+				},
+				body: '{"event":"skewed"}',
+			}),
+		);
+		expect(replayAtBoundary.ok).toBe(false);
+		if (!replayAtBoundary.ok) expect(replayAtBoundary.reason).toBe("replayed");
+
+		// TTL expires cleanly after toleranceSeconds * 2 + 2s margin.
+		vi.advanceTimersByTime(5 * 1000);
 		const freshSigned = await verifier.sign(payload);
 		const afterTtl = await verifier.verify(
 			new Request("https://example.com/w", {
@@ -473,13 +549,213 @@ describe("WebhookVerifier", () => {
 			secrets: [SECRET_A],
 			encoding: "base64url",
 		});
-		const badB64Url = await b64urlVerifier.verify(
+		for (const malformedB64Url of ["a", "AA="]) {
+			const badB64Url = await b64urlVerifier.verify(
+				new Request("https://example.com/w", {
+					method: "POST",
+					headers: { "X-Webhook-Signature": `t=${signed.timestamp},v1=${malformedB64Url}` },
+				}),
+			);
+			expect(badB64Url.ok).toBe(false);
+			if (!badB64Url.ok) expect(badB64Url.reason).toBe("malformed-header");
+		}
+	});
+
+	test("preserves UTF-8 BOM, verifies raw non-UTF-8 bytes, and enforces streaming byte cap even with spoofed Content-Length", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		const verifier = new WebhookVerifier({ secrets: [SECRET_A], maxBodyBytes: 8 });
+
+		// BOM preserved across sign -> verify round-trip.
+		const bomPayload = '\uFEFF{"ok":true}';
+		const bomVerifier = new WebhookVerifier({ secrets: [SECRET_A] });
+		const bomSigned = await bomVerifier.sign(bomPayload);
+		const bomRes = await bomVerifier.verify(
 			new Request("https://example.com/w", {
 				method: "POST",
-				headers: { "X-Webhook-Signature": `t=${signed.timestamp},v1=a` },
+				headers: { [bomSigned.header]: bomSigned.value },
+				body: bomPayload,
 			}),
 		);
-		expect(badB64Url.ok).toBe(false);
-		if (!badB64Url.ok) expect(badB64Url.reason).toBe("malformed-header");
+		expect(bomRes).toEqual({
+			ok: true,
+			rawBody: bomPayload,
+			timestamp: bomSigned.timestamp,
+		});
+
+		// Raw binary payload containing invalid UTF-8 sequences (0x80, 0xFF) is NOT malleable.
+		const rawBinaryA = new Uint8Array([0x80, 0xff, 0x61]);
+		const rawBinaryB = new Uint8Array([0x81, 0xff, 0x61]);
+		const ts = Math.floor(Date.now() / 1000);
+		const key = await crypto.subtle.importKey(
+			"raw",
+			new TextEncoder().encode(SECRET_A),
+			{ name: "HMAC", hash: "SHA-256" },
+			false,
+			["sign"],
+		);
+		const prefix = new TextEncoder().encode(`${ts}.`);
+		const sigInput = new Uint8Array(prefix.byteLength + rawBinaryA.byteLength);
+		sigInput.set(prefix, 0);
+		sigInput.set(rawBinaryA, prefix.byteLength);
+		const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, sigInput));
+		const hexSig = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+
+		expect(
+			(
+				await bomVerifier.verify(
+					new Request("https://example.com/w", {
+						method: "POST",
+						headers: { "X-Webhook-Signature": `t=${ts},v1=${hexSig}` },
+						body: rawBinaryA,
+					}),
+				)
+			).ok,
+		).toBe(true);
+		expect(
+			(
+				await bomVerifier.verify(
+					new Request("https://example.com/w", {
+						method: "POST",
+						headers: { "X-Webhook-Signature": `t=${ts},v1=${hexSig}` },
+						body: rawBinaryB,
+					}),
+				)
+			).ok,
+		).toBe(false);
+
+		// Multi-byte UTF-8 enforced strictly by byte length, even with spoofed smaller Content-Length.
+		const multiBytePayload = "あいう"; // 9 UTF-8 bytes > maxBodyBytes (8)
+		const multiSigned = await verifier.sign(multiBytePayload);
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(multiBytePayload));
+				controller.close();
+			},
+		});
+		const spoofedReq = new Request("https://example.com/w", {
+			method: "POST",
+			headers: {
+				[multiSigned.header]: multiSigned.value,
+				"Content-Length": "3",
+			},
+			body: stream,
+			duplex: "half",
+		} as RequestInit);
+		const tooLarge = await verifier.verify(spoofedReq);
+		expect(tooLarge.ok).toBe(false);
+		if (!tooLarge.ok) expect(tooLarge.reason).toBe("body-too-large");
+	});
+
+	test("integrates with Hono bodyCache in middleware/routes and rejects consumed uncached Request", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		const verifier = new WebhookVerifier({ secrets: [SECRET_A] });
+		const payload = JSON.stringify({ event: "paid", amount: 500 });
+		const signed = await verifier.sign(payload);
+
+		const app = new Hono();
+		app.use("/mw/*", async (c, next) => {
+			const res = await verifier.verify(c);
+			if (!res.ok) return c.text(res.reason, 401);
+			await next();
+		});
+		app.post("/mw/hook", async (c) => {
+			const data = await c.req.json<{ event: string; amount: number }>();
+			const raw = await c.req.text();
+			return c.json({ event: data.event, raw });
+		});
+		app.post("/pre-read", async (c) => {
+			await c.req.text();
+			const res = await verifier.verify(c);
+			return c.json(res);
+		});
+
+		const mwRes = await app.request("/mw/hook", {
+			method: "POST",
+			headers: { [signed.header]: signed.value, "Content-Type": "application/json" },
+			body: payload,
+		});
+		expect(mwRes.status).toBe(200);
+		expect(await mwRes.json()).toEqual({ event: "paid", raw: payload });
+
+		const preReadRes = await app.request("/pre-read", {
+			method: "POST",
+			headers: { [signed.header]: signed.value },
+			body: payload,
+		});
+		expect(preReadRes.status).toBe(200);
+		expect(await preReadRes.json()).toEqual({
+			ok: true,
+			rawBody: payload,
+			timestamp: signed.timestamp,
+		});
+
+		const plainReq = new Request("https://example.com/w", {
+			method: "POST",
+			headers: { [signed.header]: signed.value },
+			body: payload,
+		});
+		expect((await verifier.verify(plainReq)).ok).toBe(true);
+		await expect(verifier.verify(plainReq)).rejects.toThrow(TypeError);
+	});
+
+	test("handles separate-header scheme rotation/whitespace, hex case, malformed timestamps, sign errors, and custom replayPrefix", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		const replayStore = new InMemoryKeyValueStore();
+		const sepVerifier = new WebhookVerifier({
+			secrets: [SECRET_A],
+			header: "X-Sig",
+			timestampHeader: "X-Ts",
+			scheme: "v1",
+			replayStore,
+			replayPrefix: "custom-wh:",
+		});
+		const signed = await sepVerifier.sign('{"ok":1}');
+
+		const sepRes = await sepVerifier.verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: {
+					"X-Ts": String(signed.timestamp),
+					"X-Sig": `v0=${"aa".repeat(32)}, v1 = ${signed.signature.toUpperCase()}`,
+				},
+				body: '{"ok":1}',
+			}),
+		);
+		expect(sepRes.ok).toBe(true);
+
+		await expect(sepVerifier.sign("x", { timestamp: -1 })).rejects.toThrow(RangeError);
+		await expect(sepVerifier.sign("x", { timestamp: 1.5 })).rejects.toThrow(RangeError);
+
+		for (const badHeader of [
+			`t=${signed.timestamp},v1=abc`,
+			`t=-1,v1=${signed.signature}`,
+			`t=123.45,v1=${signed.signature}`,
+			`t=123abc,v1=${signed.signature}`,
+			`t=99999999999999999999,v1=${signed.signature}`,
+		]) {
+			const malformed = await new WebhookVerifier({ secrets: [SECRET_A] }).verify(
+				new Request("https://example.com/w", {
+					method: "POST",
+					headers: { "X-Webhook-Signature": badHeader },
+					body: '{"ok":1}',
+				}),
+			);
+			expect(malformed.ok).toBe(false);
+			if (!malformed.ok) expect(malformed.reason).toBe("malformed-header");
+		}
+
+		// Wrong decoded byte length (e.g. 16 bytes instead of 32) fails signature cleanly.
+		const shortHex = await new WebhookVerifier({ secrets: [SECRET_A] }).verify(
+			new Request("https://example.com/w", {
+				method: "POST",
+				headers: { "X-Webhook-Signature": `t=${signed.timestamp},v1=${"aa".repeat(16)}` },
+				body: '{"ok":1}',
+			}),
+		);
+		expect(shortHex.ok).toBe(false);
+		if (!shortHex.ok) expect(shortHex.reason).toBe("invalid-signature");
 	});
 });

@@ -43,7 +43,11 @@ export type WebhookVerifierOptions = {
 	toleranceSeconds?: number;
 	/** Optional store used to reject replayed webhook deliveries within `toleranceSeconds`. */
 	replayStore?: KeyValueStore;
-	/** Optional delivery-ID header used as the replay key when `replayStore` is enabled. */
+	/**
+	 * Optional delivery-ID header verified alongside the signed message digest
+	 * (`msg:` + `id:`) when `replayStore` is enabled, ensuring that forging or
+	 * stripping `idHeader` cannot bypass replay protection.
+	 */
 	idHeader?: string;
 	/** Key prefix inside `replayStore`. Defaults to `"webhook-replay:"`. */
 	replayPrefix?: string;
@@ -102,6 +106,27 @@ type ParsedSignatureHeaders =
 	  }
 	| WebhookVerificationFailure;
 
+type HonoBodyCache = {
+	arrayBuffer?: ArrayBuffer | Promise<ArrayBuffer>;
+	text?: string | Promise<string>;
+	blob?: Blob | Promise<Blob>;
+	json?: unknown;
+};
+
+type HonoLikeContext = {
+	req: {
+		raw: Request;
+		bodyCache?: HonoBodyCache;
+	};
+};
+
+const isHonoLikeContext = (value: Request | HonoLikeContext): value is HonoLikeContext =>
+	!(value instanceof Request) &&
+	typeof value === "object" &&
+	value !== null &&
+	"req" in value &&
+	value.req.raw instanceof Request;
+
 const DEFAULT_HEADER = "X-Webhook-Signature";
 const DEFAULT_SCHEME = "v1";
 const DEFAULT_ENCODING: WebhookSignatureEncoding = "hex";
@@ -109,10 +134,11 @@ const DEFAULT_TOLERANCE_SECONDS = 300;
 const DEFAULT_REPLAY_PREFIX = "webhook-replay:";
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const MAX_SIGNATURES_PER_HEADER = 10;
+const MAX_HEADER_PARTS = 32;
 const CANONICAL_TIMESTAMP_PATTERN = /^(?:0|[1-9]\d*)$/;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** Encodes bytes as lowercase hexadecimal. */
 const encodeHex = (bytes: Uint8Array): string =>
@@ -170,7 +196,12 @@ const decodeSignature = (value: string, encoding: WebhookSignatureEncoding): Uin
 		case "base64":
 			return decodeBase64(value);
 		case "base64url":
-			if (value.length === 0 || value.length % 4 === 1 || !/^[A-Za-z0-9_-]+={0,2}$/.test(value)) {
+			if (
+				value.length === 0 ||
+				value.length % 4 === 1 ||
+				(value.includes("=") && value.length % 4 !== 0) ||
+				!/^[A-Za-z0-9_-]+={0,2}$/.test(value)
+			) {
 				return null;
 			}
 			try {
@@ -181,10 +212,26 @@ const decodeSignature = (value: string, encoding: WebhookSignatureEncoding): Uin
 	}
 };
 
-/** Computes a SHA-256 hex digest of `input` for safe replay-store key construction. */
-const sha256Hex = async (input: string): Promise<string> => {
-	const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(input));
+/** Concatenates two byte arrays into a fresh `Uint8Array<ArrayBuffer>`. */
+const concatBytes = (left: Uint8Array, right: Uint8Array): Uint8Array<ArrayBuffer> => {
+	const merged = new Uint8Array(left.byteLength + right.byteLength);
+	merged.set(left, 0);
+	merged.set(right, left.byteLength);
+	return merged;
+};
+
+/** Computes a SHA-256 hex digest over raw bytes for safe replay-store key construction. */
+const sha256HexBytes = async (bytes: Uint8Array<ArrayBuffer>): Promise<string> => {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
 	return encodeHex(new Uint8Array(digest));
+};
+
+/** Computes a SHA-256 hex digest of UTF-8 `input` for safe replay-store key construction. */
+const sha256Hex = async (input: string): Promise<string> => {
+	const encoded = textEncoder.encode(input);
+	const copy = new Uint8Array(encoded.byteLength);
+	copy.set(encoded);
+	return sha256HexBytes(copy);
 };
 
 /** Validates that a chunk read from `ReadableStream` is an `ArrayBufferView` and returns a `Uint8Array`. */
@@ -239,8 +286,13 @@ export class WebhookVerifier {
 		}
 
 		const scheme = (options.scheme ?? DEFAULT_SCHEME).trim();
-		if (this.timestampHeader === undefined && scheme.length === 0) {
-			throw new Error("WebhookVerifier: scheme must be non-empty when timestampHeader is not set");
+		if (scheme.includes(",") || scheme.includes("=")) {
+			throw new Error("WebhookVerifier: scheme must not contain ',' or '='");
+		}
+		if (this.timestampHeader === undefined && (scheme.length === 0 || scheme === "t")) {
+			throw new Error(
+				"WebhookVerifier: scheme must be non-empty and not 't' when timestampHeader is not set",
+			);
 		}
 		this.scheme = scheme;
 
@@ -270,10 +322,16 @@ export class WebhookVerifier {
 		this.maxBodyBytes = maxBodyBytes;
 	}
 
-	/** Computes HMAC-SHA256 signature bytes over `canonical` (`<timestamp>.<rawBody>`) with `secret`. */
-	private computeSignature = async (canonical: string, secret: string): Promise<Uint8Array> => {
+	/** Computes HMAC-SHA256 signature bytes over `<timestampRaw>.<rawBytes>` with `secret`. */
+	private computeSignatureBytes = async (
+		timestampRaw: string,
+		bodyBytes: Uint8Array,
+		secret: string,
+	): Promise<Uint8Array> => {
 		const key = await importHmacKey(secret);
-		const mac = await crypto.subtle.sign(HMAC_ALGORITHM.name, key, textEncoder.encode(canonical));
+		const prefix = textEncoder.encode(`${timestampRaw}.`);
+		const payload = concatBytes(prefix, bodyBytes);
+		const mac = await crypto.subtle.sign(HMAC_ALGORITHM.name, key, payload);
 		return new Uint8Array(mac);
 	};
 
@@ -291,9 +349,9 @@ export class WebhookVerifier {
 			throw new RangeError("WebhookVerifier#sign: timestamp must be a non-negative integer");
 		}
 
-		const canonical = `${timestamp}.${rawBody}`;
+		const bodyBytes = textEncoder.encode(rawBody);
 		const signature = encodeSignature(
-			await this.computeSignature(canonical, this.secrets[0] ?? ""),
+			await this.computeSignatureBytes(String(timestamp), bodyBytes, this.secrets[0] ?? ""),
 			this.encoding,
 		);
 
@@ -349,10 +407,7 @@ export class WebhookVerifier {
 			}
 
 			const entries = sigHeaderValue.split(",").map((entry) => entry.trim());
-			if (
-				entries.length > MAX_SIGNATURES_PER_HEADER ||
-				entries.some((entry) => entry.length === 0)
-			) {
+			if (entries.length > MAX_HEADER_PARTS || entries.some((entry) => entry.length === 0)) {
 				return {
 					ok: false,
 					reason: "malformed-header",
@@ -360,20 +415,44 @@ export class WebhookVerifier {
 				};
 			}
 
-			const candidates: Uint8Array[] = [];
-			const schemePrefix = this.scheme.length > 0 ? `${this.scheme}=` : "";
-			for (const entry of entries) {
-				let rawSig = entry;
-				if (schemePrefix.length > 0) {
-					if (!entry.startsWith(schemePrefix)) {
+			const rawSignatures: string[] = [];
+			if (this.scheme.length > 0) {
+				for (const entry of entries) {
+					const eqIndex = entry.indexOf("=");
+					if (eqIndex <= 0) {
 						return {
 							ok: false,
 							reason: "malformed-header",
 							message: "Malformed webhook signature scheme prefix",
 						};
 					}
-					rawSig = entry.slice(schemePrefix.length).trim();
+					const key = entry.slice(0, eqIndex).trim();
+					const val = entry.slice(eqIndex + 1).trim();
+					if (val.length === 0) {
+						return {
+							ok: false,
+							reason: "malformed-header",
+							message: "Malformed webhook signature header",
+						};
+					}
+					if (key === this.scheme) {
+						rawSignatures.push(val);
+					}
 				}
+			} else {
+				rawSignatures.push(...entries);
+			}
+
+			if (rawSignatures.length === 0 || rawSignatures.length > MAX_SIGNATURES_PER_HEADER) {
+				return {
+					ok: false,
+					reason: "malformed-header",
+					message: "Missing or excessive webhook signatures",
+				};
+			}
+
+			const candidates: Uint8Array[] = [];
+			for (const rawSig of rawSignatures) {
 				const decoded = decodeSignature(rawSig, this.encoding);
 				if (!decoded) {
 					return {
@@ -407,7 +486,16 @@ export class WebhookVerifier {
 		let timestamp: number | undefined;
 		const rawSignatures: string[] = [];
 
-		for (const rawPart of headerValue.split(",")) {
+		const rawParts = headerValue.split(",");
+		if (rawParts.length > MAX_HEADER_PARTS) {
+			return {
+				ok: false,
+				reason: "malformed-header",
+				message: "Malformed webhook signature header",
+			};
+		}
+
+		for (const rawPart of rawParts) {
 			const part = rawPart.trim();
 			if (part.length === 0) {
 				return {
@@ -492,10 +580,13 @@ export class WebhookVerifier {
 		};
 	};
 
-	/** Reads the raw request body once while enforcing `maxBodyBytes`. */
+	/** Reads the raw request body bytes while enforcing `maxBodyBytes` and preserving Hono `bodyCache`. */
 	private readRawBody = async (
 		request: Request,
-	): Promise<{ ok: true; rawBody: string } | WebhookVerificationFailure> => {
+		bodyCache?: HonoBodyCache,
+	): Promise<
+		{ ok: true; rawBody: string; rawBytes: Uint8Array<ArrayBuffer> } | WebhookVerificationFailure
+	> => {
 		const contentLengthHeader = request.headers.get("Content-Length")?.trim();
 		if (
 			contentLengthHeader !== undefined &&
@@ -509,8 +600,41 @@ export class WebhookVerifier {
 			};
 		}
 
+		if (request.bodyUsed) {
+			let cachedBytes: Uint8Array<ArrayBuffer> | undefined;
+			if (bodyCache?.arrayBuffer) {
+				cachedBytes = new Uint8Array(await bodyCache.arrayBuffer);
+			} else if (bodyCache?.blob) {
+				cachedBytes = new Uint8Array(await (await bodyCache.blob).arrayBuffer());
+			} else if (bodyCache?.text) {
+				const encoded = textEncoder.encode(await bodyCache.text);
+				cachedBytes = new Uint8Array(encoded.byteLength);
+				cachedBytes.set(encoded);
+			} else if (bodyCache?.json) {
+				const encoded = textEncoder.encode(JSON.stringify(await Promise.resolve(bodyCache.json)));
+				cachedBytes = new Uint8Array(encoded.byteLength);
+				cachedBytes.set(encoded);
+			}
+			if (cachedBytes === undefined) {
+				throw new TypeError("WebhookVerifier#verify: request body has already been read");
+			}
+			if (cachedBytes.byteLength > this.maxBodyBytes) {
+				return {
+					ok: false,
+					reason: "body-too-large",
+					message: `Webhook body exceeds maxBodyBytes (${this.maxBodyBytes})`,
+				};
+			}
+			return {
+				ok: true,
+				rawBody: textDecoder.decode(cachedBytes),
+				rawBytes: cachedBytes,
+			};
+		}
+
 		if (request.body === null) {
-			return { ok: true, rawBody: "" };
+			const empty = new Uint8Array(0);
+			return { ok: true, rawBody: "", rawBytes: empty };
 		}
 
 		const reader = request.body.getReader();
@@ -547,19 +671,26 @@ export class WebhookVerifier {
 			merged.set(chunk, offset);
 			offset += chunk.byteLength;
 		}
-		return { ok: true, rawBody: textDecoder.decode(merged) };
+		if (bodyCache && !bodyCache.arrayBuffer) {
+			bodyCache.arrayBuffer = Promise.resolve(
+				merged.buffer.slice(merged.byteOffset, merged.byteOffset + merged.byteLength),
+			);
+		}
+		return { ok: true, rawBody: textDecoder.decode(merged), rawBytes: merged };
 	};
 
 	/**
-	 * Verifies an incoming webhook `Request` or Hono `Context` once: validates
+	 * Verifies an incoming webhook `Request` or Hono `Context`: validates
 	 * signature/timestamp headers, checks `toleranceSeconds`, reads the raw body
-	 * within `maxBodyBytes`, compares HMAC signatures in constant time across
-	 * `secrets`, and optionally enforces single delivery within `replayStore`.
+	 * within `maxBodyBytes` (preserving Hono `bodyCache`), compares HMAC signatures
+	 * in constant time across `secrets`, and optionally enforces single delivery
+	 * within `replayStore`.
 	 */
 	readonly verify = async (
-		input: Request | { req: { raw: Request } },
+		input: Request | HonoLikeContext,
 	): Promise<WebhookVerificationResult> => {
-		const request = input instanceof Request ? input : input.req.raw;
+		const honoContext = isHonoLikeContext(input);
+		const request = honoContext ? input.req.raw : input;
 		const parsed = this.parseHeaders(request);
 		if (!parsed.ok) return parsed;
 
@@ -572,13 +703,19 @@ export class WebhookVerifier {
 			};
 		}
 
-		const bodyResult = await this.readRawBody(request);
+		const bodyResult = await this.readRawBody(
+			request,
+			honoContext ? input.req.bodyCache : undefined,
+		);
 		if (!bodyResult.ok) return bodyResult;
 
-		const canonical = `${parsed.timestampRaw}.${bodyResult.rawBody}`;
 		let matched = false;
 		for (const secret of this.secrets) {
-			const expected = await this.computeSignature(canonical, secret);
+			const expected = await this.computeSignatureBytes(
+				parsed.timestampRaw,
+				bodyResult.rawBytes,
+				secret,
+			);
 			if (parsed.candidates.some((candidate) => constantTimeEqual(candidate, expected))) {
 				matched = true;
 				break;
@@ -593,17 +730,34 @@ export class WebhookVerifier {
 		}
 
 		if (this.replayStore) {
-			const replayInput = parsed.id !== undefined ? `id:${parsed.id}` : `msg:${canonical}`;
-			const replayKey = `${this.replayPrefix}${await sha256Hex(replayInput)}`;
-			if ((await this.replayStore.get(replayKey)) !== null) {
+			const msgKey = `${this.replayPrefix}${await sha256HexBytes(
+				concatBytes(textEncoder.encode(`msg:${parsed.timestampRaw}.`), bodyResult.rawBytes),
+			)}`;
+			if ((await this.replayStore.get(msgKey)) !== null) {
 				return {
 					ok: false,
 					reason: "replayed",
 					message: "Webhook has already been processed",
 				};
 			}
-			const replayTtl = Math.max(1, Math.ceil(this.toleranceSeconds * 2));
-			await this.replayStore.set(replayKey, "1", replayTtl);
+
+			const idKey =
+				parsed.id !== undefined
+					? `${this.replayPrefix}${await sha256Hex(`id:${parsed.id}`)}`
+					: undefined;
+			if (idKey !== undefined && (await this.replayStore.get(idKey)) !== null) {
+				return {
+					ok: false,
+					reason: "replayed",
+					message: "Webhook has already been processed",
+				};
+			}
+
+			const replayTtl = Math.max(1, Math.ceil(this.toleranceSeconds * 2) + 2);
+			await this.replayStore.set(msgKey, "1", replayTtl);
+			if (idKey !== undefined) {
+				await this.replayStore.set(idKey, "1", replayTtl);
+			}
 		}
 
 		return {

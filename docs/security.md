@@ -272,14 +272,19 @@ await maintenanceMode.disable();
   brute force and are not acceptable substitutes. Weak secrets only log a
   `console.warn` at construction time — they are not rejected at runtime,
   so don't rely on this check catching misconfiguration in CI.
-- **`WebhookVerifier#verify` consumes the request body once** and caps reads at
-  `maxBodyBytes` (default `1_048_576` / 1 MiB). Parse JSON or payload data from
-  `result.rawBody` rather than re-reading `c.req.text()`. Exclude webhook routes
-  from session-based `Csrf` verification if providers post cross-site requests.
+- **`WebhookVerifier#verify` reads and caches the raw request body** (capped at
+  `maxBodyBytes`, default `1_048_576` / 1 MiB) and populates Hono's `c.req`
+  body cache so downstream handlers can still call `c.req.json()`/`c.req.text()`
+  (calling `verify(rawRequest)` twice on the same consumed `Request` throws a
+  `TypeError`). HMAC-SHA256 is computed directly over raw bytes (`<timestamp>.<rawBody>`),
+  preserving UTF-8 BOMs and binary payloads. Exclude webhook routes from
+  session-based `Csrf` verification if providers post cross-site requests.
   When `replayStore` is configured, replay entries are written only after HMAC
-  and timestamp checks succeed and rely on a read-then-write against
-  `KeyValueStore` — back critical delivery deduplication with a unique database
-  constraint if concurrent duplicate deliveries require atomic guarantees.
+  and timestamp checks succeed: it always deduplicates on the HMAC-authenticated
+  `(timestamp, rawBody)` digest first, and additionally deduplicates on `idHeader`
+  when present (`idHeader` itself is not signed in the HMAC). `KeyValueStore`
+  checks remain read-then-write — back critical delivery deduplication with a
+  unique database constraint if concurrent duplicate deliveries require atomic guarantees.
 - **`secure` is not on by default** on any cookie in oven (session cookies,
   remember tokens). Set it explicitly in production; prefer a `__Host-`
   cookie name (`__Host-session`) over HTTPS so sibling subdomains cannot
