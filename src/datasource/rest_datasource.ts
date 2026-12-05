@@ -99,8 +99,12 @@ export abstract class RestDatasource<T> extends Datasource {
 
 	/** Path of a single entity within this resource, e.g. `/users/42`. */
 	private entityPath(id: string | number): string {
+		const raw = String(id);
+		if (raw === "." || raw === "..") {
+			throw new Error(`RestDatasource: id must not be "." or "..": ${raw}`);
+		}
 		// Drop a trailing slash on resourcePath so it can't produce a double slash here.
 		const resourcePath = this.resourcePath.replace(/\/$/, "");
-		return `${resourcePath}/${encodeURIComponent(String(id))}`;
+		return `${resourcePath}/${encodeURIComponent(raw)}`;
 	}
 }

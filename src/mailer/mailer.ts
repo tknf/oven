@@ -22,7 +22,11 @@
 export type MailAttachment = {
 	filename: string;
 	content: string;
-	/** How to interpret `content`. Defaults to `"utf8"`. Specify `"base64"` when passing binary data. */
+	/**
+	 * How to interpret `content`. Defaults to `"utf8"`. Specify `"base64"` when
+	 * passing binary data (expects standard Base64 per RFC 4648; ASCII whitespace
+	 * is allowed, Base64URL is not).
+	 */
 	encoding?: "utf8" | "base64";
 	contentType: string;
 };

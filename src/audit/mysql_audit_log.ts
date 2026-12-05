@@ -22,7 +22,7 @@
  * - `actor` (VARCHAR NOT NULL): the entity that performed the operation (e.g. a user ID)
  * - `action` (VARCHAR NOT NULL): the kind of operation (e.g. `"user.update"`; a vocabulary the app defines)
  * - `target` (VARCHAR NOT NULL): the target of the operation (e.g. a target resource ID)
- * - `changes` (TEXT, nullable): the change content as a `JSON.stringify`-ed string; `null` if not specified
+ * - `changes` (LONGTEXT/TEXT, nullable): the change content as a `JSON.stringify`-ed string; `null` if not specified
  * - `createdAt` (bigint mode number, NOT NULL): the time recorded (epoch ms)
  *
  * `id` generation follows the same convention as `MySqlModel` (defaults to
@@ -33,7 +33,7 @@
  * class is never invoked implicitly.
  */
 import { and, desc, eq } from "drizzle-orm";
-import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -157,7 +157,7 @@ export const mysqlAuditsTable = (tableName = "audits") =>
 			actor: varchar("actor", { length: 255 }).notNull(),
 			action: varchar("action", { length: 255 }).notNull(),
 			target: varchar("target", { length: 255 }).notNull(),
-			changes: text("changes"),
+			changes: longtext("changes"),
 			createdAt: bigint("created_at", { mode: "number" }).notNull(),
 		},
 		(t) => [

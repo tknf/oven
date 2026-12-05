@@ -12,7 +12,7 @@
  * `mysql_database_session_storage.ts`) and `table` are constructor-injected.
  * The column contract `table` must satisfy (`MySqlKeyValueRecordTable`):
  * - `key` (TEXT/VARCHAR NOT NULL, expected PRIMARY KEY)
- * - `value` (TEXT NOT NULL)
+ * - `value` (LONGTEXT/TEXT NOT NULL)
  * - `expiresAt` (numeric `bigint` column holding epoch ms; nullable):
  *   `null` means "never expires"
  *
@@ -24,7 +24,7 @@
  * `sqlite_database_key_value_store.ts`).
  */
 import { and, eq, lte } from "drizzle-orm";
-import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -106,7 +106,7 @@ export const mysqlKeyValueTable = (tableName = "kv_entries") =>
 		tableName,
 		{
 			key: varchar("key", { length: 255 }).primaryKey(),
-			value: text("value").notNull(),
+			value: longtext("value").notNull(),
 			expiresAt: bigint("expires_at", { mode: "number" }),
 		},
 		(t) => [

@@ -158,4 +158,20 @@ describe("UpstashRedisStore", () => {
 
 		await expect(store.get("key")).rejects.toThrow(/boom/);
 	});
+
+	test("rejects '.' and '..' keys on get, set, and delete without calling fetch", async () => {
+		const fetch = buildFetch("OK");
+		const store = new UpstashRedisStore({
+			url: "https://dummy.upstash.io",
+			token: "dummy-token",
+			fetch,
+		});
+
+		for (const badKey of [".", ".."]) {
+			await expect(store.get(badKey)).rejects.toThrow(/must not be "\." or "\.\."/);
+			await expect(store.set(badKey, "value")).rejects.toThrow(/must not be "\." or "\.\."/);
+			await expect(store.delete(badKey)).rejects.toThrow(/must not be "\." or "\.\."/);
+		}
+		expect(fetch).not.toHaveBeenCalled();
+	});
 });
