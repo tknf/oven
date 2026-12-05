@@ -18,7 +18,7 @@
  *   See the module JSDoc in `sqlite_database_broadcaster.ts` for why a
  *   monotonically increasing auto-incrementing PK is used
  * - `channel` (VARCHAR NOT NULL)
- * - `data` (TEXT/VARCHAR NOT NULL): `BroadcastMessage.data`
+ * - `data` (LONGTEXT/TEXT NOT NULL): `BroadcastMessage.data`
  * - `event` (TEXT/VARCHAR, nullable): `BroadcastMessage.event`
  * - `createdAt` (bigint mode number, NOT NULL): enqueue time (epoch ms; a
  *   32-bit `int` would be out of range, hence `bigint`)
@@ -37,7 +37,7 @@
  * (not redefined here).
  */
 import { and, asc, eq, gt, gte, inArray, lt, lte, max, or } from "drizzle-orm";
-import { bigint, index, mysqlTable, text, varchar } from "drizzle-orm/mysql-core";
+import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
 	MySqlDatabase,
@@ -381,7 +381,7 @@ export const mysqlBroadcastsTable = (tableName = "broadcasts") =>
 		{
 			id: bigint("id", { mode: "number" }).autoincrement().primaryKey(),
 			channel: varchar("channel", { length: 255 }).notNull(),
-			data: text("data").notNull(),
+			data: longtext("data").notNull(),
 			event: varchar("event", { length: 255 }),
 			createdAt: bigint("created_at", { mode: "number" }).notNull(),
 		},

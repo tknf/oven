@@ -124,4 +124,42 @@ describe("FileStorage", () => {
 
 		await rm(outside, { recursive: true, force: true });
 	});
+
+	test("rejects keys ending with the reserved .oven-meta.json sidecar suffix", async () => {
+		await storage.put("doc.txt", new Blob(["hello"]), "text/plain");
+
+		await expect(
+			storage.put(
+				"doc.txt.oven-meta.json",
+				new Blob(['{"contentType":"text/html"}']),
+				"application/json",
+			),
+		).rejects.toThrow(/reserved suffix/);
+		await expect(storage.get("doc.txt.oven-meta.json")).rejects.toThrow(/reserved suffix/);
+		await expect(storage.delete("doc.txt.oven-meta.json")).rejects.toThrow(/reserved suffix/);
+
+		const original = await storage.get("doc.txt");
+		expect(original?.contentType).toBe("text/plain");
+	});
+
+	test("rejects symlinks pointing outside root on get (including direct file symlinks)", async () => {
+		const outside = await mkdtemp(join(tmpdir(), "oven-file-storage-outside-"));
+		const secretFile = join(outside, "secret.txt");
+		await writeFile(secretFile, "secret");
+		await symlink(secretFile, join(root, "direct-link.txt"));
+
+		await expect(storage.get("direct-link.txt")).rejects.toThrow(/via a symlink/);
+
+		await rm(outside, { recursive: true, force: true });
+	});
+
+	test("returns null contentType cleanly when the metadata sidecar contains malformed JSON", async () => {
+		await writeFile(join(root, "bad-meta.txt"), "data");
+		await writeFile(join(root, "bad-meta.txt.oven-meta.json"), "{not-valid-json");
+
+		const object = await storage.get("bad-meta.txt");
+		expect(object).not.toBeNull();
+		expect(object?.contentType).toBeNull();
+		expect(await readBodyAsText(object?.body as ReadableStream)).toBe("data");
+	});
 });

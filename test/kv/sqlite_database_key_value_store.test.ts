@@ -7,7 +7,7 @@
  * `test/session/sqlite_database_session_storage.test.ts`.
  */
 import { createClient } from "@libsql/client";
-import type { Client } from "@libsql/client";
+import type { Client, InArgs, InStatement } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
@@ -103,5 +103,38 @@ describe("SQLiteDatabaseKeyValueStore", () => {
 		const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
 
 		await expect(store.delete("unknown")).resolves.toBeUndefined();
+	});
+
+	test("lazy delete of an expired key preserves a value concurrently updated by set", async () => {
+		const db = drizzle(client);
+		const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
+		await store.set("k1", "stale", 10);
+		vi.advanceTimersByTime(10_000 + 1);
+
+		const originalExecute = client.execute.bind(client);
+		let raced = false;
+		const executeSpy = vi.spyOn(client, "execute").mockImplementation((async (
+			stmt: InStatement,
+			args?: InArgs,
+		) => {
+			const sqlText = typeof stmt === "string" ? stmt : stmt.sql;
+			if (!raced && sqlText.toLowerCase().startsWith("delete from")) {
+				raced = true;
+				await originalExecute({
+					sql: "INSERT OR REPLACE INTO kv_entries (key, value, expires_at) VALUES (?, ?, ?)",
+					args: ["k1", "fresh", Date.now() + 60_000],
+				});
+			}
+			return typeof stmt === "string" ? originalExecute(stmt, args) : originalExecute(stmt);
+		}) as typeof client.execute);
+
+		try {
+			expect(await store.get("k1")).toBeNull();
+			expect(raced).toBe(true);
+		} finally {
+			executeSpy.mockRestore();
+		}
+
+		expect(await store.get("k1")).toBe("fresh");
 	});
 });

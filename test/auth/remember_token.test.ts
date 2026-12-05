@@ -166,4 +166,97 @@ describe("RememberToken", () => {
 
 		expect(await res.text()).toBe("");
 	});
+
+	test("forgetAll revokes all previously issued tokens for that identity while allowing newly issued tokens", async () => {
+		const store = new InMemoryKeyValueStore();
+		const rememberToken = new RememberToken<AppEnv>({ store });
+		const app = buildApp(rememberToken);
+
+		const cookieA = await issue(app);
+		const cookieB = await issue(app);
+
+		await rememberToken.forgetAll("user_1");
+
+		const staleA = await app.request("/consume", { headers: { Cookie: cookieA } });
+		expect(await staleA.text()).toBe("");
+		expect(staleA.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+
+		const staleB = await app.request("/consume", { headers: { Cookie: cookieB } });
+		expect(await staleB.text()).toBe("");
+
+		const freshCookie = await issue(app);
+		const freshRes = await app.request("/consume", { headers: { Cookie: freshCookie } });
+		expect(await freshRes.text()).toBe("user_1");
+	});
+
+	test("fingerprint mismatch invalidates the remember token when user credentials change", async () => {
+		const store = new InMemoryKeyValueStore();
+		let passwordHash = "hash-v1";
+		const rememberToken = new RememberToken<AppEnv>({
+			store,
+			fingerprint: () => passwordHash,
+		});
+		const app = buildApp(rememberToken);
+
+		const cookieHeader = await issue(app);
+		const [, cookieValue] = cookieHeader.split("=");
+		const [selector] = cookieValue.split(".");
+
+		const storedRaw = await store.get(`remember:${selector}`);
+		expect(storedRaw).not.toBeNull();
+		expect(storedRaw).not.toContain(passwordHash);
+
+		passwordHash = "hash-v2";
+
+		const res = await app.request("/consume", { headers: { Cookie: cookieHeader } });
+		expect(await res.text()).toBe("");
+		expect(res.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+		expect(await store.get(`remember:${selector}`)).toBeNull();
+	});
+
+	test("concurrent consume presenting a recently rotated selector succeeds within rotationGraceSeconds without deleting the rotated cookie, then fails after expiry", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+			const store = new InMemoryKeyValueStore();
+			const rememberToken = new RememberToken<AppEnv>({ store, rotationGraceSeconds: 5 });
+			const app = buildApp(rememberToken);
+
+			const originalCookie = await issue(app);
+
+			const firstRes = await app.request("/consume", { headers: { Cookie: originalCookie } });
+			expect(await firstRes.text()).toBe("user_1");
+			expect(firstRes.headers.get("Set-Cookie")).toBeTruthy();
+
+			vi.advanceTimersByTime(2_000);
+			const concurrentRes = await app.request("/consume", {
+				headers: { Cookie: originalCookie },
+			});
+			expect(await concurrentRes.text()).toBe("user_1");
+			expect(concurrentRes.headers.get("Set-Cookie")).toBeNull();
+
+			vi.advanceTimersByTime(4_000);
+			const expiredGraceRes = await app.request("/consume", {
+				headers: { Cookie: originalCookie },
+			});
+			expect(await expiredGraceRes.text()).toBe("");
+			expect(expiredGraceRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("rotationGraceSeconds: 0 rejects reuse of a rotated selector immediately", async () => {
+		const store = new InMemoryKeyValueStore();
+		const rememberToken = new RememberToken<AppEnv>({ store, rotationGraceSeconds: 0 });
+		const app = buildApp(rememberToken);
+
+		const originalCookie = await issue(app);
+		const firstRes = await app.request("/consume", { headers: { Cookie: originalCookie } });
+		expect(await firstRes.text()).toBe("user_1");
+
+		const replayRes = await app.request("/consume", { headers: { Cookie: originalCookie } });
+		expect(await replayRes.text()).toBe("");
+		expect(replayRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+	});
 });

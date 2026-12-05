@@ -50,19 +50,28 @@ export class UpstashRedisStore extends KeyValueStore {
 
 	/** Returns the value for `key`, or `null` if missing or expired. */
 	async get(key: string): Promise<string | null> {
+		UpstashRedisStore.assertValidKey(key);
 		const { result } = await this.request(["get", key]);
 		return result;
 	}
 
 	/** Stores `value` under `key`, optionally with a TTL in seconds. */
 	async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
+		UpstashRedisStore.assertValidKey(key);
 		const query = ttlSeconds === undefined ? undefined : `EX=${ttlSeconds}`;
 		await this.request(["set", key], { method: "POST", body: value, query });
 	}
 
 	/** Deletes `key`. Does not throw if the key does not exist. */
 	async delete(key: string): Promise<void> {
+		UpstashRedisStore.assertValidKey(key);
 		await this.request(["del", key]);
+	}
+
+	private static assertValidKey(key: string): void {
+		if (key === "." || key === "..") {
+			throw new Error(`UpstashRedisStore: key must not be "." or "..": ${key}`);
+		}
 	}
 
 	private async request(

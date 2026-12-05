@@ -248,26 +248,31 @@ export class Schedule {
 	};
 
 	/**
-	 * A long-running loop for processes such as Node. On startup, first waits until the
-	 * top of the next minute, then calls `runDue` every 60 seconds after that. When
-	 * `signal` is aborted, the timer is cleared immediately and the loop stops. If
-	 * aborted while `runDue` is running, the in-flight entry is allowed to finish before
-	 * the loop exits.
+	 * A long-running loop for processes such as Node. Tracks processed minute epochs so
+	 * early timer wakeups do not double-fire a minute and slow runs catch up without
+	 * skipping a minute. When `signal` is aborted, the timer is cleared immediately and
+	 * the loop stops. If aborted while `runDue` is running, the in-flight entry is
+	 * allowed to finish before the loop exits.
 	 */
 	readonly run = async (options: {
 		signal: AbortSignal;
 		onError?: ScheduleRunErrorHook;
 	}): Promise<void> => {
 		const { signal, onError } = options;
+		let lastProcessedMinute = Math.floor(Date.now() / DEFAULT_INTERVAL_MS);
 
 		while (!signal.aborted) {
-			const now = new Date();
-			const msUntilNextMinute =
-				DEFAULT_INTERVAL_MS - (now.getSeconds() * 1000 + now.getMilliseconds());
-			await sleep(msUntilNextMinute, signal);
-			if (signal.aborted) break;
+			const targetMinute = lastProcessedMinute + 1;
+			const targetMs = targetMinute * DEFAULT_INTERVAL_MS;
+			const waitMs = targetMs - Date.now();
+			if (waitMs > 0) {
+				await sleep(waitMs, signal);
+				if (signal.aborted) break;
+				if (Date.now() < targetMs) continue;
+			}
 
-			await this.runDue(new Date(), { onError });
+			lastProcessedMinute = targetMinute;
+			await this.runDue(new Date(targetMs), { onError });
 		}
 	};
 }

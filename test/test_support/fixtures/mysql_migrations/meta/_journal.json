@@ -78,6 +78,13 @@
 			"when": 1783706220126,
 			"tag": "0010_cute_piledriver",
 			"breakpoints": true
+		},
+		{
+			"idx": 11,
+			"version": "5",
+			"when": 1796426103370,
+			"tag": "0011_zippy_blizzard",
+			"breakpoints": true
 		}
 	]
 }

@@ -222,4 +222,24 @@ describe("KeyValueSessionStorage", () => {
 		const viaNewId = await storage.get(toCookieHeader(secondCookie));
 		expect(viaNewId.get("userId")).toBe("u_1");
 	});
+
+	test("commit of a concurrently destroyed existing session does not resurrect the KV entry", async () => {
+		const store = new InMemoryKeyValueStore();
+		const storage = new KeyValueSessionStorage(store);
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		const concurrentReader = await storage.get(cookieHeader);
+		const logoutReader = await storage.get(cookieHeader);
+		await storage.destroy(logoutReader);
+
+		concurrentReader.set("userId", "u_1_resurrected");
+		const commitCookie = await storage.commit(concurrentReader);
+
+		expect(commitCookie).toContain("Max-Age=0");
+		expect(concurrentReader.isDestroyed).toBe(true);
+		const after = await storage.get(cookieHeader);
+		expect(after.get("userId")).toBeUndefined();
+	});
 });

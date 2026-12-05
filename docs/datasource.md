@@ -264,6 +264,9 @@ timeout by default.
 - **Always pass a `schema`.** Response bodies are untrusted external data —
   skipping `schema` (calling `request` without it) returns the parsed JSON
   as-is with no shape guarantee.
+- **`RestDatasource` rejects `"."` and `".."` entity IDs.** Single-entity
+  methods (`retrieve`/`update`/`delete`) reject literal dot-segments so
+  IDs cannot collapse to parent paths during URL resolution.
 
 ## See also
 

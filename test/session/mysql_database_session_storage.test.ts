@@ -162,4 +162,24 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseSessionStorage", () => {
 
 		expect(session.isDestroyed).toBe(true);
 	});
+
+	test("commit of a concurrently destroyed existing session does not resurrect the row", async () => {
+		const db = drizzle(connection, { mode: "default" });
+		const storage = new MySqlDatabaseSessionStorage(db, sessionsTable);
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		const concurrentReader = await storage.get(cookieHeader);
+		const logoutReader = await storage.get(cookieHeader);
+		await storage.destroy(logoutReader);
+
+		concurrentReader.set("userId", "u_1_resurrected");
+		const commitCookie = await storage.commit(concurrentReader);
+
+		expect(commitCookie).toContain("Max-Age=0");
+		expect(concurrentReader.isDestroyed).toBe(true);
+		const after = await storage.get(cookieHeader);
+		expect(after.get("userId")).toBeUndefined();
+	});
 });

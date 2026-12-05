@@ -108,6 +108,21 @@ Non-form requests (e.g. `fetch`) should send the token via the
 only falls back to the form body when the content type indicates a form
 submission.
 
+**Rotating the CSRF secret on login or privilege changes:**
+
+```ts
+app.post("/login", async (c) => {
+  // ... authenticate user
+  sessionAccessor.use(c).regenerate();
+  csrf.rotate(c); // invalidates any pre-login CSRF token/secret
+  return c.redirect("/dashboard", 303);
+});
+```
+
+`Csrf#rotate(c)` replaces the stored secret in the session so a pre-login
+token (including one fixated via subdomain cookie tossing) cannot be used after
+authentication. Pair with a `__Host-` session cookie name in production.
+
 **Allowing larger HTML forms:**
 
 ```ts
@@ -232,8 +247,10 @@ await maintenanceMode.disable();
   `console.warn` at construction time — they are not rejected at runtime,
   so don't rely on this check catching misconfiguration in CI.
 - **`secure` is not on by default** on any cookie in oven (session cookies,
-  remember tokens). Set it explicitly in production; see
-  [Sessions](./sessions.md) and [Auth](./auth.md) for where.
+  remember tokens). Set it explicitly in production; prefer a `__Host-`
+  cookie name (`__Host-session`) over HTTPS so sibling subdomains cannot
+  tossing-fixate session or CSRF state. See [Sessions](./sessions.md) and
+  [Auth](./auth.md) for where.
 - **When mounting `AdminPanel`, wire CSRF verification into its write
   routes yourself** (via the panel's CSRF option, or by applying
   `csrf.verify` upstream of it) — it is not automatic.

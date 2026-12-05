@@ -80,6 +80,7 @@ export class CookieSessionStorage extends SessionStorage {
 	 * signed payload being reissued.
 	 */
 	async commit(session: Session): Promise<string> {
+		if (session.isDestroyed) return this.buildDestroyCookie();
 		const value = await this.sign(session.data);
 		return this.buildCommitCookie(value);
 	}

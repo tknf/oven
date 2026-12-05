@@ -311,4 +311,147 @@ describe("PgDatabaseJobWorker", () => {
 
 		await expect(worker.run({ signal: controller.signal, intervalMs: 5 })).resolves.toBeUndefined();
 	});
+
+	test("run catches transient runOnce errors, notifies onWorkerError, backs off, and recovers", async () => {
+		const registry = new JobRegistry();
+		const calls: GreetJobPayload[] = [];
+		class GreetJob extends Job<GreetJobPayload> {
+			readonly name = "greet";
+			async perform(payload: GreetJobPayload): Promise<void> {
+				calls.push(payload);
+			}
+		}
+		registry.register(new GreetJob());
+		await insertJob({ name: "greet", payload: JSON.stringify({ name: "recovered" }) });
+
+		const onWorkerError = vi.fn();
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {}, { onWorkerError });
+		const originalRunOnce = worker.runOnce.bind(worker);
+		let attempt = 0;
+		vi.spyOn(worker, "runOnce").mockImplementation(async () => {
+			attempt += 1;
+			if (attempt <= 2) throw new Error("transient db failure");
+			return originalRunOnce();
+		});
+
+		const controller = new AbortController();
+		const runPromise = worker.run({
+			signal: controller.signal,
+			intervalMs: 100,
+			maxErrorBackoffMs: 500,
+		});
+
+		await vi.advanceTimersByTimeAsync(0);
+		expect(attempt).toBe(1);
+		expect(onWorkerError).toHaveBeenCalledTimes(1);
+
+		await vi.advanceTimersByTimeAsync(99);
+		expect(attempt).toBe(1);
+
+		await vi.advanceTimersByTimeAsync(1);
+		expect(attempt).toBe(2);
+		expect(onWorkerError).toHaveBeenCalledTimes(2);
+
+		await vi.advanceTimersByTimeAsync(199);
+		expect(attempt).toBe(2);
+
+		await vi.advanceTimersByTimeAsync(1);
+		await vi.waitFor(() => expect(calls).toEqual([{ name: "recovered" }]));
+
+		controller.abort();
+		await vi.advanceTimersByTimeAsync(0);
+		await runPromise;
+	});
+
+	test("attempts increments at claim time and rows already at maxAttempts abort without calling perform", async () => {
+		const registry = new JobRegistry();
+		let normalId = "";
+		let observedAttemptsDuringPerform: number | undefined;
+		const calls: GreetJobPayload[] = [];
+		class GreetJob extends Job<GreetJobPayload> {
+			readonly name = "greet";
+			async perform(payload: GreetJobPayload): Promise<void> {
+				calls.push(payload);
+				const current = await retrieveJob(normalId);
+				observedAttemptsDuringPerform = current?.attempts;
+			}
+		}
+		registry.register(new GreetJob());
+
+		normalId = await insertJob({
+			name: "greet",
+			payload: JSON.stringify({ name: "normal" }),
+			attempts: 0,
+		});
+		const poisonId = await insertJob({
+			name: "greet",
+			payload: JSON.stringify({ name: "poison" }),
+			attempts: 3,
+			lockedAt: Date.now() - 301_000,
+		});
+
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {
+			maxAttempts: 3,
+			visibilityTimeoutSeconds: 300,
+			batchSize: 10,
+		});
+		const processed = await worker.runOnce();
+
+		expect(processed).toBe(2);
+		expect(observedAttemptsDuringPerform).toBe(1);
+		expect(calls).toEqual([{ name: "normal" }]);
+
+		const poisonRow = await retrieveJob(poisonId);
+		expect(poisonRow?.failedAt).not.toBeNull();
+		expect(poisonRow?.lockedAt).toBeNull();
+		expect(poisonRow?.attempts).toBe(3);
+		expect(poisonRow?.lastError).toContain("exceeded maxAttempts");
+		expect(await worker.runOnce()).toBe(0);
+	});
+
+	test("fences completion delete and failure update against re-claimed leases", async () => {
+		const registry = new JobRegistry();
+		let shouldThrow = false;
+		let successId = "";
+		let failureId = "";
+		class FencedJob extends Job<GreetJobPayload> {
+			readonly name = "greet";
+			async perform(payload: GreetJobPayload): Promise<void> {
+				const targetId = payload.name === "success" ? successId : failureId;
+				await ctx.db
+					.update(schema.jobs)
+					.set({ lockedAt: Date.now() + 500_000, attempts: 2 })
+					.where(eq(schema.jobs.id, targetId));
+				if (shouldThrow) throw new Error("slow failure");
+			}
+		}
+		registry.register(new FencedJob());
+
+		successId = await insertJob({
+			name: "greet",
+			payload: JSON.stringify({ name: "success" }),
+		});
+		const onJobError = vi.fn();
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {}, { onJobError });
+
+		expect(await worker.runOnce()).toBe(1);
+		const afterSuccess = await retrieveJob(successId);
+		expect(afterSuccess?.attempts).toBe(2);
+		expect(afterSuccess?.failedAt).toBeNull();
+
+		await ctx.db.delete(schema.jobs).where(eq(schema.jobs.id, successId));
+
+		shouldThrow = true;
+		failureId = await insertJob({
+			name: "greet",
+			payload: JSON.stringify({ name: "failure" }),
+		});
+		expect(await worker.runOnce()).toBe(1);
+		expect(onJobError).toHaveBeenCalledTimes(1);
+
+		const afterFailure = await retrieveJob(failureId);
+		expect(afterFailure?.attempts).toBe(2);
+		expect(afterFailure?.lockedAt).not.toBeNull();
+		expect(afterFailure?.failedAt).toBeNull();
+	});
 });

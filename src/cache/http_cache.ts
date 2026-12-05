@@ -130,8 +130,12 @@ export type CacheControlOptions = {
  *
  * `use` sets `Cache-Control` only if it is **not already set** on the
  * response after the handler runs (it does not overwrite a value the handler
- * set explicitly). When `cdn` is specified, the same rule applies to
- * `CDN-Cache-Control`.
+ * set explicitly). When `Set-Cookie` is present on the response, `Cache-Control`
+ * is automatically downgraded from `public` / `s-maxage` to `private` (preserving
+ * `no-store`), and non-private `CDN-Cache-Control` headers are omitted so a
+ * shared cache never stores or serves a response carrying session or CSRF
+ * cookies. Register `cacheControl.use` upstream of `SessionAccessor` and any
+ * cookie-setting middleware so `Set-Cookie` headers are visible when `use` resumes.
  */
 export class CacheControl {
 	readonly value: string;
@@ -143,12 +147,27 @@ export class CacheControl {
 	constructor(options: CacheControlOptions) {
 		this.value = buildDirectives(options.directives);
 		this.cdnValue = options.cdn ? buildDirectives(options.cdn) : null;
+		const privateValue = options.directives.noStore
+			? this.value
+			: buildDirectives({
+					...options.directives,
+					public: false,
+					private: true,
+					sMaxAgeSeconds: undefined,
+				});
+		const cdnSafeWithSetCookie =
+			options.cdn !== undefined && (options.cdn.noStore === true || options.cdn.private === true);
 
 		this.use = async (c, next) => {
 			await next();
-			if (!c.res.headers.has("Cache-Control")) c.header("Cache-Control", this.value);
+			const hasSetCookie = c.res.headers.has("Set-Cookie");
+			if (!c.res.headers.has("Cache-Control")) {
+				c.header("Cache-Control", hasSetCookie ? privateValue : this.value);
+			}
 			if (this.cdnValue !== null && !c.res.headers.has("CDN-Cache-Control")) {
-				c.header("CDN-Cache-Control", this.cdnValue);
+				if (!hasSetCookie || cdnSafeWithSetCookie) {
+					c.header("CDN-Cache-Control", this.cdnValue);
+				}
 			}
 		};
 	}

@@ -144,4 +144,35 @@ describe("PgDatabaseSessionStorage", () => {
 
 		expect(session.isDestroyed).toBe(true);
 	});
+
+	test("commit of a concurrently destroyed or expired existing session does not resurrect the row", async () => {
+		const db = drizzle(client);
+		const storage = new PgDatabaseSessionStorage(db, sessionsTable, { ttlSeconds: 60 });
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		const concurrentReader = await storage.get(cookieHeader);
+		const logoutReader = await storage.get(cookieHeader);
+		await storage.destroy(logoutReader);
+
+		concurrentReader.set("userId", "u_1_resurrected");
+		const commitCookie = await storage.commit(concurrentReader);
+
+		expect(commitCookie).toContain("Max-Age=0");
+		expect(concurrentReader.isDestroyed).toBe(true);
+		const after = await storage.get(cookieHeader);
+		expect(after.get("userId")).toBeUndefined();
+		const rows = await client.query<{ count: string }>("SELECT COUNT(*) as count FROM sessions");
+		expect(Number(rows.rows[0]?.count)).toBe(0);
+
+		const expiringSession = new Session("");
+		expiringSession.set("userId", "u_2");
+		const expHeader = toCookieHeader(await storage.commit(expiringSession));
+		const staleHolder = await storage.get(expHeader);
+		vi.advanceTimersByTime(60_000 + 1);
+		staleHolder.set("userId", "u_2_revived");
+		const expiredCommitCookie = await storage.commit(staleHolder);
+		expect(expiredCommitCookie).toContain("Max-Age=0");
+	});
 });

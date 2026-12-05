@@ -28,7 +28,7 @@ import type {
 	DatabaseJobWorkerHooks,
 	DatabaseJobWorkerOptions,
 } from "./sqlite_database_job_worker.js";
-import type { JobRegistry } from "./job_registry.js";
+import type { JobRegistry, RegisteredJob } from "./job_registry.js";
 
 export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions };
 
@@ -36,6 +36,7 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300;
 const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_INTERVAL_MS = 1000;
+const DEFAULT_MAX_ERROR_BACKOFF_MS = 30_000;
 const DEFAULT_BACKOFF_SECONDS = (attempt: number): number =>
 	Math.min(3600, 30 * 2 ** (attempt - 1));
 
@@ -121,11 +122,57 @@ export class PgDatabaseJobWorker<
 
 		let processed = 0;
 		for (const candidate of candidates) {
+			const registered = this.registry.resolve(candidate.name);
+			if (!registered) {
+				const aborted = await this.db
+					.update(this.table)
+					.set({
+						failedAt: Date.now(),
+						lastError: `Aborted: unregistered job name "${candidate.name}"`,
+					})
+					.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed))
+					.returning({ id: this.table.id });
+				if (aborted.length !== 1) continue;
+
+				processed += 1;
+				this.hooks.onUnknownJob?.(candidate.name);
+				continue;
+			}
+
+			if (candidate.attempts >= this.maxAttempts) {
+				const aborted = await this.db
+					.update(this.table)
+					.set({
+						failedAt: Date.now(),
+						lockedAt: null,
+						lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
+					})
+					.where(
+						and(
+							eq(this.table.id, candidate.id),
+							isNull(this.table.failedAt),
+							eq(this.table.attempts, candidate.attempts),
+							unclaimed,
+						),
+					)
+					.returning({ id: this.table.id });
+				if (aborted.length === 1) processed += 1;
+				continue;
+			}
+
 			const claimedAt = Date.now();
+			const claimedAttempts = candidate.attempts + 1;
 			const claimed = await this.db
 				.update(this.table)
-				.set({ lockedAt: claimedAt })
-				.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed))
+				.set({ lockedAt: claimedAt, attempts: claimedAttempts })
+				.where(
+					and(
+						eq(this.table.id, candidate.id),
+						isNull(this.table.failedAt),
+						eq(this.table.attempts, candidate.attempts),
+						unclaimed,
+					),
+				)
 				.returning({ id: this.table.id });
 			/**
 			 * If another worker already claimed this row, the result is 0 rows (same
@@ -136,7 +183,7 @@ export class PgDatabaseJobWorker<
 			if (claimed.length !== 1) continue;
 
 			processed += 1;
-			await this.processClaimedRow(candidate);
+			await this.processClaimedRow(candidate, registered, claimedAt, claimedAttempts);
 		}
 
 		return processed;
@@ -145,74 +192,98 @@ export class PgDatabaseJobWorker<
 	/**
 	 * Polling loop for long-running processes such as Node. Same contract as `run` in
 	 * `sqlite_database_job_worker.ts` (repeats `runOnce` until `signal.aborted`, waiting
-	 * `intervalMs` only when a batch processed zero rows).
+	 * `intervalMs` when a batch processes zero rows, and reporting/backing off on
+	 * infrastructure errors).
 	 */
 	async run({
 		signal,
 		intervalMs = DEFAULT_INTERVAL_MS,
+		maxErrorBackoffMs = DEFAULT_MAX_ERROR_BACKOFF_MS,
 	}: {
 		signal: AbortSignal;
 		intervalMs?: number;
+		maxErrorBackoffMs?: number;
 	}): Promise<void> {
+		let consecutiveErrors = 0;
+
 		while (!signal.aborted) {
-			const processed = await this.runOnce();
-			if (processed === 0) {
-				await sleep(intervalMs, signal);
+			try {
+				const processed = await this.runOnce();
+				consecutiveErrors = 0;
+				if (processed === 0) {
+					await sleep(intervalMs, signal);
+				}
+			} catch (error) {
+				if (signal.aborted) break;
+				consecutiveErrors += 1;
+				this.hooks.onWorkerError?.(error);
+				const backoffMs = Math.min(
+					maxErrorBackoffMs,
+					intervalMs * 2 ** Math.min(consecutiveErrors - 1, 20),
+				);
+				await sleep(backoffMs, signal);
 			}
 		}
 	}
 
 	/**
-	 * Processes a single claimed row. An unregistered job name is immediately marked as
-	 * failed with no retry (see the module JSDoc). If registered, JSON-parses `payload`
-	 * and calls `perform`; on success the row is deleted, on failure `markFailure`
-	 * builds a retry plan.
+	 * Processes a single claimed row. JSON-parses `payload` and calls `perform`; on
+	 * success the row is deleted (lease-fenced by `lockedAt` and `attempts`), and on
+	 * failure `markFailure` builds a retry plan.
 	 */
-	private async processClaimedRow(candidate: ClaimCandidate): Promise<void> {
-		const registered = this.registry.resolve(candidate.name);
-		if (!registered) {
-			await this.db
-				.update(this.table)
-				.set({
-					failedAt: Date.now(),
-					lastError: `Aborted: unregistered job name "${candidate.name}"`,
-				})
-				.where(eq(this.table.id, candidate.id));
-			this.hooks.onUnknownJob?.(candidate.name);
-			return;
-		}
-
+	private async processClaimedRow(
+		candidate: ClaimCandidate,
+		registered: RegisteredJob,
+		claimedAt: number,
+		claimedAttempts: number,
+	): Promise<void> {
 		try {
 			const payload: unknown = JSON.parse(candidate.payload);
 			await registered.perform(payload);
-			await this.db.delete(this.table).where(eq(this.table.id, candidate.id));
+			await this.db
+				.delete(this.table)
+				.where(
+					and(
+						eq(this.table.id, candidate.id),
+						eq(this.table.lockedAt, claimedAt),
+						eq(this.table.attempts, claimedAttempts),
+					),
+				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
-			await this.markFailure(candidate, error);
+			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
 		}
 	}
 
 	/**
-	 * Builds a retry plan for a failed row. Same algorithm as `markFailure` in
-	 * `sqlite_database_job_worker.ts` (increments `attempts` by 1; if the limit is
-	 * reached, sets `failedAt`/`lastError`; otherwise advances `runAt` to
-	 * `backoffSeconds(attempts)` seconds later and resets `lockedAt` to `null`).
+	 * Builds a retry plan for a failed row (`attempts` was already incremented when the
+	 * row was claimed). Same lease-fenced algorithm as `markFailure` in
+	 * `sqlite_database_job_worker.ts`.
 	 */
-	private async markFailure(candidate: ClaimCandidate, error: unknown): Promise<void> {
-		const attempts = candidate.attempts + 1;
+	private async markFailure(
+		candidate: ClaimCandidate,
+		error: unknown,
+		claimedAt: number,
+		claimedAttempts: number,
+	): Promise<void> {
 		const now = Date.now();
+		const leaseFenced = and(
+			eq(this.table.id, candidate.id),
+			eq(this.table.lockedAt, claimedAt),
+			eq(this.table.attempts, claimedAttempts),
+		);
 
-		if (attempts >= this.maxAttempts) {
+		if (claimedAttempts >= this.maxAttempts) {
 			await this.db
 				.update(this.table)
-				.set({ attempts, failedAt: now, lastError: String(error) })
-				.where(eq(this.table.id, candidate.id));
+				.set({ failedAt: now, lastError: String(error) })
+				.where(leaseFenced);
 			return;
 		}
 
 		await this.db
 			.update(this.table)
-			.set({ attempts, runAt: now + this.backoffSeconds(attempts) * 1000, lockedAt: null })
-			.where(eq(this.table.id, candidate.id));
+			.set({ runAt: now + this.backoffSeconds(claimedAttempts) * 1000, lockedAt: null })
+			.where(leaseFenced);
 	}
 }
