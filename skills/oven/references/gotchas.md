@@ -32,16 +32,18 @@
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
   `session`/`identityKey`/`provider` with optional `remember`, `stamp`, and
   `stampKey`; omit the other mode's properties entirely, even undefined ones. When
-  `stamp` is configured, use `Guard#login` to write `identityKey` and SHA-256
-  `stampKey` together (pass `{ remember: true }` to bind a remember cookie);
-  unstamped or mismatched sessions/remember tokens fail closed and clear the
-  session and remember cookie. Both modes default to `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
-  an application-owned verifier that checks signature, issuer, audience, expiry,
-  and claim types before returning a subject; a decoded payload alone is not
-  proof. See the auth guide's [request example](https://github.com/tknf/oven/blob/main/docs/auth.md#authenticate-each-request-without-a-session).
-  Null/undefined fails, service errors
-  propagate, and no subject is reused across requests. Authentication does not
-  replace CSRF: an independent session can hold only the CSRF secret.
+  `stamp` is configured, use `Guard#login` to resolve and bind `remember`
+  before mutating `session` (`identityKey` and SHA-256 `stampKey`), clear any
+  prior remember cookie when `remember: true` is omitted, and rotate the session
+  - CSRF secret together; unstamped or mismatched sessions/remember tokens fail
+    closed and clear the session and remember cookie. Both modes default to
+    `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
+    an application-owned verifier that checks signature, issuer, audience, expiry,
+    and claim types before returning a subject; a decoded payload alone is not
+    proof. See the auth guide's [request example](https://github.com/tknf/oven/blob/main/docs/auth.md#authenticate-each-request-without-a-session).
+    Null/undefined fails, service errors
+    propagate, and no subject is reused across requests. Authentication does not
+    replace CSRF: an independent session can hold only the CSRF secret.
 - **Password reset requires an atomic conditional update.**
   `PasswordReset.updatePassword(user, passwordHash, expectedFingerprint)` returns
   true only if the stored fingerprint still matches and the password changed.

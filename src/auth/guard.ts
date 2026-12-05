@@ -256,8 +256,13 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 		}
 
 		const { session: useSession, identityKey, provider, remember, stamp } = this.options;
+		if (loginOptions?.remember === true && !remember?.issue) {
+			throw new Error("Guard#login: remember: true requires a remember adapter with issue()");
+		}
+
 		const session = useSession(c);
 		let rawStamp: string | undefined;
+		let stampHash: string | undefined;
 
 		if (stamp !== undefined) {
 			const subject =
@@ -269,24 +274,23 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 			if (typeof rawStamp !== "string" || rawStamp.length === 0) {
 				throw new Error("Guard: stamp must return a non-empty string");
 			}
-			const stampHash = await deriveCredentialStamp(rawStamp);
-			session.set(identityKey, identity);
-			if (this.stampKey !== undefined) {
-				session.set(this.stampKey, stampHash);
-			}
-		} else {
-			session.set(identityKey, identity);
+			stampHash = await deriveCredentialStamp(rawStamp);
 		}
 
+		if (loginOptions?.remember === true && remember?.issue) {
+			await remember.issue(c, identity, rawStamp !== undefined ? { stamp: rawStamp } : undefined);
+		} else if (remember?.forget) {
+			await remember.forget(c);
+		}
+
+		session.set(identityKey, identity);
+		if (stampHash !== undefined && this.stampKey !== undefined) {
+			session.set(this.stampKey, stampHash);
+		} else if (this.stampKey !== undefined) {
+			session.unset(this.stampKey);
+		}
 		session.regenerate();
 		rotateCsrfSecretIfPresent(session);
-
-		if (loginOptions?.remember === true) {
-			if (!remember?.issue) {
-				throw new Error("Guard#login: remember: true requires a remember adapter with issue()");
-			}
-			await remember.issue(c, identity, rawStamp !== undefined ? { stamp: rawStamp } : undefined);
-		}
 	};
 
 	/**
@@ -350,6 +354,8 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 					expectedStamp: async (candidateIdentity) => {
 						stampCheckedByRemember = true;
 						expectedIdentity = candidateIdentity;
+						rememberedSubject = undefined;
+						rememberedStampHash = undefined;
 						const candidate = await provider(candidateIdentity, c);
 						if (candidate === null || candidate === undefined) return null;
 						const rawStamp = await stamp(candidate, c);

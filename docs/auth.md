@@ -330,8 +330,12 @@ it to the session or key-value store and compare digests in constant time on
 every request. On mismatch (or when an existing session or remember token carries
 no stamp at all), `Guard` fails closed, unsets `identityKey` and `stampKey`,
 regenerates the session ID and CSRF secret, clears any remember cookie, and
-delegates to `onFailure`. `RememberToken#issue` and `RememberToken#consume` also
-accept `{ stamp }` and `{ expectedStamp }` directly when used standalone.
+delegates to `onFailure`. `Guard#login` validates options and completes any
+`remember.issue` or `remember.forget` update before mutating the session; when
+called without `remember: true`, it clears any pre-existing remember cookie and
+KV selector so an account switch never leaves an earlier user's remember token
+active. `RememberToken#issue` and `RememberToken#consume` also accept `{ stamp }`
+and `{ expectedStamp }` directly when used standalone.
 
 ### Reset passwords atomically
 

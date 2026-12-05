@@ -177,15 +177,24 @@ const parseStoredToken = (raw: string | null): StoredToken | null => {
 	}
 };
 
-/** Splits a cookie value `${selector}.${validator}`. Returns `null` if there is no separator. */
+/** Strict Base64URL character class enforced on cookie `selector` values to prevent key-namespace injection. */
+const BASE64URL_SELECTOR_RE = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Splits a cookie value `${selector}.${validator}`. Returns `null` if the separator
+ * is missing, `selector` contains characters outside Base64URL, or `validator` is empty.
+ */
 const splitCookieValue = (value: string): { selector: string; validator: string } | null => {
 	const separatorIndex = value.indexOf(".");
-	if (separatorIndex === -1) return null;
+	if (separatorIndex <= 0) return null;
 
-	return {
-		selector: value.slice(0, separatorIndex),
-		validator: value.slice(separatorIndex + 1),
-	};
+	const selector = value.slice(0, separatorIndex);
+	const validator = value.slice(separatorIndex + 1);
+	if (!BASE64URL_SELECTOR_RE.test(selector) || validator.length === 0) {
+		return null;
+	}
+
+	return { selector, validator };
 };
 
 /**
@@ -277,7 +286,15 @@ export class RememberToken<E extends Env> {
 			}
 			stampHash = await deriveCredentialStamp(options.stamp);
 		}
+		const previousCookie = this.cookie.get(c);
+		const previousParts = previousCookie ? splitCookieValue(previousCookie) : null;
 		await this.issueWithStampHash(c, identity, stampHash);
+		if (previousParts) {
+			await this.store.delete(`${this.prefix}${previousParts.selector}`);
+			if (this.rotationGraceSeconds > 0) {
+				await this.store.delete(`${this.prefix}rotated:${previousParts.selector}`);
+			}
+		}
 	};
 
 	/**
@@ -338,6 +355,15 @@ export class RememberToken<E extends Env> {
 			currentEpoch === null ||
 			(stored.epoch !== undefined && constantTimeStringEqual(stored.epoch, currentEpoch));
 
+		if (!hashMatches || !notExpired || !graceValid || !epochValid) {
+			await this.store.delete(key);
+			if (this.rotationGraceSeconds > 0) {
+				await this.store.delete(graceKey);
+			}
+			this.cookie.delete(c);
+			return null;
+		}
+
 		let fingerprintValid = true;
 		if (this.fingerprint) {
 			if (stored.fingerprintHash === undefined) {
@@ -371,14 +397,7 @@ export class RememberToken<E extends Env> {
 			}
 		}
 
-		if (
-			!hashMatches ||
-			!notExpired ||
-			!graceValid ||
-			!epochValid ||
-			!fingerprintValid ||
-			!stampValid
-		) {
+		if (!fingerprintValid || !stampValid) {
 			await this.store.delete(key);
 			if (this.rotationGraceSeconds > 0) {
 				await this.store.delete(graceKey);

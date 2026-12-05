@@ -40,6 +40,14 @@ export const actingAs = async (
 		if (options.stamp.length === 0) {
 			throw new Error("actingAs: stamp must be a non-empty string");
 		}
+		if (options.stampKey !== undefined) {
+			if (options.stampKey.length === 0) {
+				throw new Error("actingAs: stampKey must be a non-empty string");
+			}
+			if (options.stampKey === options.identityKey) {
+				throw new Error("actingAs: stampKey must not equal identityKey");
+			}
+		}
 		const stampKey = options.stampKey ?? defaultStampKey(options.identityKey);
 		session.set(stampKey, await deriveCredentialStamp(options.stamp));
 	}

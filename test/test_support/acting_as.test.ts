@@ -118,5 +118,23 @@ describe("actingAs", () => {
 		await expect(
 			actingAs(storage, { identityKey: "accountId", identity: "acc_1", stamp: "" }),
 		).rejects.toThrow(/non-empty string/);
+
+		await expect(
+			actingAs(storage, {
+				identityKey: "accountId",
+				identity: "acc_1",
+				stamp: "expected-stamp-v1",
+				stampKey: "",
+			}),
+		).rejects.toThrow(/stampKey/);
+
+		await expect(
+			actingAs(storage, {
+				identityKey: "accountId",
+				identity: "acc_1",
+				stamp: "expected-stamp-v1",
+				stampKey: "accountId",
+			}),
+		).rejects.toThrow(/stampKey/);
 	});
 });

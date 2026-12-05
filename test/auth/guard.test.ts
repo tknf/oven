@@ -14,6 +14,7 @@ import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js
 import { Csrf } from "../../src/security/csrf.js";
 import { Guard } from "../../src/auth/guard.js";
 import { RememberToken } from "../../src/auth/remember_token.js";
+import { CookieSessionStorage } from "../../src/session/cookie_session_storage.js";
 import { InMemorySessionStorage } from "../../src/session/in_memory_session_storage.js";
 import { SessionAccessor } from "../../src/session/session_accessor.js";
 import type { Session } from "../../src/session/session.js";
@@ -926,9 +927,168 @@ describe("Guard", () => {
 			expect(
 				await (await emptyLoginApp.request("/empty-stamp", { method: "POST" })).text(),
 			).toContain("non-empty string");
+			const noRememberRes = await emptyLoginApp.request("/no-remember", { method: "POST" });
+			expect(await noRememberRes.text()).toContain("remember: true requires a remember adapter");
+			expect(noRememberRes.headers.getSetCookie()).toEqual([]);
+		});
+
+		test("failed Guard#login leaves session unauthenticated, account switch clears previous remember cookie, and CookieSessionStorage + grace tokens enforce stamps", async () => {
+			const storage = new InMemorySessionStorage();
+			const sessionAccessor = new SessionAccessor<StampedEnv, "session">("session", storage);
+			const store = new InMemoryKeyValueStore();
+			const rememberToken = new RememberToken<StampedEnv>({ store, rotationGraceSeconds: 10 });
+			const accounts = new Map<string, StampedAccount>([
+				["alice", { id: "alice", name: "Alice", stamp: "alice-v1" }],
+				["bob", { id: "bob", name: "Bob", stamp: "bob-v1" }],
+			]);
+			let failRememberIssue = false;
+			let stampOverride: ((a: StampedAccount) => string) | undefined;
+
+			const guard = new Guard<StampedEnv, "account">("account", {
+				session: sessionAccessor.use,
+				identityKey: "accountId",
+				provider: (id) => accounts.get(id) ?? null,
+				stamp: (a) => (stampOverride ? stampOverride(a) : a.stamp),
+				remember: {
+					issue: async (c, id, opts) => {
+						if (failRememberIssue) throw new Error("kv unavailable");
+						await rememberToken.issue(c, id, opts);
+					},
+					consume: rememberToken.consume,
+					forget: rememberToken.forget,
+				},
+				onFailure: (c) => c.redirect("/login", 303),
+			});
+
+			const app = new Hono<StampedEnv>();
+			app.use(sessionAccessor.register);
+			app.onError((err, c) => c.text(err.message, 500));
+			app.post("/login/:id", async (c) => {
+				await guard.login(c, c.req.param("id"), { remember: c.req.query("remember") === "1" });
+				return c.text("ok");
+			});
+			app.get("/protected", guard.require, (c) => c.text(guard.use(c).name));
+
+			// Failing remember.issue must not authenticate session or emit Set-Cookie.
+			failRememberIssue = true;
+			const failedLogin = await app.request("/login/alice?remember=1", { method: "POST" });
+			expect(failedLogin.status).toBe(500);
+			expect(failedLogin.headers.getSetCookie()).toEqual([]);
+			failRememberIssue = false;
+
+			// Alice logs in with remember=1, then Bob logs in on the same browser without remember=1.
+			const aliceLogin = await app.request("/login/alice?remember=1", { method: "POST" });
+			const aliceCookies = extractCookies(aliceLogin);
+			const [aliceSel] = (aliceCookies.remember_token ?? "").split(".");
+			expect(await store.get(`remember:${aliceSel}`)).not.toBeNull();
+
+			const bobLogin = await app.request("/login/bob", {
+				method: "POST",
+				headers: {
+					Cookie: `session=${aliceCookies.session}; remember_token=${aliceCookies.remember_token}`,
+				},
+			});
+			expect(bobLogin.status).toBe(200);
+			const bobCookies = extractCookies(bobLogin);
+			expect(await store.get(`remember:${aliceSel}`)).toBeNull();
 			expect(
-				await (await emptyLoginApp.request("/no-remember", { method: "POST" })).text(),
-			).toContain("remember: true requires a remember adapter");
+				bobLogin.headers
+					.getSetCookie()
+					.some((h) => h.startsWith("remember_token=") && h.includes("Max-Age=0")),
+			).toBe(true);
+
+			// Grace-window remember token restores a stamped session on another device when stamp matches.
+			const extraLogin = await app.request("/login/alice?remember=1", { method: "POST" });
+			const extraRemember = extractCookies(extraLogin).remember_token ?? "";
+			expect(
+				(
+					await app.request("/protected", {
+						headers: { Cookie: `remember_token=${extraRemember}` },
+					})
+				).status,
+			).toBe(200);
+			const graceRestore = await app.request("/protected", {
+				headers: { Cookie: `remember_token=${extraRemember}` },
+			});
+			expect(graceRestore.status).toBe(200);
+			expect(await graceRestore.text()).toBe("Alice");
+			const graceSession = extractCookies(graceRestore).session ?? "";
+			expect(graceSession).not.toBe("");
+
+			// provider returning null or empty stamp during require clears session + remember cookie.
+			accounts.delete("bob");
+			expect(
+				(
+					await app.request("/protected", {
+						headers: { Cookie: `session=${bobCookies.session}` },
+					})
+				).status,
+			).toBe(303);
+
+			stampOverride = () => "";
+			expect(
+				(
+					await app.request("/protected", {
+						headers: { Cookie: `session=${graceSession}` },
+					})
+				).status,
+			).toBe(303);
+			stampOverride = undefined;
+
+			// Guard#login without stamp + CookieSessionStorage with stamp work properly.
+			const cookieStorage = new CookieSessionStorage({
+				secrets: ["0123456789abcdef0123456789abcdef"],
+			});
+			const cookieSessions = new SessionAccessor<StampedEnv, "session">("session", cookieStorage);
+			let aliceCookieStamp = "c-v1";
+			const unstampedGuard = new Guard<StampedEnv, "account">("account", {
+				session: cookieSessions.use,
+				identityKey: "accountId",
+				provider: (id) => (id === "alice" ? { id, name: "Alice", stamp: aliceCookieStamp } : null),
+				onFailure: (c) => c.text("denied", 401),
+			});
+			const cookieStampedGuard = new Guard<StampedEnv, "account">("account", {
+				session: cookieSessions.use,
+				identityKey: "accountId",
+				provider: (id) => (id === "alice" ? { id, name: "Alice", stamp: aliceCookieStamp } : null),
+				stamp: (a) => a.stamp,
+				onFailure: (c) => c.text("denied", 401),
+			});
+			const cookieApp = new Hono<StampedEnv>();
+			cookieApp.use(cookieSessions.register);
+			cookieApp.post("/login-plain", async (c) => {
+				await unstampedGuard.login(c, "alice");
+				return c.text("ok");
+			});
+			cookieApp.get("/plain", unstampedGuard.require, (c) => c.text(unstampedGuard.use(c).name));
+			cookieApp.post("/login-stamped", async (c) => {
+				await cookieStampedGuard.login(c, "alice");
+				return c.text("ok");
+			});
+			cookieApp.get("/stamped", cookieStampedGuard.require, (c) =>
+				c.text(cookieStampedGuard.use(c).name),
+			);
+
+			const plainCookie = extractCookies(
+				await cookieApp.request("/login-plain", { method: "POST" }),
+			).session;
+			expect(
+				(await cookieApp.request("/plain", { headers: { Cookie: `session=${plainCookie}` } }))
+					.status,
+			).toBe(200);
+
+			const stampedCookie = extractCookies(
+				await cookieApp.request("/login-stamped", { method: "POST" }),
+			).session;
+			expect(
+				(await cookieApp.request("/stamped", { headers: { Cookie: `session=${stampedCookie}` } }))
+					.status,
+			).toBe(200);
+			aliceCookieStamp = "c-v2";
+			expect(
+				(await cookieApp.request("/stamped", { headers: { Cookie: `session=${stampedCookie}` } }))
+					.status,
+			).toBe(401);
 		});
 	});
 });
