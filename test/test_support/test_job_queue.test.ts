@@ -3,8 +3,9 @@
  * Checks the recorded enqueue contents, typed retrieval via `enqueuedOf`, `clear()`, and
  * throwing on invalid options.
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { describe, expect, test } from "vite-plus/test";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { TestJobQueue } from "../../src/test/test_job_queue.js";
 
 type GreetJobPayload = { name: string };
@@ -87,5 +88,62 @@ describe("TestJobQueue", () => {
 			/priority/,
 		);
 		expect(queue.enqueued).toEqual([]);
+	});
+
+	test("specifying an invalid uniqueKey throws and is not recorded", async () => {
+		const queue = new TestJobQueue();
+		const job = new GreetJob();
+
+		for (const uniqueKey of ["", "   ", "a".repeat(256)]) {
+			await expect(queue.enqueue(job, { name: "Taro" }, { uniqueKey })).rejects.toThrow(
+				/uniqueKey/,
+			);
+		}
+		expect(queue.enqueued).toEqual([]);
+	});
+
+	test("validates and transforms payload via Job#schema before recording", async () => {
+		const schema: StandardSchemaV1<unknown, GreetJobPayload> = {
+			"~standard": {
+				version: 1,
+				vendor: "oven-test",
+				validate: (value) => {
+					if (
+						typeof value === "object" &&
+						value !== null &&
+						"name" in value &&
+						typeof value.name === "string" &&
+						value.name.trim().length > 0
+					) {
+						return { value: { name: value.name.trim() } };
+					}
+					return { issues: [{ message: "name must be non-empty" }] };
+				},
+			},
+		};
+
+		class ValidatedGreetJob extends Job<GreetJobPayload> {
+			readonly name = "validated-greet";
+			readonly schema = schema;
+
+			async perform(_payload: GreetJobPayload): Promise<void> {}
+		}
+
+		const queue = new TestJobQueue();
+		const job = new ValidatedGreetJob();
+
+		await queue.enqueue(job, { name: "  Taro  " }, { uniqueKey: "greet-taro" });
+		expect(queue.enqueued).toEqual([
+			{
+				name: "validated-greet",
+				payload: { name: "Taro" },
+				options: { uniqueKey: "greet-taro" },
+			},
+		]);
+
+		await expect(queue.enqueue(job, { name: "   " })).rejects.toBeInstanceOf(
+			JobPayloadValidationError,
+		);
+		expect(queue.enqueued).toHaveLength(1);
 	});
 });
