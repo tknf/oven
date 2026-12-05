@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-06
+
 ### Added
 
 - Added `rateLimit`, `normalizeRateLimitKey`, and `RateLimiter#attempt` (`@tknf/oven/security`) for Hono rate-limit middleware with fixed-length SHA-256 composite keys and quota metadata.
@@ -16,16 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
 - Added `WebhookVerifier` (`@tknf/oven/security`) for HMAC-SHA256 webhook signature verification, secret rotation, timestamp tolerance validation, bounded raw-body reads, and optional `KeyValueStore` replay protection.
 - Added `IdempotencyKeys` (`@tknf/oven/security`) middleware backed by `KeyValueStore` for `Idempotency-Key` response replay, request body-hash mismatch detection (`422`), and in-flight conflict (`409`) handling.
-- Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation.
+- Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation (**Breaking:** `rotationGraceSeconds` defaults to `10` seconds; pass `0` to restore immediate invalidation after rotation).
 - Added optional `waitUntil` / `onDeliveryError` request options to `PasswordReset#request` and `PasswordlessLogin#request` (`@tknf/oven/auth`) for uniform-timing background delivery.
-- Added transactional enqueue (`{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`), pending-job per-name deduplication (`EnqueueOptions#uniqueKey` backed by a composite `(name, unique_key)` unique index on `{sqlite,pg,mysql}JobsTable`, with worker release on permanent failure), and optional `StandardSchemaV1` payload validation (`Job#schema`, `validateJobPayload`, `JobPayloadValidationError`) (`@tknf/oven/jobs`). **Upgrade migration required:** apps using `{sqlite,pg,mysql}JobsTable()` must generate and apply a database migration adding the nullable `unique_key` column and `(name, unique_key)` unique index.
+- Added transactional enqueue (`{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`), pending-job per-name deduplication (`EnqueueOptions#uniqueKey` backed by a composite `(name, unique_key)` unique index on `{sqlite,pg,mysql}JobsTable`, with worker release on permanent failure), and optional `StandardSchemaV1` payload validation (`Job#schema`, `validateJobPayload`, `JobPayloadValidationError`) (`@tknf/oven/jobs`). **Breaking:** Upgrade migration required: apps using `{sqlite,pg,mysql}JobsTable()` must generate and apply a database migration adding the nullable `unique_key` column and `(name, unique_key)` unique index before upgrading, because `DatabaseJobQueue#enqueue` and `DatabaseJobWorker` reference `table.uniqueKey` whenever the column exists on the schema.
 - Added `storageResponse` and `DEFAULT_SAFE_INLINE_TYPES` (`@tknf/oven/storage`) for safe HTTP file delivery (`X-Content-Type-Options: nosniff`, sanitized `Content-Disposition`, active-content MIME downgrade, `ETag`/`Last-Modified` conditional responses, and `Range`/`If-Range`), along with optional `size`, `etag`, and `lastModifiedMs` metadata on `StorageObject`.
-- Added credential-stamp revocation across `Guard` sessions and `RememberToken` (`Guard#stamp`, `Guard#stampKey`, `Guard#login`, `RememberToken#issue(..., { stamp })`, `RememberToken#consume(..., { expectedStamp })`, plus `stamp`/`stampKey` on `actingAs`) (`@tknf/oven/auth`, `@tknf/oven/test`).
+- Added credential-stamp revocation across `Guard` sessions and `RememberToken` (`GuardOptions#stamp`, `Guard#stampKey`, `Guard#login`, `RememberToken#issue(..., { stamp })`, `RememberToken#consume(..., { expectedStamp })`, plus `stamp`/`stampKey` on `actingAs`) (`@tknf/oven/auth`, `@tknf/oven/test`).
 
 ### Changed
 
-- **Security:** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
-- Changed `CacheControl#use` (`@tknf/oven/cache`) to automatically downgrade `Cache-Control` (`public` / `s-maxage`) to `private` and suppress non-private `CDN-Cache-Control` when `Set-Cookie` is present on the response.
+- **Breaking (Security):** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
+- **Breaking (Security):** Changed `CacheControl#use` (`@tknf/oven/cache`) to automatically downgrade `Cache-Control` (`public` / `s-maxage`) to `private` and suppress non-private `CDN-Cache-Control` when `Set-Cookie` is present on the response.
 
 ### Fixed
 
@@ -43,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed `MySqlModel#upsert` re-`SELECT` failing when `ON DUPLICATE KEY UPDATE` updates an existing row via a non-primary-key UNIQUE constraint by falling back to declared Drizzle UNIQUE columns/constraints/indexes and adding optional `conflict.target` guidance.
 - Changed `MySqlModel#createMany` to issue a single multi-row `INSERT` followed by chunked `retrieveMany` read-back in input order, matching SQLite/Postgres write atomicity.
 - Widened unbounded MySQL default-table `text` (64 KiB) columns to `longtext` in `mysqlKeyValueTable`, `mysqlSessionsTable`, `mysqlBroadcastsTable`, `mysqlJobsTable` (`payload`, `lastError`), and `mysqlAuditsTable` (`changes`).
-- Rotated existing session CSRF secrets automatically on `Guard` remember-token login and `AdminPanel` login / TOTP completion to prevent CSRF secret fixation via subdomain cookie tossing.
+- Rotated existing session CSRF secrets automatically on `Guard#login`, `Guard` remember-token login, `Guard` stamp-revocation session clearing, and `AdminPanel` login / TOTP completion to prevent CSRF secret fixation via subdomain cookie tossing.
 - Fixed concurrent `SessionStorage#commit` resurrection after `destroy()` across SQLite, PostgreSQL, MySQL, KV, and in-memory storages by updating existing sessions conditionally instead of blindly upserting.
 - Fixed `{SQLite,Pg,MySql}DatabaseKeyValueStore#get` lazy expired-row cleanup to require `expires_at <= now`, preventing deletion of concurrently written fresh values.
 - Fixed `Cache#get` to return `null` on corrupt JSON and fixed `Cache#remember` SWR to bound stale serving and physical TTL by a hard `staleUntil` deadline while failing soft when inline revalidation throws within the grace window.
@@ -52,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed `Schedule#run` double-firing on early timer wakeups or skipping minutes after slow `runDue` executions by tracking processed minute epochs.
 - Fixed `{SQLite,Pg,MySql}DatabaseBroadcaster` polling lifecycle so in-flight queries from an unsubscribed generation cannot mutate cursor state, deliver messages after re-subscribing, or start duplicate poll timers.
 - Fixed `PgDatabaseBroadcaster` and `MySqlDatabaseBroadcaster` missing concurrent transactions committed out of auto-increment `id` order by tracking skipped ID intervals for `DatabaseBroadcasterOptions.commitLagMs` (default `5000`, `0` to disable).
-- Fixed `broadcastSse` unhandled stream write rejections, CR/LF `event` crashes, and unbounded buffering by writing sequentially through a bounded queue (`BroadcastSseOptions.maxQueueSize`, default `100`) and reporting validation, overflow, or write errors to `BroadcastSseOptions.onError`.
+- Fixed `broadcastSse` unhandled stream write rejections, CR/LF/NUL `event`/`id` validation errors, `replay` failures, and unbounded buffering by writing sequentially through a bounded queue (`BroadcastSseOptions.maxQueueSize`, default `100`) and reporting validation, overflow, `replay`, or write errors to `BroadcastSseOptions.onError`.
 
 ## [3.1.0] - 2026-10-03
 
