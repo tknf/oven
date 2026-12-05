@@ -137,4 +137,114 @@ describe("SQLiteDatabaseKeyValueStore", () => {
 
 		expect(await store.get("k1")).toBe("fresh");
 	});
+
+	describe("consumeFixedWindow", () => {
+		test("atomically increments up to limit, preserves expires_at, and leaves row unchanged once limited", async () => {
+			const db = drizzle(client);
+			const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
+			const expectedResetAt = Math.floor(Date.now() / 1000) + 60;
+
+			const first = await store.consumeFixedWindow("bucket", 2, 60);
+			vi.advanceTimersByTime(10_000);
+			const second = await store.consumeFixedWindow("bucket", 2, 60);
+			const third = await store.consumeFixedWindow("bucket", 2, 60);
+
+			expect(first).toEqual({ allowed: true, count: 1, resetAt: expectedResetAt });
+			expect(second).toEqual({ allowed: true, count: 2, resetAt: expectedResetAt });
+			expect(third).toEqual({ allowed: false, count: 2, resetAt: expectedResetAt });
+
+			const raw = await client.execute({
+				sql: "SELECT value, expires_at FROM kv_entries WHERE key = ?",
+				args: ["bucket"],
+			});
+			expect(raw.rows[0]?.value).toBe(JSON.stringify({ count: 2, resetAt: expectedResetAt }));
+			expect(raw.rows[0]?.expires_at).toBe(expectedResetAt * 1000);
+		});
+
+		test("resets after windowSeconds and recovers safely from corrupt, malformed, or expired rows", async () => {
+			const db = drizzle(client);
+			const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
+
+			await store.set("not-json", "not valid json", 60);
+			await store.set("bad-shape", JSON.stringify({ count: "x", resetAt: 9999999999 }), 60);
+			await store.set("neg-count", JSON.stringify({ count: -1, resetAt: 9999999999 }), 60);
+			await store.set("stale-ttl", JSON.stringify({ count: 99, resetAt: 9999999999 }), 10);
+			vi.advanceTimersByTime(10_000);
+
+			for (const key of ["not-json", "bad-shape", "neg-count", "stale-ttl"]) {
+				const res = await store.consumeFixedWindow(key, 2, 60);
+				expect(res.allowed).toBe(true);
+				expect(res.count).toBe(1);
+			}
+
+			await store.consumeFixedWindow("stale-ttl", 2, 60);
+			await expect(store.consumeFixedWindow("stale-ttl", 2, 60)).resolves.toMatchObject({
+				allowed: false,
+				count: 2,
+			});
+
+			vi.advanceTimersByTime(60_000);
+			const nextWindow = await store.consumeFixedWindow("stale-ttl", 2, 60);
+			expect(nextWindow.allowed).toBe(true);
+			expect(nextWindow.count).toBe(1);
+		});
+
+		test("non-positive limits never mutate state, invalid windowSeconds throws, and concurrent bursts obey limit", async () => {
+			const db = drizzle(client);
+			const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
+
+			await expect(store.consumeFixedWindow("zero", 0, 60)).resolves.toMatchObject({
+				allowed: false,
+				count: 0,
+			});
+			await expect(store.consumeFixedWindow("negative", -2, 60)).resolves.toMatchObject({
+				allowed: false,
+				count: 0,
+			});
+			const zeroRows = await client.execute("SELECT COUNT(*) as count FROM kv_entries");
+			expect(zeroRows.rows[0]?.count).toBe(0);
+
+			await expect(store.consumeFixedWindow("bad-window", 3, 0)).rejects.toThrow(RangeError);
+			await expect(store.consumeFixedWindow("bad-window", 3, -5)).rejects.toThrow(RangeError);
+			await expect(store.consumeFixedWindow("bad-window", 3, Number.NaN)).rejects.toThrow(
+				RangeError,
+			);
+
+			const burst = await Promise.all(
+				Array.from({ length: 10 }, () => store.consumeFixedWindow("burst", 3, 60)),
+			);
+			const allowedCounts = burst
+				.filter((result) => result.allowed)
+				.map((result) => result.count)
+				.sort((a, b) => a - b);
+			expect(allowedCounts).toEqual([1, 2, 3]);
+			expect(burst.filter((result) => !result.allowed)).toHaveLength(7);
+		});
+
+		test("works with custom table and SQL column names", async () => {
+			await client.execute(
+				"CREATE TABLE custom_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp INTEGER)",
+			);
+			const customTable = sqliteTable("custom_kv", {
+				key: text("k").primaryKey(),
+				value: text("v").notNull(),
+				expiresAt: integer("exp"),
+			}) satisfies SQLiteKeyValueRecordTable;
+			const db = drizzle(client);
+			const store = new SQLiteDatabaseKeyValueStore(db, customTable);
+
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: true,
+				count: 2,
+			});
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: false,
+				count: 2,
+			});
+		});
+	});
 });

@@ -29,9 +29,12 @@
  * unread expired rows.
  */
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type { AnySQLiteColumn, SQLiteTable, TableConfig } from "drizzle-orm/sqlite-core";
+import type { FixedWindowState } from "./fixed_window_state.js";
+import { assertValidWindowSeconds, parseFixedWindowState } from "./fixed_window_state.js";
+import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
 
 /**
@@ -47,7 +50,7 @@ export type SQLiteKeyValueRecordTable = SQLiteTable<TableConfig> & {
 };
 
 /** `KeyValueStore` backed by an injected Drizzle sqlite-core table (see module doc). */
-export class SQLiteDatabaseKeyValueStore extends KeyValueStore {
+export class SQLiteDatabaseKeyValueStore extends KeyValueStore implements AtomicFixedWindowCounter {
 	constructor(
 		private readonly db: BaseSQLiteDatabase<"async", unknown>,
 		private readonly table: SQLiteKeyValueRecordTable,
@@ -88,6 +91,82 @@ export class SQLiteDatabaseKeyValueStore extends KeyValueStore {
 	/** Deletes `key`. Does not throw if the key does not exist. */
 	async delete(key: string): Promise<void> {
 		await this.db.delete(this.table).where(eq(this.table.key, key));
+	}
+
+	/**
+	 * Atomically checks and increments a fixed-window counter in a single SQL
+	 * `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statement.
+	 */
+	async consumeFixedWindow(
+		key: string,
+		limit: number,
+		windowSeconds: number,
+	): Promise<FixedWindowConsumeResult> {
+		const windowSec = assertValidWindowSeconds(windowSeconds);
+		const nowMs = Date.now();
+		const nowSeconds = Math.floor(nowMs / 1000);
+
+		if (!Number.isFinite(limit) || limit <= 0) {
+			const active = await this.readActiveState(key, nowMs, nowSeconds);
+			return {
+				allowed: false,
+				count: active?.count ?? 0,
+				resetAt: active?.resetAt ?? nowSeconds,
+			};
+		}
+
+		const limitCeiling = Math.ceil(limit);
+		const newResetAt = nowSeconds + windowSec;
+		const newExpiresAt = newResetAt * 1000;
+		const initialValue = JSON.stringify({ count: 1, resetAt: newResetAt });
+
+		const rows = await this.db
+			.insert(this.table)
+			.values({ key, value: initialValue, expiresAt: newExpiresAt })
+			.onConflictDoUpdate({
+				target: this.table.key,
+				set: {
+					value: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and json_valid(${this.table.value}) = 1 then case when json_type(${this.table.value}) = 'object' and json_type(${this.table.value}, '$.count') = 'integer' and json_type(${this.table.value}, '$.resetAt') = 'integer' then case when json_extract(${this.table.value}, '$.count') >= 0 and json_extract(${this.table.value}, '$.resetAt') > ${nowSeconds} then json_object('count', json_extract(${this.table.value}, '$.count') + 1, 'resetAt', json_extract(${this.table.value}, '$.resetAt')) else ${initialValue} end else ${initialValue} end else ${initialValue} end`,
+					expiresAt: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and json_valid(${this.table.value}) = 1 then case when json_type(${this.table.value}) = 'object' and json_type(${this.table.value}, '$.count') = 'integer' and json_type(${this.table.value}, '$.resetAt') = 'integer' then case when json_extract(${this.table.value}, '$.count') >= 0 and json_extract(${this.table.value}, '$.resetAt') > ${nowSeconds} then ${this.table.expiresAt} else ${newExpiresAt} end else ${newExpiresAt} end else ${newExpiresAt} end`,
+				},
+				setWhere: sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and json_valid(${this.table.value}) = 1 then case when json_type(${this.table.value}) = 'object' and json_type(${this.table.value}, '$.count') = 'integer' and json_type(${this.table.value}, '$.resetAt') = 'integer' then case when json_extract(${this.table.value}, '$.count') >= 0 and json_extract(${this.table.value}, '$.resetAt') > ${nowSeconds} then json_extract(${this.table.value}, '$.count') < ${limitCeiling} else 1 end else 1 end else 1 end = 1`,
+			})
+			.returning({ value: this.table.value });
+
+		const updated = rows[0];
+		if (updated) {
+			const state = parseFixedWindowState(updated.value);
+			return {
+				allowed: true,
+				count: state?.count ?? 1,
+				resetAt: state?.resetAt ?? newResetAt,
+			};
+		}
+
+		const active = await this.readActiveState(key, nowMs, nowSeconds);
+		return {
+			allowed: false,
+			count: active?.count ?? limitCeiling,
+			resetAt: active?.resetAt ?? nowSeconds + 1,
+		};
+	}
+
+	private async readActiveState(
+		key: string,
+		nowMs: number,
+		nowSeconds: number,
+	): Promise<FixedWindowState | null> {
+		const rows = await this.db
+			.select({ value: this.table.value, expiresAt: this.table.expiresAt })
+			.from(this.table)
+			.where(eq(this.table.key, key));
+		const row = rows[0];
+		if (!row) return null;
+		if (row.expiresAt !== null && row.expiresAt <= nowMs) return null;
+
+		const state = parseFixedWindowState(row.value);
+		if (!state || state.resetAt <= nowSeconds) return null;
+		return state;
 	}
 }
 

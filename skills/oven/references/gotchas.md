@@ -136,6 +136,17 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   is and `rateLimiter` is omitted, a one-time `console.warn` fires at
   construction (`/login` still serves every submission — no fail-closed
   default).
+- **`rateLimit` (`@tknf/oven/security`) hashes composite keys with
+  `normalizeRateLimitKey` and uses atomic DB counters when available.** Return
+  an ordered tuple (such as `[trustedIp, normalizedEmail]`) from `keys(c)` to
+  avoid delimiter collisions and length limits (`<= 119` URL-encoded chars), or
+  `null`/`undefined` to skip rate limiting. `rateLimit` does not include
+  `c.req.path` implicitly — pass a distinct `prefix` or include `c.req.path`
+  when sharing one `RateLimiter` across routes, and place body-reading `keys`
+  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`
+  and `{SQLite,Pg,MySql}DatabaseKeyValueStore` implement
+  `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
+  `FileKeyValueStore` fall back to non-atomic `get` -> `set`.
 - **Use `RateLimiter.isLimited` for failure-only verification flows** — probe
   before verification, call `consume` only after a failed verification, and do
   not reset or consume after success. The probe accepts `windowSeconds` for API

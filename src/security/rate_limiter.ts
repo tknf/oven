@@ -1,68 +1,154 @@
 /**
- * Fixed-window rate limiting backed by a `KeyValueStore`. Assumes the store may be an
- * eventually-consistent implementation (e.g. Cloudflare KV), so some undercounting can occur
- * under concurrent requests — an accepted tradeoff for use cases like login attempt limiting.
+ * Fixed-window rate limiting backed by a `KeyValueStore`.
  *
- * Because `get`→`set` is non-atomic, **concurrent** requests against the same key can each
- * read the same count and all pass, allowing the effective count to exceed `limit` (the
- * imprecision doesn't just undercount — it can also let requests through past the limit). An
- * eventually-consistent store widens this window further. For use cases that need strict
- * throughput control, bring your own adapter backed by a store with atomic increments (Durable
- * Objects, Redis INCR, etc.).
+ * When the injected store implements `AtomicFixedWindowCounter` (as
+ * `InMemoryKeyValueStore`, `SQLiteDatabaseKeyValueStore`,
+ * `PgDatabaseKeyValueStore`, and `MySqlDatabaseKeyValueStore` do), `consume`
+ * and `attempt` check and increment counters atomically inside the backend.
+ * Eventually-consistent stores such as `CloudflareKVStore` fall back to
+ * non-atomic `get` → `set`, where concurrent requests against the same key
+ * can race and allow additional attempts past `limit` — an accepted tradeoff
+ * for coarse-grained throttling such as login attempt limiting.
  *
- * If `key` is derived from a client IP, do not use client-spoofable headers such as
- * `X-Forwarded-For` directly — use only the real client IP attached by a trusted proxy layer.
+ * If a key is derived from a client IP, do not use client-spoofable headers
+ * such as `X-Forwarded-For` directly — use only the real client IP attached by
+ * a trusted proxy layer.
  *
- * This does not re-set the TTL on every `set` (put) call as a sliding window would. Doing so
- * would let the count accumulate indefinitely under intermittent failures, effectively
- * extending the window forever. Instead, the `resetAt` (an absolute time) decided on the first
- * `set` is retained as the stored value until the window ends, and only `count` is incremented
- * afterward.
+ * Windows never slide on repeated calls: the `resetAt` (an absolute UNIX epoch
+ * timestamp in seconds) recorded on the first write is retained until the
+ * window ends, and only `count` is incremented afterward.
  *
- * Rounding up the TTL (to work around Cloudflare KV's under-60-second constraint) is the
- * responsibility of `CloudflareKVStore`. Window fixedness is enforced by `state.resetAt` (the
- * absolute time stored as a value), not by the store's TTL/expiration, so even if the TTL runs
- * somewhat longer than the actual window, the `state.resetAt <= nowSeconds` check at the top of
- * `consume` still correctly determines a new window (the TTL is merely "cleanup of keys that
- * are no longer needed" — see `cloudflare_kv_store.ts` for details).
+ * Rounding up the TTL (to work around Cloudflare KV's under-60-second
+ * constraint) is the responsibility of `CloudflareKVStore`. Window fixedness
+ * is enforced by `state.resetAt`, so even if the underlying TTL outlives the
+ * window, `state.resetAt <= nowSeconds` still starts a fresh window on the
+ * next attempt.
  */
+import { assertValidWindowSeconds, parseFixedWindowState } from "../kv/fixed_window_state.js";
 import type { KeyValueStore } from "../kv/key_value_store.js";
+import { isAtomicFixedWindowCounter } from "../kv/key_value_store.js";
+import { encodeBase64Url } from "../support/base64url.js";
 
-type RateLimitState = {
+/** Primitive key component accepted by `normalizeRateLimitKey` and `rateLimit`. */
+export type RateLimitKeyPart = string | number;
+
+/** Key input accepted by `normalizeRateLimitKey` and `rateLimit`: one part or an ordered composite tuple. */
+export type RateLimitKeyInput = RateLimitKeyPart | readonly RateLimitKeyPart[];
+
+/** Options for `normalizeRateLimitKey`. */
+export type NormalizeRateLimitKeyOptions = {
+	/**
+	 * Namespace prefix prepended to the hashed digest. Defaults to `"ratelimit"`.
+	 * Must match `/^[a-zA-Z0-9._:-]+$/`, not be `"."` or `".."`, and be at most 64
+	 * `encodeURIComponent`-encoded characters.
+	 */
+	prefix?: string;
+};
+
+/** Outcome and quota metadata returned by `RateLimiter#attempt`. */
+export type RateLimitResult = {
+	/** Whether the request was allowed (`false` when the limit was already reached). */
+	allowed: boolean;
+	/** Configured maximum attempts allowed in the window (`0` for non-positive limits). */
+	limit: number;
+	/** Remaining attempts in the current window after this check (`>= 0`). */
+	remaining: number;
+	/** Current attempt count recorded in the active window. */
 	count: number;
-	/** UNIX time (seconds) at which the window ends. */
+	/** UNIX epoch timestamp in seconds when the current window resets. */
 	resetAt: number;
+	/** Whole seconds remaining until `resetAt` (`>= 0`). */
+	retryAfterSeconds: number;
+};
+
+const DEFAULT_RATE_LIMIT_PREFIX = "ratelimit";
+const MAX_PREFIX_ENCODED_LENGTH = 64;
+const MAX_DIRECT_KEY_LENGTH = 128;
+const PREFIX_PATTERN = /^[a-zA-Z0-9._:-]+$/;
+
+const toKeyParts = (input: RateLimitKeyInput): readonly RateLimitKeyPart[] =>
+	typeof input === "string" || typeof input === "number" ? [input] : input;
+
+/** Validates a normalized rate-limit key prefix so it is safe across KV, SQL, and filesystem stores. */
+export const assertValidRateLimitPrefix = (prefix: string): string => {
+	if (
+		prefix.length === 0 ||
+		prefix === "." ||
+		prefix === ".." ||
+		!PREFIX_PATTERN.test(prefix) ||
+		encodeURIComponent(prefix).length > MAX_PREFIX_ENCODED_LENGTH
+	) {
+		throw new RangeError(
+			"Rate limit prefix must be 1-64 encoded characters matching [a-zA-Z0-9._:-] and not '.' or '..'",
+		);
+	}
+	return prefix;
+};
+
+/**
+ * Hashes a single or composite key into a fixed-length, injective storage key
+ * formatted as `${prefix}:sha256:${digest}` (at most 115 raw / 119
+ * URL-encoded chars), safe for Cloudflare KV (512 B), MySQL `varchar(255)`,
+ * Upstash Redis REST segments, and `FileKeyValueStore` filenames.
+ */
+export const normalizeRateLimitKey = async (
+	input: RateLimitKeyInput,
+	options?: NormalizeRateLimitKeyOptions,
+): Promise<string> => {
+	const prefix = assertValidRateLimitPrefix(options?.prefix ?? DEFAULT_RATE_LIMIT_PREFIX);
+	const parts = toKeyParts(input);
+	if (!Array.isArray(parts) || parts.length === 0) {
+		throw new RangeError(
+			"Rate limit key parts must be a non-empty string, finite number, or array",
+		);
+	}
+
+	const serializedParts: string[] = [];
+	for (const part of parts) {
+		if (typeof part === "string") {
+			serializedParts.push(part);
+		} else if (typeof part === "number" && Number.isFinite(part)) {
+			serializedParts.push(String(part));
+		} else {
+			throw new RangeError("Each rate limit key part must be a string or finite number");
+		}
+	}
+
+	const digest = await crypto.subtle.digest(
+		"SHA-256",
+		new TextEncoder().encode(JSON.stringify(serializedParts)),
+	);
+	return `${prefix}:sha256:${encodeBase64Url(new Uint8Array(digest))}`;
+};
+
+/**
+ * Preserves short, safe keys verbatim for backwards compatibility while hashing
+ * empty, dot-segment, or oversized keys into fixed-length `normalizeRateLimitKey`
+ * keys. Outputs of `normalizeRateLimitKey` are always within bounds and pass
+ * through unchanged without double-hashing.
+ */
+const resolveStorageKey = async (key: string): Promise<string> => {
+	if (
+		key.length > 0 &&
+		key !== "." &&
+		key !== ".." &&
+		key.length <= MAX_DIRECT_KEY_LENGTH &&
+		encodeURIComponent(key).length <= MAX_DIRECT_KEY_LENGTH
+	) {
+		return key;
+	}
+	return normalizeRateLimitKey(key);
 };
 
 /** Manages per-key rate limiting backed by a `KeyValueStore`. */
 export class RateLimiter {
 	constructor(private readonly store: KeyValueStore) {}
 
-	private static parseState(raw: string | null): RateLimitState | null {
-		if (!raw) return null;
-		try {
-			const parsed: unknown = JSON.parse(raw);
-			if (
-				typeof parsed === "object" &&
-				parsed !== null &&
-				"count" in parsed &&
-				"resetAt" in parsed &&
-				typeof parsed.count === "number" &&
-				typeof parsed.resetAt === "number"
-			) {
-				return { count: parsed.count, resetAt: parsed.resetAt };
-			}
-			return null;
-		} catch {
-			return null;
-		}
-	}
-
 	private async getWindowSnapshot(
-		key: string,
+		storageKey: string,
 	): Promise<{ nowSeconds: number; count: number; resetAt: number | null }> {
 		const nowSeconds = Math.floor(Date.now() / 1000);
-		const state = RateLimiter.parseState(await this.store.get(key));
+		const state = parseFixedWindowState(await this.store.get(storageKey));
 
 		if (!state || state.resetAt <= nowSeconds) {
 			return { nowSeconds, count: 0, resetAt: null };
@@ -83,8 +169,64 @@ export class RateLimiter {
 	async isLimited(key: string, limit: number, windowSeconds: number): Promise<boolean> {
 		void windowSeconds;
 
-		const { count } = await this.getWindowSnapshot(key);
+		const storageKey = await resolveStorageKey(key);
+		const { count } = await this.getWindowSnapshot(storageKey);
 		return count >= limit;
+	}
+
+	/**
+	 * Attempts to consume one slot from `key`'s fixed-window budget and returns
+	 * structured quota metadata (`allowed`, `limit`, `remaining`, `count`,
+	 * `resetAt`, `retryAfterSeconds`). Uses atomic fixed-window increments when
+	 * the backing store implements `AtomicFixedWindowCounter`.
+	 */
+	async attempt(key: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {
+		const storageKey = await resolveStorageKey(key);
+
+		if (isAtomicFixedWindowCounter(this.store)) {
+			const outcome = await this.store.consumeFixedWindow(storageKey, limit, windowSeconds);
+			const nowSeconds = Math.floor(Date.now() / 1000);
+			const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.ceil(limit) : 0;
+			return {
+				allowed: outcome.allowed,
+				limit: safeLimit,
+				remaining: Math.max(0, safeLimit - outcome.count),
+				count: outcome.count,
+				resetAt: outcome.resetAt,
+				retryAfterSeconds: Math.max(0, outcome.resetAt - nowSeconds),
+			};
+		}
+
+		const windowSec = assertValidWindowSeconds(windowSeconds);
+		const { nowSeconds, count, resetAt: storedResetAt } = await this.getWindowSnapshot(storageKey);
+		const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.ceil(limit) : 0;
+
+		if (!Number.isFinite(limit) || limit <= 0 || count >= limit) {
+			return {
+				allowed: false,
+				limit: safeLimit,
+				remaining: Math.max(0, safeLimit - count),
+				count,
+				resetAt: storedResetAt ?? nowSeconds,
+				retryAfterSeconds: storedResetAt === null ? 0 : Math.max(0, storedResetAt - nowSeconds),
+			};
+		}
+
+		const resetAt = storedResetAt ?? nowSeconds + windowSec;
+		const nextCount = count + 1;
+		await this.store.set(
+			storageKey,
+			JSON.stringify({ count: nextCount, resetAt }),
+			resetAt - nowSeconds,
+		);
+		return {
+			allowed: true,
+			limit: safeLimit,
+			remaining: Math.max(0, safeLimit - nextCount),
+			count: nextCount,
+			resetAt,
+			retryAfterSeconds: Math.max(0, resetAt - nowSeconds),
+		};
 	}
 
 	/**
@@ -94,18 +236,13 @@ export class RateLimiter {
 	 * after `windowSeconds` has elapsed.
 	 */
 	async consume(key: string, limit: number, windowSeconds: number): Promise<boolean> {
-		const { nowSeconds, count, resetAt: storedResetAt } = await this.getWindowSnapshot(key);
-		const resetAt = storedResetAt ?? nowSeconds + windowSeconds;
-
-		if (count >= limit) return false;
-
-		const next: RateLimitState = { count: count + 1, resetAt };
-		await this.store.set(key, JSON.stringify(next), resetAt - nowSeconds);
-		return true;
+		const result = await this.attempt(key, limit, windowSeconds);
+		return result.allowed;
 	}
 
 	/** Immediately resets the counter, e.g. on successful login (a thin wrapper around the store's delete). */
 	async reset(key: string): Promise<void> {
-		await this.store.delete(key);
+		const storageKey = await resolveStorageKey(key);
+		await this.store.delete(storageKey);
 	}
 }

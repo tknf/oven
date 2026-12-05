@@ -23,7 +23,7 @@
  * `SQLiteDatabaseKeyValueStore` (see the module JSDoc in
  * `sqlite_database_key_value_store.ts`).
  */
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { bigint, index, longtext, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import type {
 	AnyMySqlColumn,
@@ -33,7 +33,24 @@ import type {
 	PreparedQueryHKTBase,
 	TableConfig,
 } from "drizzle-orm/mysql-core";
+import type { FixedWindowState } from "./fixed_window_state.js";
+import { assertValidWindowSeconds, parseFixedWindowState } from "./fixed_window_state.js";
+import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
+
+/** Shape of a mysql2 driver `insert`/`update`/`delete` result (`[ResultSetHeader, FieldPacket[]]`). */
+type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
+
+/** Whether `value` has the mysql2 result shape read by `MySqlDatabaseKeyValueStore#rowsAffectedFrom`. */
+const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
+	Array.isArray(value) &&
+	value.length > 0 &&
+	typeof value[0] === "object" &&
+	value[0] !== null &&
+	"affectedRows" in value[0] &&
+	typeof value[0].affectedRows === "number";
+
+const MAX_CONSUME_RETRIES = 3;
 
 /**
  * Type of a Drizzle table holding the columns `MySqlDatabaseKeyValueStore`
@@ -51,12 +68,30 @@ export type MySqlKeyValueRecordTable = MySqlTable<TableConfig> & {
 export class MySqlDatabaseKeyValueStore<
 	TQueryResult extends MySqlQueryResultHKT,
 	TPreparedQueryHKT extends PreparedQueryHKTBase,
-> extends KeyValueStore {
+>
+	extends KeyValueStore
+	implements AtomicFixedWindowCounter
+{
 	constructor(
 		private readonly db: MySqlDatabase<TQueryResult, TPreparedQueryHKT>,
 		private readonly table: MySqlKeyValueRecordTable,
 	) {
 		super();
+	}
+
+	/**
+	 * Reads the number of rows actually changed from an `insert().ignore()` /
+	 * `update()` result (MySQL has no `RETURNING`). Subclasses using a
+	 * non-mysql2 driver (e.g. PlanetScale) should override this hook (same design
+	 * as `MySqlModel#rowsAffectedFrom`).
+	 */
+	protected rowsAffectedFrom(result: unknown): number {
+		if (isMySql2StyleResult(result)) return result[0].affectedRows;
+		throw new Error(
+			"MySqlDatabaseKeyValueStore#rowsAffectedFrom: unknown execution result shape. " +
+				"When using a non-mysql2 driver (e.g. PlanetScale), override rowsAffectedFrom " +
+				"in a subclass to read the affected row count from that driver's result shape.",
+		);
 	}
 
 	/** Returns the value for `key`, or `null` if missing or expired (see module doc). */
@@ -92,6 +127,113 @@ export class MySqlDatabaseKeyValueStore<
 	/** Deletes `key`. Does not throw if the key does not exist. */
 	async delete(key: string): Promise<void> {
 		await this.db.delete(this.table).where(eq(this.table.key, key));
+	}
+
+	/**
+	 * Atomically checks and increments a fixed-window counter using conditional
+	 * `INSERT IGNORE` + single-row conditional `UPDATE` statements (`rowsAffectedFrom`).
+	 */
+	async consumeFixedWindow(
+		key: string,
+		limit: number,
+		windowSeconds: number,
+	): Promise<FixedWindowConsumeResult> {
+		const windowSec = assertValidWindowSeconds(windowSeconds);
+
+		if (!Number.isFinite(limit) || limit <= 0) {
+			const nowMs = Date.now();
+			const nowSeconds = Math.floor(nowMs / 1000);
+			const active = await this.readActiveState(key, nowMs, nowSeconds);
+			return {
+				allowed: false,
+				count: active?.count ?? 0,
+				resetAt: active?.resetAt ?? nowSeconds,
+			};
+		}
+
+		const limitCeiling = Math.ceil(limit);
+
+		for (let attempt = 0; attempt < MAX_CONSUME_RETRIES; attempt++) {
+			const nowMs = Date.now();
+			const nowSeconds = Math.floor(nowMs / 1000);
+			const newResetAt = nowSeconds + windowSec;
+			const newExpiresAt = newResetAt * 1000;
+			const initialValue = JSON.stringify({ count: 1, resetAt: newResetAt });
+
+			const insertResult = await this.db
+				.insert(this.table)
+				.ignore()
+				.values({ key, value: initialValue, expiresAt: newExpiresAt });
+			if (this.rowsAffectedFrom(insertResult) === 1) {
+				return { allowed: true, count: 1, resetAt: newResetAt };
+			}
+
+			const activeBelowLimit = sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and json_valid(${this.table.value}) then case when json_type(${this.table.value}) = 'OBJECT' and json_type(json_extract(${this.table.value}, '$.count')) in ('INTEGER', 'UNSIGNED INTEGER') and json_type(json_extract(${this.table.value}, '$.resetAt')) in ('INTEGER', 'UNSIGNED INTEGER') then case when cast(json_extract(${this.table.value}, '$.count') as signed) >= 0 and cast(json_extract(${this.table.value}, '$.resetAt') as signed) > ${nowSeconds} and cast(json_extract(${this.table.value}, '$.count') as signed) < ${limitCeiling} then 1 else 0 end else 0 end else 0 end`;
+
+			const incrementResult = await this.db
+				.update(this.table)
+				.set({
+					value: sql`concat('{"count":', cast(json_extract(${this.table.value}, '$.count') as signed) + 1, ',"resetAt":', cast(json_extract(${this.table.value}, '$.resetAt') as signed), '}')`,
+				})
+				.where(and(eq(this.table.key, key), sql`${activeBelowLimit} = 1`));
+
+			if (this.rowsAffectedFrom(incrementResult) === 1) {
+				const rows = await this.db
+					.select({ value: this.table.value })
+					.from(this.table)
+					.where(eq(this.table.key, key));
+				const state = parseFixedWindowState(rows[0]?.value ?? null);
+				return {
+					allowed: true,
+					count: state?.count ?? 1,
+					resetAt: state?.resetAt ?? newResetAt,
+				};
+			}
+
+			const activeAndValid = sql`case when (${this.table.expiresAt} is null or ${this.table.expiresAt} > ${nowMs}) and json_valid(${this.table.value}) then case when json_type(${this.table.value}) = 'OBJECT' and json_type(json_extract(${this.table.value}, '$.count')) in ('INTEGER', 'UNSIGNED INTEGER') and json_type(json_extract(${this.table.value}, '$.resetAt')) in ('INTEGER', 'UNSIGNED INTEGER') then case when cast(json_extract(${this.table.value}, '$.count') as signed) >= 0 and cast(json_extract(${this.table.value}, '$.resetAt') as signed) > ${nowSeconds} then 1 else 0 end else 0 end else 0 end`;
+
+			const resetResult = await this.db
+				.update(this.table)
+				.set({ value: initialValue, expiresAt: newExpiresAt })
+				.where(and(eq(this.table.key, key), sql`${activeAndValid} = 0`));
+
+			if (this.rowsAffectedFrom(resetResult) === 1) {
+				return { allowed: true, count: 1, resetAt: newResetAt };
+			}
+
+			const active = await this.readActiveState(key, nowMs, nowSeconds);
+			if (active && active.count >= limitCeiling) {
+				return {
+					allowed: false,
+					count: active.count,
+					resetAt: active.resetAt,
+				};
+			}
+		}
+
+		return {
+			allowed: false,
+			count: limitCeiling,
+			resetAt: Math.floor(Date.now() / 1000) + 1,
+		};
+	}
+
+	private async readActiveState(
+		key: string,
+		nowMs: number,
+		nowSeconds: number,
+	): Promise<FixedWindowState | null> {
+		const rows = await this.db
+			.select({ value: this.table.value, expiresAt: this.table.expiresAt })
+			.from(this.table)
+			.where(eq(this.table.key, key));
+		const row = rows[0];
+		if (!row) return null;
+		if (row.expiresAt !== null && row.expiresAt <= nowMs) return null;
+
+		const state = parseFixedWindowState(row.value);
+		if (!state || state.resetAt <= nowSeconds) return null;
+		return state;
 	}
 }
 
