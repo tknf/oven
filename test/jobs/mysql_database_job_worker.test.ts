@@ -19,14 +19,16 @@
  * docker stop oven-mysql-test
  * ```
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { createConnection } from "mysql2/promise";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { JobRegistry } from "../../src/jobs/job_registry.js";
+import { MySqlDatabaseJobQueue } from "../../src/jobs/mysql_database_job_queue.js";
 import { MySqlDatabaseJobWorker } from "../../src/jobs/mysql_database_job_worker.js";
 import * as schema from "../test_support/fixtures/mysql_schema.js";
 
@@ -63,6 +65,7 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseJobWorker", () => {
 		await ctx.db.insert(schema.jobs).values({
 			id,
 			name: overrides.name,
+			uniqueKey: overrides.uniqueKey ?? null,
 			payload: overrides.payload,
 			runAt: overrides.runAt ?? now,
 			priority: overrides.priority ?? 0,
@@ -473,5 +476,112 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseJobWorker", () => {
 		expect(afterFailure?.attempts).toBe(2);
 		expect(afterFailure?.lockedAt).not.toBeNull();
 		expect(afterFailure?.failedAt).toBeNull();
+	});
+
+	test("when a persisted payload fails Job#schema, worker fires onJobError with JobPayloadValidationError, sets failedAt without retrying, and clears uniqueKey", async () => {
+		const validatedSchema: StandardSchemaV1<unknown, GreetJobPayload> = {
+			"~standard": {
+				version: 1,
+				vendor: "oven-test",
+				validate: (value) => {
+					if (
+						typeof value === "object" &&
+						value !== null &&
+						"name" in value &&
+						typeof value.name === "string" &&
+						value.name.trim().length > 0
+					) {
+						return { value: { name: value.name.trim() } };
+					}
+					return { issues: [{ message: "name must be non-empty", path: ["name"] }] };
+				},
+			},
+		};
+		const calls: GreetJobPayload[] = [];
+		class ValidatedGreetJob extends Job<GreetJobPayload> {
+			readonly name = "validated-greet";
+			readonly schema = validatedSchema;
+
+			async perform(payload: GreetJobPayload): Promise<void> {
+				calls.push(payload);
+			}
+		}
+
+		const job = new ValidatedGreetJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+		const onJobError = vi.fn();
+
+		const badId = await insertJob({
+			name: "validated-greet",
+			uniqueKey: "schema-key",
+			payload: JSON.stringify({ name: "   " }),
+		});
+
+		const worker = new MySqlDatabaseJobWorker(
+			ctx.db,
+			schema.jobs,
+			registry,
+			{ maxAttempts: 5 },
+			{ onJobError },
+		);
+		expect(await worker.runOnce()).toBe(1);
+
+		expect(calls).toEqual([]);
+		expect(onJobError).toHaveBeenCalledTimes(1);
+		expect(onJobError.mock.calls[0]?.[0]).toBe("validated-greet");
+		expect(onJobError.mock.calls[0]?.[1]).toBeInstanceOf(JobPayloadValidationError);
+
+		const failedRow = await retrieveJob(badId);
+		expect(failedRow?.attempts).toBe(1);
+		expect(failedRow?.failedAt).toBe(Date.now());
+		expect(failedRow?.uniqueKey).toBeNull();
+
+		expect(await worker.runOnce()).toBe(0);
+
+		const queue = new MySqlDatabaseJobQueue(ctx.db, schema.jobs);
+		await queue.enqueue(job, { name: "Taro" }, { uniqueKey: "schema-key" });
+		expect(await worker.runOnce()).toBe(1);
+		expect(calls).toEqual([{ name: "Taro" }]);
+	});
+
+	test("permanently failing a job at maxAttempts clears uniqueKey so the key can be re-enqueued", async () => {
+		class FailingJob extends Job<GreetJobPayload> {
+			readonly name = "fail";
+
+			async perform(): Promise<void> {
+				throw new Error("permanent failure");
+			}
+		}
+
+		const job = new FailingJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+
+		const id = await insertJob({
+			name: "fail",
+			uniqueKey: "fail-key",
+			payload: JSON.stringify({ name: "Taro" }),
+			attempts: 1,
+		});
+
+		const worker = new MySqlDatabaseJobWorker(ctx.db, schema.jobs, registry, {
+			maxAttempts: 2,
+		});
+		expect(await worker.runOnce()).toBe(1);
+
+		const failedRow = await retrieveJob(id);
+		expect(failedRow?.attempts).toBe(2);
+		expect(failedRow?.failedAt).toBe(Date.now());
+		expect(failedRow?.uniqueKey).toBeNull();
+
+		const queue = new MySqlDatabaseJobQueue(ctx.db, schema.jobs);
+		await queue.enqueue(job, { name: "Retried" }, { uniqueKey: "fail-key" });
+		const rows = await ctx.db
+			.select()
+			.from(schema.jobs)
+			.where(eq(schema.jobs.uniqueKey, "fail-key"));
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.payload).toBe(JSON.stringify({ name: "Retried" }));
 	});
 });

@@ -446,13 +446,23 @@ code)` (verifies against the pending secret, only then sets
   other credential (Worker secret, not checked-in config); it can sign a
   download URL for anything in the bucket.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
-  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobWorker`
-  increments `attempts` when claiming a row, aborts poison rows that already
-  reached `maxAttempts`, fences completion `DELETE`/failure `UPDATE` statements
-  against `lockedAt` + `attempts`, and catches `runOnce()` infrastructure errors
-  in `run()` via `onWorkerError` + exponential backoff (`maxErrorBackoffMs`).
-  `Schedule#run` tracks processed minute epochs so early timer wakeups do not
-  double-fire and slow `runDue` runs catch up without skipping a minute.
+  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
+  returns a transaction-bound queue sharing the same options and ID generator so
+  domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`
+  is supported by DB queues whose `jobs` table defines `uniqueKey` + a `UNIQUE`
+  index (tables without `uniqueKey` throw at `enqueue` time; duplicate
+  `uniqueKey` enqueues while a row is active no-op, and DB workers set
+  `uniqueKey = null` on permanent failure so the key can be reused). Optional
+  `Job#schema` (`StandardSchemaV1`) validates payloads before enqueueing and
+  inside `JobRegistry`; if a persisted DB row fails `Job#schema` at runtime, DB
+  workers fail it permanently (`JobPayloadValidationError`) without retrying.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` increments `attempts` when claiming a row,
+  aborts poison rows that already reached `maxAttempts`, fences completion
+  `DELETE`/failure `UPDATE` statements against `lockedAt` + `attempts`, and
+  catches `runOnce()` infrastructure errors in `run()` via `onWorkerError` +
+  exponential backoff (`maxErrorBackoffMs`). `Schedule#run` tracks processed
+  minute epochs so early timer wakeups do not double-fire and slow `runDue` runs
+  catch up without skipping a minute.
 - **DB-backed `KeyValueStore`/`SessionStorage` tables never GC themselves** —
   expiry is checked lazily on `get` only. Sweep them with
   `{SQLite,Pg,MySql}PruneExpiredRecordsJob`, invoked directly

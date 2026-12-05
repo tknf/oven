@@ -6,10 +6,13 @@
  * `test/test_support/fixtures/schema.ts`), the same technique as
  * `test/test_support/db.test.ts`.
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
+import { eq } from "drizzle-orm";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { createTestDb } from "../../src/test/db.js";
 import { IdGenerator } from "../../src/support/id_generator.js";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { SQLiteDatabaseJobQueue } from "../../src/jobs/sqlite_database_job_queue.js";
 import * as schema from "../test_support/fixtures/schema.js";
 
@@ -59,6 +62,7 @@ describe("SQLiteDatabaseJobQueue", () => {
 			{
 				id: "job-0001",
 				name: "greet",
+				uniqueKey: null,
 				payload: JSON.stringify({ name: "Taro" }),
 				runAt: Date.now(),
 				priority: 0,
@@ -124,5 +128,150 @@ describe("SQLiteDatabaseJobQueue", () => {
 
 		const [row] = await ctx.db.select().from(schema.jobs);
 		expect(row?.id).toMatch(/^\d+$/);
+	});
+
+	test("with(tx) commits domain writes and enqueued jobs atomically and rolls both back on failure", async () => {
+		const queue = new SQLiteDatabaseJobQueue(ctx.db, schema.jobs, {
+			idGenerator: new StubIdGenerator(),
+		});
+		const now = Date.now();
+
+		await expect(
+			ctx.db.transaction(async (tx) => {
+				await tx.insert(schema.publishers).values({
+					id: "pub-rollback",
+					name: "Rollback Publisher",
+					contactEmail: "rollback@example.com",
+					status: "active",
+					createdAt: now,
+					updatedAt: now,
+				});
+				await queue.with(tx).enqueue(new GreetJob(), { name: "RolledBack" });
+				throw new Error("boom");
+			}),
+		).rejects.toThrow("boom");
+
+		expect(await ctx.db.select().from(schema.publishers)).toEqual([]);
+		expect(await ctx.db.select().from(schema.jobs)).toEqual([]);
+
+		await ctx.db.transaction(async (tx) => {
+			await tx.insert(schema.publishers).values({
+				id: "pub-commit",
+				name: "Committed Publisher",
+				contactEmail: "commit@example.com",
+				status: "active",
+				createdAt: now,
+				updatedAt: now,
+			});
+			await queue.with(tx).enqueue(new GreetJob(), { name: "Committed" });
+		});
+
+		const publishers = await ctx.db.select().from(schema.publishers);
+		const jobs = await ctx.db.select().from(schema.jobs);
+		expect(publishers).toHaveLength(1);
+		expect(publishers[0]?.id).toBe("pub-commit");
+		expect(jobs).toHaveLength(1);
+		expect(jobs[0]?.payload).toBe(JSON.stringify({ name: "Committed" }));
+	});
+
+	test("uniqueKey deduplicates pending jobs while preserving the first row and allowing NULL or post-delete re-enqueue", async () => {
+		const queue = new SQLiteDatabaseJobQueue(ctx.db, schema.jobs, {
+			idGenerator: new StubIdGenerator(),
+		});
+		const job = new GreetJob();
+		const firstRunAt = Date.now();
+
+		await queue.enqueue(
+			job,
+			{ name: "First" },
+			{ uniqueKey: "sync-1", priority: 10, delaySeconds: 0 },
+		);
+		await queue.enqueue(
+			job,
+			{ name: "Duplicate" },
+			{ uniqueKey: "sync-1", priority: 99, delaySeconds: 60 },
+		);
+		await queue.enqueue(job, { name: "Unkeyed-1" });
+		await queue.enqueue(job, { name: "Unkeyed-2" });
+
+		const rows = await ctx.db.select().from(schema.jobs);
+		expect(rows).toHaveLength(3);
+		const keyedRow = rows.find((row) => row.uniqueKey === "sync-1");
+		expect(keyedRow?.id).toBe("job-0001");
+		expect(keyedRow?.payload).toBe(JSON.stringify({ name: "First" }));
+		expect(keyedRow?.priority).toBe(10);
+		expect(keyedRow?.runAt).toBe(firstRunAt);
+
+		await ctx.db.delete(schema.jobs).where(eq(schema.jobs.id, "job-0001"));
+		await queue.enqueue(job, { name: "Re-enqueued" }, { uniqueKey: "sync-1" });
+
+		const afterReenqueue = await ctx.db
+			.select()
+			.from(schema.jobs)
+			.where(eq(schema.jobs.uniqueKey, "sync-1"));
+		expect(afterReenqueue).toHaveLength(1);
+		expect(afterReenqueue[0]?.payload).toBe(JSON.stringify({ name: "Re-enqueued" }));
+	});
+
+	test("uniqueKey throws when the jobs table does not define a uniqueKey column", async () => {
+		const legacyJobs = sqliteTable("legacy_jobs", {
+			id: text("id").primaryKey(),
+			name: text("name").notNull(),
+			payload: text("payload").notNull(),
+			runAt: integer("run_at").notNull(),
+			priority: integer("priority").notNull(),
+			attempts: integer("attempts").notNull(),
+			lockedAt: integer("locked_at"),
+			failedAt: integer("failed_at"),
+			lastError: text("last_error"),
+			createdAt: integer("created_at").notNull(),
+		});
+		const queue = new SQLiteDatabaseJobQueue(ctx.db, legacyJobs);
+
+		await expect(
+			queue.enqueue(new GreetJob(), { name: "Taro" }, { uniqueKey: "k1" }),
+		).rejects.toThrow(/uniqueKey/);
+	});
+
+	test("Job#schema validates and normalizes payloads before insert and rejects invalid payloads without inserting", async () => {
+		const trimmedSchema: StandardSchemaV1<unknown, GreetJobPayload> = {
+			"~standard": {
+				version: 1,
+				vendor: "oven-test",
+				validate: (value) => {
+					if (
+						typeof value === "object" &&
+						value !== null &&
+						"name" in value &&
+						typeof value.name === "string" &&
+						value.name.trim().length > 0
+					) {
+						return { value: { name: value.name.trim() } };
+					}
+					return { issues: [{ message: "name must be non-empty", path: ["name"] }] };
+				},
+			},
+		};
+
+		class ValidatedGreetJob extends Job<GreetJobPayload> {
+			readonly name = "validated-greet";
+			readonly schema = trimmedSchema;
+
+			async perform(): Promise<void> {}
+		}
+
+		const queue = new SQLiteDatabaseJobQueue(ctx.db, schema.jobs, {
+			idGenerator: new StubIdGenerator(),
+		});
+		const job = new ValidatedGreetJob();
+
+		await expect(queue.enqueue(job, { name: "   " })).rejects.toBeInstanceOf(
+			JobPayloadValidationError,
+		);
+		expect(await ctx.db.select().from(schema.jobs)).toEqual([]);
+
+		await queue.enqueue(job, { name: "  Hanako  " });
+		const [row] = await ctx.db.select().from(schema.jobs);
+		expect(row?.payload).toBe(JSON.stringify({ name: "Hanako" }));
 	});
 });

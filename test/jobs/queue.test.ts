@@ -3,10 +3,11 @@
  * `QueueConsumer` (ack/retry and how unknown jobs are handled) (docs/testing.md L1).
  * The Queue binding and `MessageBatch`/`Message` are mimicked with minimal in-test stubs.
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { describe, expect, test, vi } from "vite-plus/test";
 import type { JobMessage } from "../../src/cloudflare/cloudflare_job_queue.js";
 import { CloudflareJobQueue } from "../../src/cloudflare/cloudflare_job_queue.js";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { JobRegistry } from "../../src/jobs/job_registry.js";
 import { QueueConsumer } from "../../src/cloudflare/queue_consumer.js";
 
@@ -231,5 +232,97 @@ describe("QueueConsumer", () => {
 		expect(malformedAck).toHaveBeenCalledTimes(1);
 		expect(validAck).toHaveBeenCalledTimes(1);
 		expect(validRetry).not.toHaveBeenCalled();
+	});
+});
+
+const defineStubSchema = <Output>(
+	validate: (
+		value: unknown,
+	) => StandardSchemaV1.Result<Output> | Promise<StandardSchemaV1.Result<Output>>,
+): StandardSchemaV1<unknown, Output> => ({
+	"~standard": {
+		version: 1,
+		vendor: "oven-test",
+		validate,
+	},
+});
+
+/** Job with a schema for CloudflareQueue tests. */
+class ValidatedCloudflareJob extends Job<GreetJobPayload> {
+	readonly name = "validated-cf-greet";
+	readonly schema = defineStubSchema<GreetJobPayload>((value) => {
+		if (
+			typeof value === "object" &&
+			value !== null &&
+			"name" in value &&
+			typeof value.name === "string" &&
+			value.name.trim().length > 0
+		) {
+			return { value: { name: value.name.trim() } };
+		}
+		return {
+			issues: [{ message: "name must be non-empty", path: ["name"] }],
+		};
+	});
+	readonly calls: GreetJobPayload[] = [];
+
+	async perform(payload: GreetJobPayload): Promise<void> {
+		this.calls.push(payload);
+	}
+}
+
+describe("Job#schema and options validation in Cloudflare integration", () => {
+	test("CloudflareJobQueue validates and transforms payloads before Queue#send", async () => {
+		const { queue, send } = buildQueueStub();
+		const job = new ValidatedCloudflareJob();
+
+		await new CloudflareJobQueue(queue).enqueue(job, { name: "  Taro  " });
+
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(send).toHaveBeenCalledWith({
+			name: "validated-cf-greet",
+			payload: { name: "Taro" },
+		});
+	});
+
+	test("CloudflareJobQueue throws JobPayloadValidationError without calling Queue#send when payload is invalid", async () => {
+		const { queue, send } = buildQueueStub();
+		const job = new ValidatedCloudflareJob();
+
+		await expect(new CloudflareJobQueue(queue).enqueue(job, { name: "  " })).rejects.toBeInstanceOf(
+			JobPayloadValidationError,
+		);
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	test("CloudflareJobQueue throws on invalid uniqueKey without calling Queue#send", async () => {
+		const { queue, send } = buildQueueStub();
+		const job = new ValidatedCloudflareJob();
+
+		await expect(
+			new CloudflareJobQueue(queue).enqueue(job, { name: "Taro" }, { uniqueKey: "" }),
+		).rejects.toThrow(/uniqueKey/);
+		expect(send).not.toHaveBeenCalled();
+	});
+
+	test("QueueConsumer passes JobPayloadValidationError to onJobError and retries when stored payload fails schema", async () => {
+		const registry = new JobRegistry();
+		const job = new ValidatedCloudflareJob();
+		registry.register(job);
+		const onJobError = vi.fn();
+		const consumer = new QueueConsumer(registry, { onJobError });
+
+		const { message, ack, retry } = buildMessage({
+			name: "validated-cf-greet",
+			payload: { name: "" },
+		});
+		await consumer.handle(buildBatch([message]));
+
+		expect(ack).not.toHaveBeenCalled();
+		expect(retry).toHaveBeenCalledTimes(1);
+		expect(onJobError).toHaveBeenCalledTimes(1);
+		expect(onJobError.mock.calls[0]?.[0]).toBe("validated-cf-greet");
+		expect(onJobError.mock.calls[0]?.[1]).toBeInstanceOf(JobPayloadValidationError);
+		expect(job.calls).toEqual([]);
 	});
 });

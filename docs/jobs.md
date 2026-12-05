@@ -3,11 +3,13 @@
 ## What / Why
 
 `@tknf/oven/jobs` models one job as one class: subclass `Job<TPayload>`,
-give it a unique `name`, and implement `perform(payload)`. Keep `TPayload`
-JSON-serializable (no functions, `Date`, `Map`/`Set`, circular references):
-the DB-backed queues `JSON.stringify` it at enqueue and `JSON.parse` it in
-the worker, while `InlineJobQueue` passes it through unchanged, so a
-non-JSON payload can work in development and break in production.
+give it a unique `name`, implement `perform(payload)`, and optionally attach a
+`StandardSchemaV1` validator (`readonly schema = ...`) to validate and
+normalize payloads at runtime. Keep `TPayload` JSON-serializable (no functions,
+`Date`, `Map`/`Set`, circular references): the DB-backed queues `JSON.stringify`
+it at enqueue and `JSON.parse` it in the worker, while `InlineJobQueue` passes
+it through unchanged, so a non-JSON payload can work in development and break in
+production.
 
 Three pieces stay deliberately separate:
 
@@ -166,6 +168,35 @@ table directly (`listPending`, `listFailed`, `retryFailed(id)`,
 `deleteJob(id)`) — it has no HTTP or HTML surface of its own; wiring it
 into an admin endpoint is your app's job.
 
+**Transactional enqueue, deduplication, and payload schemas:**
+
+- **Transactional enqueue (`with(tx)`):** on `{Pg,SQLite,MySql}DatabaseJobQueue`,
+  call `queue.with(tx)` inside a Drizzle transaction callback to enqueue a job
+  on that transaction handle so domain writes and queue inserts commit or roll
+  back atomically.
+- **Deduplication (`uniqueKey`):** pass `{ uniqueKey: "..." }` in
+  `EnqueueOptions` to DB queues whose `jobs` table defines `uniqueKey` with a
+  `UNIQUE` index (included by default in `{pg,sqlite,mysql}JobsTable`). Repeated
+  enqueues with the same `uniqueKey` keep the first active row; omitted keys
+  (`null`) never conflict, and workers clear `uniqueKey` on permanent failure.
+- **Payload schema (`Job#schema`):** set `readonly schema` on a `Job` subclass
+  to any `StandardSchemaV1`-compatible validator (sync or async). Payloads are
+  validated and transformed before enqueueing (`InlineJobQueue`,
+  `CloudflareJobQueue`, `TestJobQueue`, and DB queues) and again when
+  `JobRegistry` executes `perform`; validation failure throws
+  `JobPayloadValidationError` (`jobName`, `issues`).
+
+```ts
+await db.transaction(async (tx) => {
+  await tx.insert(orders).values({ id: orderId, totalCents: 1200 });
+  await queue.with(tx).enqueue(
+    sendReceiptJob,
+    { orderId },
+    { uniqueKey: `receipt:${orderId}` },
+  );
+});
+```
+
 **Pruning expired rows from a DB-backed `KeyValueStore`/`SessionStorage`**
 (`{Pg,SQLite,MySql}PruneExpiredRecordsJob`): the DB-backed `KeyValueStore`
 (`@tknf/oven/kv`) deletes an expired row only when a `get` hits it, and the
@@ -272,9 +303,25 @@ handler.
   1-second poll loop and a cron trigger for the same schedule). `Schedule#run`
   tracks processed minute epochs so early timer wakeups do not double-fire
   the same minute and slow `runDue` calls catch up without skipping a minute.
-- **Payloads must be JSON-serializable**, and this is not enforced by the
-  type system. On the DB-backed queues a `Date` becomes a string, functions
-  are dropped, and circular references throw at enqueue.
+- **Payloads must be JSON-serializable**, and TypeScript types alone do not
+  validate persisted data at runtime. On the DB-backed queues a `Date` becomes
+  a string, functions are dropped, and circular references throw at enqueue.
+  Set `readonly schema` (a `StandardSchemaV1` validator) on `Job` subclasses to
+  validate and transform payloads at enqueue time and inside `JobRegistry`;
+  failures raise `JobPayloadValidationError`, and
+  `{Pg,SQLite,MySql}DatabaseJobWorker` fails persisted rows that fail `schema`
+  permanently without retrying.
+- **`{Pg,SQLite,MySql}DatabaseJobQueue#with(tx)` binds a DB queue handle to an
+  active Drizzle transaction**, preserving `idGenerator` and queue options so
+  domain writes and enqueues succeed or fail together. `with(tx)` is specific to
+  the DB-backed queues (not present on `InlineJobQueue` or `CloudflareJobQueue`).
+- **`EnqueueOptions#uniqueKey` requires a `uniqueKey` column and `UNIQUE` index**
+  on the DB `jobs` table (provided by `{pg,sqlite,mysql}JobsTable`); calling
+  `enqueue` with `uniqueKey` on a legacy table without that column throws.
+  `uniqueKey` must be a non-empty string up to 255 characters. Duplicate
+  enqueues keep the original row while it remains active or completed/pending in
+  the table, and `{Pg,SQLite,MySql}DatabaseJobWorker` sets `uniqueKey` to
+  `null` on permanent failure/abort so new work can reuse that key.
 - **`{Pg,SQLite,MySql}PruneExpiredRecordsJob` is meant to be invoked
   directly** (`pruneJob.perform({})` from a `Schedule` entry or a
   `scheduled` handler), not enqueued through a persistent `JobQueue` — it

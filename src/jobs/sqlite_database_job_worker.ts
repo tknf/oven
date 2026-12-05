@@ -41,6 +41,7 @@
  */
 import { and, asc, eq, isNull, lt, lte, or } from "drizzle-orm";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
+import { JobPayloadValidationError } from "./job.js";
 import type { SQLiteJobRecordTable } from "./sqlite_database_job_queue.js";
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
 
@@ -162,6 +163,7 @@ export class SQLiteDatabaseJobWorker<
 
 		let processed = 0;
 		for (const candidate of candidates) {
+			const releaseUniqueKey = this.table.uniqueKey ? { uniqueKey: null } : {};
 			const registered = this.registry.resolve(candidate.name);
 			if (!registered) {
 				const aborted = await this.db
@@ -169,6 +171,7 @@ export class SQLiteDatabaseJobWorker<
 					.set({
 						failedAt: Date.now(),
 						lastError: `Aborted: unregistered job name "${candidate.name}"`,
+						...releaseUniqueKey,
 					})
 					.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed))
 					.returning({ id: this.table.id });
@@ -186,6 +189,7 @@ export class SQLiteDatabaseJobWorker<
 						failedAt: Date.now(),
 						lockedAt: null,
 						lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
+						...releaseUniqueKey,
 					})
 					.where(
 						and(
@@ -296,19 +300,16 @@ export class SQLiteDatabaseJobWorker<
 				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
+			if (error instanceof JobPayloadValidationError) {
+				await this.markPermanentFailure(candidate, error, claimedAt, claimedAttempts);
+				return;
+			}
 			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
 		}
 	}
 
-	/**
-	 * Builds a retry plan for a failed row (`attempts` was already incremented when the
-	 * row was claimed). If the limit (`maxAttempts`) is reached, sets `failedAt` and
-	 * `lastError` while verifying the claim lease (`lockedAt` and `attempts`) so a slow
-	 * worker cannot overwrite a newer claim. Otherwise, advances `runAt` to
-	 * `backoffSeconds(claimedAttempts)` seconds later and resets `lockedAt` to `null`
-	 * (so another worker can re-claim it without waiting for `visibilityTimeoutSeconds`).
-	 */
-	private async markFailure(
+	/** Marks a row permanently failed (`failedAt`/`lastError`), clearing `uniqueKey` if present. */
+	private async markPermanentFailure(
 		candidate: ClaimCandidate,
 		error: unknown,
 		claimedAt: number,
@@ -320,18 +321,44 @@ export class SQLiteDatabaseJobWorker<
 			eq(this.table.lockedAt, claimedAt),
 			eq(this.table.attempts, claimedAttempts),
 		);
+		await this.db
+			.update(this.table)
+			.set({
+				failedAt: now,
+				lastError: String(error),
+				...(this.table.uniqueKey ? { uniqueKey: null } : {}),
+			})
+			.where(leaseFenced);
+	}
 
+	/**
+	 * Builds a retry plan for a failed row (`attempts` was already incremented when the
+	 * row was claimed). If the limit (`maxAttempts`) is reached, marks it permanently
+	 * failed (`markPermanentFailure`). Otherwise, advances `runAt` to
+	 * `backoffSeconds(claimedAttempts)` seconds later and resets `lockedAt` to `null`
+	 * (so another worker can re-claim it without waiting for `visibilityTimeoutSeconds`).
+	 */
+	private async markFailure(
+		candidate: ClaimCandidate,
+		error: unknown,
+		claimedAt: number,
+		claimedAttempts: number,
+	): Promise<void> {
 		if (claimedAttempts >= this.maxAttempts) {
-			await this.db
-				.update(this.table)
-				.set({ failedAt: now, lastError: String(error) })
-				.where(leaseFenced);
+			await this.markPermanentFailure(candidate, error, claimedAt, claimedAttempts);
 			return;
 		}
 
+		const now = Date.now();
 		await this.db
 			.update(this.table)
 			.set({ runAt: now + this.backoffSeconds(claimedAttempts) * 1000, lockedAt: null })
-			.where(leaseFenced);
+			.where(
+				and(
+					eq(this.table.id, candidate.id),
+					eq(this.table.lockedAt, claimedAt),
+					eq(this.table.attempts, claimedAttempts),
+				),
+			);
 	}
 }

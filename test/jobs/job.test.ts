@@ -2,9 +2,10 @@
  * Verifies `Job`, `JobRegistry`, and `InlineJobQueue` (job definition, registry,
  * and the development-time enqueue adapter) (docs/testing.md L1).
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { describe, expect, test } from "vite-plus/test";
 import { InlineJobQueue } from "../../src/jobs/inline_job_queue.js";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { assertValidEnqueueOptions } from "../../src/jobs/job_queue.js";
 import { JobRegistry } from "../../src/jobs/job_registry.js";
 
@@ -136,4 +137,150 @@ describe("assertValidEnqueueOptions", () => {
 			expect(() => assertValidEnqueueOptions({ priority })).toThrow(/priority/);
 		},
 	);
+
+	test("uniqueKey omitted or valid non-empty string (up to 255 chars) is OK", () => {
+		expect(() => assertValidEnqueueOptions({ uniqueKey: undefined })).not.toThrow();
+		expect(() => assertValidEnqueueOptions({ uniqueKey: "order-123" })).not.toThrow();
+		expect(() => assertValidEnqueueOptions({ uniqueKey: "a".repeat(255) })).not.toThrow();
+	});
+
+	test.each(["", "   ", "a".repeat(256)])("uniqueKey: %p throws", (uniqueKey) => {
+		expect(() => assertValidEnqueueOptions({ uniqueKey })).toThrow(/uniqueKey/);
+	});
+});
+
+const defineStubSchema = <Output>(
+	validate: (
+		value: unknown,
+	) => StandardSchemaV1.Result<Output> | Promise<StandardSchemaV1.Result<Output>>,
+): StandardSchemaV1<unknown, Output> => ({
+	"~standard": {
+		version: 1,
+		vendor: "oven-test",
+		validate,
+	},
+});
+
+const createTrimmedGreetSchema = () =>
+	defineStubSchema<{ name: string }>((value) => {
+		if (
+			typeof value === "object" &&
+			value !== null &&
+			"name" in value &&
+			typeof value.name === "string" &&
+			value.name.trim().length > 0
+		) {
+			return { value: { name: value.name.trim() } };
+		}
+		return {
+			issues: [{ message: "name must be a non-empty string", path: ["name"] }],
+		};
+	});
+
+/** Job with a synchronous schema that validates and trims `name`. */
+class ValidatedGreetJob extends Job<GreetJobPayload> {
+	readonly name = "validated-greet";
+	readonly schema = createTrimmedGreetSchema();
+	readonly calls: GreetJobPayload[] = [];
+
+	async perform(payload: GreetJobPayload): Promise<void> {
+		this.calls.push(payload);
+	}
+}
+
+/** Job with an asynchronous schema that normalizes `name` to uppercase. */
+class AsyncValidatedGreetJob extends Job<GreetJobPayload> {
+	readonly name = "async-validated-greet";
+	readonly schema = defineStubSchema<GreetJobPayload>(async (value) => {
+		if (
+			typeof value === "object" &&
+			value !== null &&
+			"name" in value &&
+			typeof value.name === "string" &&
+			value.name.trim().length > 0
+		) {
+			return { value: { name: value.name.trim().toUpperCase() } };
+		}
+		return {
+			issues: [{ message: "invalid name" }],
+		};
+	});
+	readonly calls: GreetJobPayload[] = [];
+
+	async perform(payload: GreetJobPayload): Promise<void> {
+		this.calls.push(payload);
+	}
+}
+
+describe("Job#schema validation", () => {
+	test("JobRegistry validates and transforms payloads with a synchronous schema", async () => {
+		const registry = new JobRegistry();
+		const job = new ValidatedGreetJob();
+		registry.register(job);
+
+		const registered = registry.resolve("validated-greet");
+		expect(registered).toBeDefined();
+		await registered?.perform({ name: "  Taro  " });
+
+		expect(job.calls).toEqual([{ name: "Taro" }]);
+	});
+
+	test("JobRegistry supports asynchronous schemas", async () => {
+		const registry = new JobRegistry();
+		const job = new AsyncValidatedGreetJob();
+		registry.register(job);
+
+		await registry.resolve("async-validated-greet")?.perform({ name: "  hanako " });
+
+		expect(job.calls).toEqual([{ name: "HANAKO" }]);
+	});
+
+	test("JobRegistry throws JobPayloadValidationError when validation fails without calling perform", async () => {
+		const registry = new JobRegistry();
+		const job = new ValidatedGreetJob();
+		registry.register(job);
+
+		let caught: unknown;
+		try {
+			await registry.resolve("validated-greet")?.perform({ name: "   " });
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBeInstanceOf(JobPayloadValidationError);
+		if (caught instanceof JobPayloadValidationError) {
+			expect(caught.jobName).toBe("validated-greet");
+			expect(caught.issues).toEqual([
+				{ message: "name must be a non-empty string", path: ["name"] },
+			]);
+		}
+		expect(job.calls).toEqual([]);
+	});
+
+	test("InlineJobQueue validates and transforms payloads and rejects invalid payloads", async () => {
+		const registry = new JobRegistry();
+		const job = new ValidatedGreetJob();
+		registry.register(job);
+		const queue = new InlineJobQueue(registry);
+
+		await queue.enqueue(job, { name: "  Kenji  " });
+		expect(job.calls).toEqual([{ name: "Kenji" }]);
+
+		await expect(queue.enqueue(job, { name: "" })).rejects.toBeInstanceOf(
+			JobPayloadValidationError,
+		);
+		expect(job.calls).toHaveLength(1);
+	});
+
+	test("InlineJobQueue validates uniqueKey enqueue option", async () => {
+		const registry = new JobRegistry();
+		const job = new GreetJob();
+		registry.register(job);
+		const queue = new InlineJobQueue(registry);
+
+		await expect(queue.enqueue(job, { name: "Taro" }, { uniqueKey: "  " })).rejects.toThrow(
+			/uniqueKey/,
+		);
+		expect(job.calls).toEqual([]);
+	});
 });
