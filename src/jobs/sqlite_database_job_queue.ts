@@ -137,7 +137,7 @@ export class SQLiteDatabaseJobQueue<
 			await this.db
 				.insert(this.table)
 				.values(values)
-				.onConflictDoNothing({ target: this.table.uniqueKey });
+				.onConflictDoNothing({ target: [this.table.name, this.table.uniqueKey] });
 			return;
 		}
 
@@ -174,7 +174,7 @@ export const sqliteJobsTable = (tableName = "jobs") =>
 			 * `WHERE failed_at IS NULL AND run_at <= now ... ORDER BY priority, run_at`.
 			 */
 			index(`${tableName}_priority_run_at_idx`).on(t.priority, t.runAt),
-			/** Unique index supporting pending job deduplication via `EnqueueOptions.uniqueKey`. */
-			uniqueIndex(`${tableName}_unique_key_idx`).on(t.uniqueKey),
+			/** Unique index supporting pending per-job-name deduplication via `EnqueueOptions.uniqueKey`. */
+			uniqueIndex(`${tableName}_unique_key_idx`).on(t.name, t.uniqueKey),
 		],
 	) satisfies SQLiteJobRecordTable;

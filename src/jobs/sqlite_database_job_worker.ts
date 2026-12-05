@@ -276,9 +276,9 @@ export class SQLiteDatabaseJobWorker<
 	}
 
 	/**
-	 * Processes a single claimed row. JSON-parses `payload` and calls `perform`; on
-	 * success the row is deleted (lease-fenced by `lockedAt` and `attempts`), and on
-	 * failure `markFailure` builds a retry plan.
+	 * Processes a single claimed row. JSON-parses and schema-validates `payload` before
+	 * executing `perform`; payload validation failures fail permanently, while execution
+	 * errors (including validation errors thrown by child enqueues) follow `markFailure`.
 	 */
 	private async processClaimedRow(
 		candidate: ClaimCandidate,
@@ -286,9 +286,22 @@ export class SQLiteDatabaseJobWorker<
 		claimedAt: number,
 		claimedAttempts: number,
 	): Promise<void> {
+		let validated: unknown;
 		try {
 			const payload: unknown = JSON.parse(candidate.payload);
-			await registered.perform(payload);
+			validated = registered.validate ? await registered.validate(payload) : payload;
+		} catch (error) {
+			this.hooks.onJobError?.(candidate.name, error);
+			if (error instanceof JobPayloadValidationError) {
+				await this.markPermanentFailure(candidate, error, claimedAt, claimedAttempts);
+				return;
+			}
+			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
+			return;
+		}
+
+		try {
+			await (registered.execute ? registered.execute(validated) : registered.perform(validated));
 			await this.db
 				.delete(this.table)
 				.where(
@@ -300,10 +313,6 @@ export class SQLiteDatabaseJobWorker<
 				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
-			if (error instanceof JobPayloadValidationError) {
-				await this.markPermanentFailure(candidate, error, claimedAt, claimedAttempts);
-				return;
-			}
 			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
 		}
 	}

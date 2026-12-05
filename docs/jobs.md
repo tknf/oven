@@ -175,16 +175,23 @@ into an admin endpoint is your app's job.
   on that transaction handle so domain writes and queue inserts commit or roll
   back atomically.
 - **Deduplication (`uniqueKey`):** pass `{ uniqueKey: "..." }` in
-  `EnqueueOptions` to DB queues whose `jobs` table defines `uniqueKey` with a
-  `UNIQUE` index (included by default in `{pg,sqlite,mysql}JobsTable`). Repeated
-  enqueues with the same `uniqueKey` keep the first active row; omitted keys
-  (`null`) never conflict, and workers clear `uniqueKey` on permanent failure.
+  `EnqueueOptions` (trimmed non-empty string, up to 255 characters) to DB queues
+  whose `jobs` table defines `uniqueKey` with a composite `UNIQUE(name, unique_key)`
+  index (included by default in `{pg,sqlite,mysql}JobsTable`). Deduplication is
+  scoped per `Job#name`: repeated enqueues of the same job with the same
+  `uniqueKey` keep the first active row until a worker deletes it upon completion
+  or clears `uniqueKey` on permanent failure; omitted keys (`null`) never
+  conflict. Existing apps using `{pg,sqlite,mysql}JobsTable()` must generate and
+  apply a migration adding `unique_key` before deploying; legacy custom tables
+  without `uniqueKey` continue working for non-deduplicated enqueues.
 - **Payload schema (`Job#schema`):** set `readonly schema` on a `Job` subclass
-  to any `StandardSchemaV1`-compatible validator (sync or async). Payloads are
-  validated and transformed before enqueueing (`InlineJobQueue`,
-  `CloudflareJobQueue`, `TestJobQueue`, and DB queues) and again when
-  `JobRegistry` executes `perform`; validation failure throws
-  `JobPayloadValidationError` (`jobName`, `issues`).
+  to any `StandardSchemaV1`-compatible validator (sync or async), or call
+  `validateJobPayload(job, payload)` directly. `CloudflareJobQueue`,
+  `TestJobQueue`, and DB queues validate before enqueueing and `JobRegistry`
+  validates again after deserialization before calling `perform`; `InlineJobQueue`
+  validates once when delegating to `JobRegistry#perform`. Validation failure
+  throws `JobPayloadValidationError` (`jobName`, `issues`). Keep `schema`
+  transformations idempotent across a `JSON.stringify`/`JSON.parse` round-trip.
 
 ```ts
 await db.transaction(async (tx) => {
@@ -307,21 +314,30 @@ handler.
   validate persisted data at runtime. On the DB-backed queues a `Date` becomes
   a string, functions are dropped, and circular references throw at enqueue.
   Set `readonly schema` (a `StandardSchemaV1` validator) on `Job` subclasses to
-  validate and transform payloads at enqueue time and inside `JobRegistry`;
-  failures raise `JobPayloadValidationError`, and
-  `{Pg,SQLite,MySql}DatabaseJobWorker` fails persisted rows that fail `schema`
-  permanently without retrying.
+  validate and transform payloads (must be idempotent across `JSON.stringify` /
+  `JSON.parse`) at enqueue time (`CloudflareJobQueue`, `TestJobQueue`, and DB
+  queues) and inside `JobRegistry` (`InlineJobQueue` runs `JobRegistry` once).
+  Failures raise `JobPayloadValidationError`, and `{Pg,SQLite,MySql}DatabaseJobWorker`
+  fails claimed rows permanently only when that row's own `schema` rejects the
+  stored payload — errors thrown later by `Job#perform` (such as a failed child
+  `enqueue`) still follow normal retry backoff.
 - **`{Pg,SQLite,MySql}DatabaseJobQueue#with(tx)` binds a DB queue handle to an
   active Drizzle transaction**, preserving `idGenerator` and queue options so
   domain writes and enqueues succeed or fail together. `with(tx)` is specific to
   the DB-backed queues (not present on `InlineJobQueue` or `CloudflareJobQueue`).
-- **`EnqueueOptions#uniqueKey` requires a `uniqueKey` column and `UNIQUE` index**
-  on the DB `jobs` table (provided by `{pg,sqlite,mysql}JobsTable`); calling
-  `enqueue` with `uniqueKey` on a legacy table without that column throws.
-  `uniqueKey` must be a non-empty string up to 255 characters. Duplicate
-  enqueues keep the original row while it remains active or completed/pending in
-  the table, and `{Pg,SQLite,MySql}DatabaseJobWorker` sets `uniqueKey` to
-  `null` on permanent failure/abort so new work can reuse that key.
+- **`EnqueueOptions#uniqueKey` requires a `uniqueKey` column and `UNIQUE(name, unique_key)`
+  index** on the DB `jobs` table (added to `{pg,sqlite,mysql}JobsTable` — existing
+  deployments using those factories must generate and run the migration before
+  deploying, while custom tables without `uniqueKey` work as long as `uniqueKey`
+  is omitted). Calling `enqueue` with `uniqueKey` on a legacy table without that
+  column throws. `uniqueKey` must be a trimmed non-empty string up to 255
+  characters and is scoped per `Job#name`. Note that MySQL's default
+  case-/accent-insensitive collation treats keys differing only in case or
+  accents (such as `"a"` vs `"A"`) as duplicates unless the column uses a binary
+  collation (`utf8mb4_bin`). Duplicate enqueues keep the original row while it
+  remains active in the table (pending, locked, or awaiting retry); completed rows
+  are deleted by workers, and `{Pg,SQLite,MySql}DatabaseJobWorker` sets `uniqueKey`
+  to `null` on permanent failure/abort so new work can reuse that key.
 - **`{Pg,SQLite,MySql}PruneExpiredRecordsJob` is meant to be invoked
   directly** (`pruneJob.perform({})` from a `Schedule` entry or a
   `scheduled` handler), not enqueued through a persistent `JobQueue` — it

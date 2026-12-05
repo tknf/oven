@@ -67,8 +67,12 @@ export const assertValidEnqueueOptions = (options: EnqueueOptions | undefined): 
 	}
 
 	if (options?.uniqueKey !== undefined) {
-		if (typeof options.uniqueKey !== "string" || options.uniqueKey.trim().length === 0) {
-			throw new Error("uniqueKey must be a non-empty string");
+		if (
+			typeof options.uniqueKey !== "string" ||
+			options.uniqueKey.trim().length === 0 ||
+			options.uniqueKey.trim() !== options.uniqueKey
+		) {
+			throw new Error("uniqueKey must be a non-empty trimmed string");
 		}
 		if (options.uniqueKey.length > MAX_UNIQUE_KEY_LENGTH) {
 			throw new Error(`uniqueKey must be at most ${MAX_UNIQUE_KEY_LENGTH} characters`);

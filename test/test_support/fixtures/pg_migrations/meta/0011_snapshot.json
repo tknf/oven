@@ -1,5 +1,5 @@
 {
-	"id": "980be4db-a89f-4595-984b-aaa2bf27250e",
+	"id": "d02af3a4-72d4-4189-b4b5-357c4e955a72",
 	"prevId": "bac9be2a-5f93-4492-94a6-9e8f1a662a1d",
 	"version": "7",
 	"dialect": "postgresql",
@@ -664,6 +664,12 @@
 				"jobs_unique_key_idx": {
 					"name": "jobs_unique_key_idx",
 					"columns": [
+						{
+							"expression": "name",
+							"isExpression": false,
+							"asc": true,
+							"nulls": "last"
+						},
 						{
 							"expression": "unique_key",
 							"isExpression": false,

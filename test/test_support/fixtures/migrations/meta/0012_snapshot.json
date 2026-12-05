@@ -1,7 +1,7 @@
 {
 	"version": "6",
 	"dialect": "sqlite",
-	"id": "9bb93efe-ce75-43eb-a34f-460497762246",
+	"id": "1769f67d-7fff-45f0-9e6a-ac9142b3d4a0",
 	"prevId": "376fffae-5bcd-4f8e-b6b3-4fd1e07e01c0",
 	"tables": {
 		"admin_groups": {
@@ -755,7 +755,7 @@
 				},
 				"jobs_unique_key_idx": {
 					"name": "jobs_unique_key_idx",
-					"columns": ["unique_key"],
+					"columns": ["name", "unique_key"],
 					"isUnique": true
 				}
 			},

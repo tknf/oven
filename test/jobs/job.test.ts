@@ -144,9 +144,12 @@ describe("assertValidEnqueueOptions", () => {
 		expect(() => assertValidEnqueueOptions({ uniqueKey: "a".repeat(255) })).not.toThrow();
 	});
 
-	test.each(["", "   ", "a".repeat(256)])("uniqueKey: %p throws", (uniqueKey) => {
-		expect(() => assertValidEnqueueOptions({ uniqueKey })).toThrow(/uniqueKey/);
-	});
+	test.each(["", "   ", " lead", "trail ", "a".repeat(256)])(
+		"uniqueKey: %p throws",
+		(uniqueKey) => {
+			expect(() => assertValidEnqueueOptions({ uniqueKey })).toThrow(/uniqueKey/);
+		},
+	);
 });
 
 const defineStubSchema = <Output>(
@@ -255,6 +258,24 @@ describe("Job#schema validation", () => {
 			]);
 		}
 		expect(job.calls).toEqual([]);
+	});
+
+	test("JobPayloadValidationError preserves full nested issue paths in its message", async () => {
+		class OrderJob extends Job<{ order: { items: Array<{ sku: string }> } }> {
+			readonly name = "process-order";
+			readonly schema = defineStubSchema<{ order: { items: Array<{ sku: string }> } }>(() => ({
+				issues: [{ message: "required", path: ["order", "items", 0, { key: "sku" }] }],
+			}));
+
+			async perform(): Promise<void> {}
+		}
+
+		const registry = new JobRegistry();
+		registry.register(new OrderJob());
+
+		await expect(registry.resolve("process-order")?.perform({})).rejects.toThrow(
+			/order\.items\.0\.sku: required/,
+		);
 	});
 
 	test("InlineJobQueue validates and transforms payloads and rejects invalid payloads", async () => {

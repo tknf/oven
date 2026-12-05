@@ -449,13 +449,21 @@ code)` (verifies against the pending secret, only then sets
   `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
   returns a transaction-bound queue sharing the same options and ID generator so
   domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`
-  is supported by DB queues whose `jobs` table defines `uniqueKey` + a `UNIQUE`
-  index (tables without `uniqueKey` throw at `enqueue` time; duplicate
-  `uniqueKey` enqueues while a row is active no-op, and DB workers set
-  `uniqueKey = null` on permanent failure so the key can be reused). Optional
-  `Job#schema` (`StandardSchemaV1`) validates payloads before enqueueing and
-  inside `JobRegistry`; if a persisted DB row fails `Job#schema` at runtime, DB
-  workers fail it permanently (`JobPayloadValidationError`) without retrying.
+  requires a `uniqueKey` column + composite `UNIQUE(name, unique_key)` index
+  (`{sqlite,pg,mysql}JobsTable` now include this — apps upgrading those
+  factory tables must run a migration; custom tables without `uniqueKey` fail
+  only when `uniqueKey` is passed). `uniqueKey` must be a trimmed non-empty
+  string (<= 255 chars), is scoped per `Job#name`, and on MySQL is subject to
+  column collation case-/accent-folding unless using a binary collation.
+  Duplicate enqueues no-op while an active row exists; workers delete rows on
+  completion and set `uniqueKey = null` on permanent failure/abort. Optional
+  `Job#schema` (`StandardSchemaV1`) validates payloads at enqueue time
+  (`DB`/`Cloudflare`/`Test` queues — `InlineJobQueue` validates once inside
+  `JobRegistry`) and before `perform` (`JobRegistry`); keep transforms
+  JSON-round-trip idempotent. DB workers dead-letter only candidate payload
+  validation failures (`JobPayloadValidationError` from the claimed row's own
+  `schema`), routing `perform()` errors (including failed child enqueues) to
+  retry backoff.
   `{SQLite,Pg,MySql}DatabaseJobWorker` increments `attempts` when claiming a row,
   aborts poison rows that already reached `maxAttempts`, fences completion
   `DELETE`/failure `UPDATE` statements against `lockedAt` + `attempts`, and

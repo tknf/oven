@@ -325,4 +325,48 @@ describe("Job#schema and options validation in Cloudflare integration", () => {
 		expect(onJobError.mock.calls[0]?.[1]).toBeInstanceOf(JobPayloadValidationError);
 		expect(job.calls).toEqual([]);
 	});
+
+	test("CloudflareJobQueue and QueueConsumer support async Job#schema transformations", async () => {
+		class AsyncCloudflareJob extends Job<GreetJobPayload> {
+			readonly name = "async-cf-greet";
+			readonly schema = defineStubSchema<GreetJobPayload>(async (value) => {
+				await Promise.resolve();
+				if (
+					typeof value === "object" &&
+					value !== null &&
+					"name" in value &&
+					typeof value.name === "string" &&
+					value.name.trim().length > 0
+				) {
+					return { value: { name: value.name.trim().toUpperCase() } };
+				}
+				return { issues: [{ message: "invalid name", path: ["name"] }] };
+			});
+			readonly calls: GreetJobPayload[] = [];
+
+			async perform(payload: GreetJobPayload): Promise<void> {
+				this.calls.push(payload);
+			}
+		}
+
+		const { queue, send } = buildQueueStub();
+		const job = new AsyncCloudflareJob();
+		await new CloudflareJobQueue(queue).enqueue(job, { name: "  hanako  " });
+		expect(send).toHaveBeenCalledWith({
+			name: "async-cf-greet",
+			payload: { name: "HANAKO" },
+		});
+
+		const registry = new JobRegistry();
+		registry.register(job);
+		const consumer = new QueueConsumer(registry);
+		const { message, ack, retry } = buildMessage({
+			name: "async-cf-greet",
+			payload: { name: "  taro " },
+		});
+		await consumer.handle(buildBatch([message]));
+		expect(ack).toHaveBeenCalledTimes(1);
+		expect(retry).not.toHaveBeenCalled();
+		expect(job.calls).toEqual([{ name: "TARO" }]);
+	});
 });

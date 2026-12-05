@@ -13,6 +13,8 @@ import { validateJobPayload } from "./job.js";
  */
 export type RegisteredJob = {
 	readonly name: string;
+	validate?(payload: unknown): Promise<unknown>;
+	execute?(validatedPayload: unknown): Promise<void>;
 	perform(payload: unknown): Promise<void>;
 };
 
@@ -30,8 +32,15 @@ export class JobRegistry {
 			throw new Error(`Job "${job.name}" is already registered`);
 		}
 
+		const validate = async (payload: unknown): Promise<unknown> => validateJobPayload(job, payload);
+		const execute = async (validated: unknown): Promise<void> => {
+			await job.perform(validated as TPayload);
+		};
+
 		this.jobs.set(job.name, {
 			name: job.name,
+			validate,
+			execute,
 			/**
 			 * At enqueue time (via `JobQueue#enqueue<TPayload>`'s type parameter), the
 			 * Job instance and payload are guaranteed to match types. By the time the
@@ -41,8 +50,8 @@ export class JobRegistry {
 			 * `job.perform`.
 			 */
 			perform: async (payload) => {
-				const validated = await validateJobPayload(job, payload);
-				await job.perform(validated);
+				const validated = await validate(payload);
+				await execute(validated);
 			},
 		});
 	}

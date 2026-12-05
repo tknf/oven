@@ -1,7 +1,7 @@
 {
 	"version": "5",
 	"dialect": "mysql",
-	"id": "1ecd3c47-8487-46f2-bafa-7ee0a8484f6e",
+	"id": "70568101-cc8d-4fae-ba05-01dbcfbfc12c",
 	"prevId": "50c19594-3cd8-4a3d-ac7b-2e32f3867de4",
 	"tables": {
 		"admin_groups": {
@@ -630,7 +630,7 @@
 				},
 				"jobs_unique_key_idx": {
 					"name": "jobs_unique_key_idx",
-					"columns": ["unique_key"],
+					"columns": ["name", "unique_key"],
 					"isUnique": true
 				}
 			},

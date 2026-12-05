@@ -17,8 +17,9 @@ const MAX_FORMATTED_ISSUES = 3;
 
 const formatIssuePath = (path: StandardSchemaV1.Issue["path"]): string => {
 	if (!path || path.length === 0) return "(root)";
-	const [first] = path;
-	return String(typeof first === "object" ? first.key : first);
+	return path
+		.map((segment) => String(typeof segment === "object" ? segment.key : segment))
+		.join(".");
 };
 
 const formatIssues = (issues: readonly StandardSchemaV1.Issue[]): string => {

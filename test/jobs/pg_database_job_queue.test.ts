@@ -183,7 +183,40 @@ describe("PgDatabaseJobQueue", () => {
 		expect(publishers).toHaveLength(1);
 		expect(publishers[0]?.id).toBe("pub-commit");
 		expect(jobs).toHaveLength(1);
+		expect(jobs[0]?.id).toBe("job-0002");
 		expect(jobs[0]?.payload).toBe(JSON.stringify({ name: "Committed" }));
+	});
+
+	test("with(tx) releases uniqueKey on rollback, avoids aborting tx on duplicate uniqueKey, and scopes keys per job name", async () => {
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs, {
+			idGenerator: new StubIdGenerator(),
+		});
+		class OtherJob extends Job<GreetJobPayload> {
+			readonly name = "other-greet";
+			async perform(): Promise<void> {}
+		}
+
+		await expect(
+			ctx.db.transaction(async (tx) => {
+				await queue.with(tx).enqueue(new GreetJob(), { name: "RolledBack" }, { uniqueKey: "k-1" });
+				throw new Error("rollback");
+			}),
+		).rejects.toThrow("rollback");
+
+		await queue.enqueue(new GreetJob(), { name: "First" }, { uniqueKey: "k-1" });
+		await ctx.db.transaction(async (tx) => {
+			await queue.with(tx).enqueue(new GreetJob(), { name: "DupInTx" }, { uniqueKey: "k-1" });
+			await queue
+				.with(tx)
+				.enqueue(new OtherJob(), { name: "SameKeyOtherJob" }, { uniqueKey: "k-1" });
+		});
+
+		const rows = await ctx.db.select().from(schema.jobs);
+		expect(rows).toHaveLength(2);
+		expect(rows.map((r) => [r.name, r.uniqueKey, r.payload])).toEqual([
+			["greet", "k-1", JSON.stringify({ name: "First" })],
+			["other-greet", "k-1", JSON.stringify({ name: "SameKeyOtherJob" })],
+		]);
 	});
 
 	test("uniqueKey deduplicates pending jobs while preserving the first row and allowing NULL or post-delete re-enqueue", async () => {
@@ -285,5 +318,39 @@ describe("PgDatabaseJobQueue", () => {
 		await queue.enqueue(job, { name: "  Hanako  " });
 		const [row] = await ctx.db.select().from(schema.jobs);
 		expect(row?.payload).toBe(JSON.stringify({ name: "Hanako" }));
+	});
+
+	test("supports async Job#schema validation before insert", async () => {
+		class AsyncValidatedJob extends Job<GreetJobPayload> {
+			readonly name = "async-validated-greet";
+			readonly schema: StandardSchemaV1<unknown, GreetJobPayload> = {
+				"~standard": {
+					version: 1,
+					vendor: "oven-test",
+					validate: async (value) => {
+						await Promise.resolve();
+						if (
+							typeof value === "object" &&
+							value !== null &&
+							"name" in value &&
+							typeof value.name === "string" &&
+							value.name.trim().length > 0
+						) {
+							return { value: { name: value.name.trim().toUpperCase() } };
+						}
+						return { issues: [{ message: "invalid name", path: ["name"] }] };
+					},
+				},
+			};
+
+			async perform(): Promise<void> {}
+		}
+
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs, {
+			idGenerator: new StubIdGenerator(),
+		});
+		await queue.enqueue(new AsyncValidatedJob(), { name: "  taro  " });
+		const [row] = await ctx.db.select().from(schema.jobs);
+		expect(row?.payload).toBe(JSON.stringify({ name: "TARO" }));
 	});
 });
