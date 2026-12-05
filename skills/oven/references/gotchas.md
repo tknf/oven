@@ -452,14 +452,41 @@ code)` (verifies against the pending secret, only then sets
   key's `client_email`/`private_key` fields — treat `privateKeyPem` like any
   other credential (Worker secret, not checked-in config); it can sign a
   download URL for anything in the bucket.
+- **`storageResponse` hardens HTTP file downloads, not key authorization.**
+  Authorize the caller and validate user-derived keys before calling
+  `storageResponse(c, storage, key, options?)`. It always attaches
+  `X-Content-Type-Options: nosniff`, defaults `Content-Disposition` to
+  `"attachment"`, sanitizes `filename` (with RFC 5987 `filename*` for non-ASCII
+  names), downgrades active-content MIME types (`image/svg+xml`, `text/html`,
+  `*+xml`, `*+html`, JS) to `"attachment"` even if listed in `inlineTypes`,
+  integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
+  `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
-  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobWorker`
-  increments `attempts` when claiming a row, aborts poison rows that already
-  reached `maxAttempts`, fences completion `DELETE`/failure `UPDATE` statements
-  against `lockedAt` + `attempts`, and catches `runOnce()` infrastructure errors
-  in `run()` via `onWorkerError` + exponential backoff (`maxErrorBackoffMs`).
-  `Schedule#run` tracks processed minute epochs so early timer wakeups do not
-  double-fire and slow `runDue` runs catch up without skipping a minute.
+  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
+  returns a transaction-bound queue sharing the same options and ID generator so
+  domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`
+  requires a `uniqueKey` column + composite `UNIQUE(name, unique_key)` index
+  (`{sqlite,pg,mysql}JobsTable` now include this — apps upgrading those
+  factory tables must run a migration; custom tables without `uniqueKey` fail
+  only when `uniqueKey` is passed). `uniqueKey` must be a trimmed non-empty
+  string (<= 255 chars), is scoped per `Job#name`, and on MySQL is subject to
+  column collation case-/accent-folding unless using a binary collation.
+  Duplicate enqueues no-op while an active row exists; workers delete rows on
+  completion and set `uniqueKey = null` on permanent failure/abort. Optional
+  `Job#schema` (`StandardSchemaV1`) validates payloads at enqueue time
+  (`DB`/`Cloudflare`/`Test` queues — `InlineJobQueue` validates once inside
+  `JobRegistry`) and before `perform` (`JobRegistry`); keep transforms
+  JSON-round-trip idempotent. DB workers dead-letter only candidate payload
+  validation failures (`JobPayloadValidationError` from the claimed row's own
+  `schema`), routing `perform()` errors (including failed child enqueues) to
+  retry backoff.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` increments `attempts` when claiming a row,
+  aborts poison rows that already reached `maxAttempts`, fences completion
+  `DELETE`/failure `UPDATE` statements against `lockedAt` + `attempts`, and
+  catches `runOnce()` infrastructure errors in `run()` via `onWorkerError` +
+  exponential backoff (`maxErrorBackoffMs`). `Schedule#run` tracks processed
+  minute epochs so early timer wakeups do not double-fire and slow `runDue` runs
+  catch up without skipping a minute.
 - **DB-backed `KeyValueStore`/`SessionStorage` tables never GC themselves** —
   expiry is checked lazily on `get` only. Sweep them with
   `{SQLite,Pg,MySql}PruneExpiredRecordsJob`, invoked directly

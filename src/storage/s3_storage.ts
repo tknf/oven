@@ -18,6 +18,7 @@
  */
 import { AwsClient } from "aws4fetch";
 import { timeoutSignal } from "../support/fetch_timeout.js";
+import { extractHttpStorageMetadata } from "./http_metadata.js";
 import { Storage, type StorageObject } from "./storage.js";
 
 export type S3StorageConfig = {
@@ -142,7 +143,11 @@ export class S3Storage extends Storage {
 			throw new Error(`S3 GET Object failed (${response.status}): ${text}`);
 		}
 
-		return { body: response.body, contentType: response.headers.get("content-type") };
+		return {
+			body: response.body,
+			contentType: response.headers.get("content-type"),
+			...extractHttpStorageMetadata(response.headers),
+		};
 	}
 
 	async delete(key: string): Promise<void> {
