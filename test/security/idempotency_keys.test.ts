@@ -9,6 +9,7 @@ import type { Env } from "hono";
 import { Hono } from "hono";
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
+import { KeyValueStore } from "../../src/kv/key_value_store.js";
 import { IdempotencyKeys } from "../../src/security/idempotency_keys.js";
 
 afterEach(() => {
@@ -42,6 +43,10 @@ describe("IdempotencyKeys", () => {
 			/maxResponseBodyBytes/,
 		);
 		expect(() => new IdempotencyKeys(store, { maxKeyLength: 0 })).toThrow(/maxKeyLength/);
+		expect(() => new IdempotencyKeys(store, { prefix: "" })).toThrow(/prefix/);
+		expect(() => new IdempotencyKeys(store, { prefix: "   " })).toThrow(/prefix/);
+		expect(() => new IdempotencyKeys(store, { prefix: "a".repeat(129) })).toThrow(/prefix/);
+		expect(() => new IdempotencyKeys(store, { prefix: "bad\nprefix" })).toThrow(/prefix/);
 	});
 
 	test("safe methods bypass idempotency handling even with an Idempotency-Key header", async () => {
@@ -462,5 +467,365 @@ describe("IdempotencyKeys", () => {
 		expect(await res1.text()).toBe("123456789-1");
 		expect(await res2.text()).toBe("123456789-2");
 		expect(calls).toBe(2);
+	});
+
+	test("blocks synchronous same-isolate Promise.all races and fences stale locks by lockId", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		const inner = new InMemoryKeyValueStore();
+		class AsyncDelayStore extends KeyValueStore {
+			async get(key: string): Promise<string | null> {
+				await Promise.resolve();
+				return inner.get(key);
+			}
+			async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
+				await Promise.resolve();
+				return inner.set(key, value, ttlSeconds);
+			}
+			async delete(key: string): Promise<void> {
+				await Promise.resolve();
+				return inner.delete(key);
+			}
+		}
+
+		const app = new Hono();
+		let calls = 0;
+		const req1Started = createDeferred();
+		const req1Gate = createDeferred();
+		const req2Started = createDeferred();
+		const req2Gate = createDeferred();
+
+		app.use("*", new IdempotencyKeys(new AsyncDelayStore(), { inFlightTtlSeconds: 5 }).use);
+		app.post("/race", async (c) => {
+			calls += 1;
+			if (calls === 1) {
+				req1Started.resolve();
+				await req1Gate.promise;
+				return c.json({ winner: 1 }, 200);
+			}
+			if (calls === 2) {
+				req2Started.resolve();
+				await req2Gate.promise;
+				return c.json({ winner: 2 }, 201);
+			}
+			return c.json({ winner: calls }, 200);
+		});
+
+		const [p1, p2, p3] = [
+			app.request("/race", {
+				method: "POST",
+				headers: { "Idempotency-Key": "burst-1" },
+				body: "same",
+			}),
+			app.request("/race", {
+				method: "POST",
+				headers: { "Idempotency-Key": "burst-1" },
+				body: "same",
+			}),
+			app.request("/race", {
+				method: "POST",
+				headers: { "Idempotency-Key": "burst-1" },
+				body: "different",
+			}),
+		];
+		await req1Started.promise;
+		const [syncDup, syncMismatch] = await Promise.all([p2, p3]);
+		expect(syncDup.status).toBe(409);
+		expect(syncMismatch.status).toBe(422);
+		expect(calls).toBe(1);
+
+		// Advance past inFlightTtlSeconds so request 1 becomes stale while still suspended.
+		vi.advanceTimersByTime(6 * 1000);
+		const req2Promise = app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "same",
+		});
+		await req2Started.promise;
+
+		// Stale request 1 finishes BEFORE request 2 finishes; must NOT clobber request 2's active lock.
+		req1Gate.resolve();
+		await p1;
+
+		const duringReq2 = await app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "same",
+		});
+		expect(duringReq2.status).toBe(409);
+
+		// Finish request 2 and assert its 201 result wins replay.
+		req2Gate.resolve();
+		const res2 = await req2Promise;
+		expect(res2.status).toBe(201);
+
+		const replay = await app.request("/race", {
+			method: "POST",
+			headers: { "Idempotency-Key": "burst-1" },
+			body: "same",
+		});
+		expect(replay.status).toBe(201);
+		expect(replay.headers.get("Idempotency-Replayed")).toBe("true");
+		expect(await replay.json()).toEqual({ winner: 2 });
+	});
+
+	test("binds query string into fingerprint (422 on mismatch) and excludes 401/403/404/408/429 from cache", async () => {
+		const store = new InMemoryKeyValueStore();
+		const app = new Hono();
+		let calls = 0;
+
+		app.use("*", new IdempotencyKeys(store).use);
+		app.post("/items", async (c) => {
+			calls += 1;
+			const statusParam = Number(c.req.query("status") ?? "200");
+			const payload = await c.req.text();
+			return new Response(`${statusParam}:${calls}:${payload}`, { status: statusParam });
+		});
+
+		const first = await app.request("/items?dryRun=true", {
+			method: "POST",
+			headers: { "Idempotency-Key": "q-1" },
+			body: "same",
+		});
+		expect(first.status).toBe(200);
+
+		const diffQuery = await app.request("/items?dryRun=false", {
+			method: "POST",
+			headers: { "Idempotency-Key": "q-1" },
+			body: "same",
+		});
+		expect(diffQuery.status).toBe(422);
+		expect(calls).toBe(1);
+
+		// Transient error statuses are not cached and release lock; permanent client errors (400, 422) are cached.
+		for (const statusCode of [401, 403, 404, 408, 429]) {
+			const r1 = await app.request(`/items?status=${statusCode}`, {
+				method: "POST",
+				headers: { "Idempotency-Key": `s-${statusCode}` },
+				body: "x",
+			});
+			const r2 = await app.request(`/items?status=${statusCode}`, {
+				method: "POST",
+				headers: { "Idempotency-Key": `s-${statusCode}` },
+				body: "x",
+			});
+			expect(r1.status).toBe(statusCode);
+			expect(r2.status).toBe(statusCode);
+			expect(r2.headers.get("Idempotency-Replayed")).toBeNull();
+		}
+
+		for (const cachedStatus of [400, 422]) {
+			const c1 = await app.request(`/items?status=${cachedStatus}`, {
+				method: "POST",
+				headers: { "Idempotency-Key": `c-${cachedStatus}` },
+				body: "x",
+			});
+			const c2 = await app.request(`/items?status=${cachedStatus}`, {
+				method: "POST",
+				headers: { "Idempotency-Key": `c-${cachedStatus}` },
+				body: "x",
+			});
+			expect(c1.status).toBe(cachedStatus);
+			expect(c2.status).toBe(cachedStatus);
+			expect(c2.headers.get("Idempotency-Replayed")).toBe("true");
+		}
+	});
+
+	test("preserves Content-Encoding & upstream c.header, strips sensitive/Connection headers, skips cloning SSE/oversized, and survives store.set failure", async () => {
+		const inner = new InMemoryKeyValueStore();
+		let failNextSet = false;
+		class FlakyStore extends KeyValueStore {
+			async get(key: string): Promise<string | null> {
+				return inner.get(key);
+			}
+			async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
+				if (failNextSet) {
+					failNextSet = false;
+					throw new Error("KV write timeout");
+				}
+				return inner.set(key, value, ttlSeconds);
+			}
+			async delete(key: string): Promise<void> {
+				return inner.delete(key);
+			}
+		}
+
+		const app = new Hono();
+		let requestCounter = 0;
+		app.use("*", async (c, next) => {
+			requestCounter += 1;
+			c.header("X-Request-Id", `req-${requestCounter}`);
+			await next();
+		});
+		app.use("*", new IdempotencyKeys(new FlakyStore(), { maxResponseBodyBytes: 64 }).use);
+
+		app.post("/encoded", () => {
+			const encoded = new Uint8Array([0x1f, 0x8b, 0x08, 0x00]);
+			return new Response(encoded, {
+				status: 200,
+				headers: {
+					"Content-Encoding": "gzip",
+					"Content-Type": "application/json",
+					"Clear-Site-Data": '"cookies"',
+					"WWW-Authenticate": "Bearer",
+					"Set-Cookie2": "legacy=1",
+					Connection: "X-Custom-Hop, Keep-Alive",
+					"X-Custom-Hop": "secret-hop",
+					"X-Safe": "kept",
+				},
+			});
+		});
+
+		let cloneSpyCalls = 0;
+		app.post("/oversized-header", () => {
+			const res = new Response("1234", {
+				status: 200,
+				headers: { "Content-Length": "99999" },
+			});
+			const originalClone = res.clone.bind(res);
+			res.clone = () => {
+				cloneSpyCalls += 1;
+				return originalClone();
+			};
+			return res;
+		});
+
+		let sseCloneCalls = 0;
+		app.post("/sse", () => {
+			const res = new Response("data: hi\n\n", {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+			});
+			const originalClone = res.clone.bind(res);
+			res.clone = () => {
+				sseCloneCalls += 1;
+				return originalClone();
+			};
+			return res;
+		});
+
+		let flakyCalls = 0;
+		app.post("/flaky", (c) => {
+			flakyCalls += 1;
+			failNextSet = flakyCalls === 1;
+			return c.json({ ok: true, flakyCalls }, 201);
+		});
+
+		await app.request("/encoded", {
+			method: "POST",
+			headers: { "Idempotency-Key": "enc-1" },
+		});
+		const encReplay = await app.request("/encoded", {
+			method: "POST",
+			headers: { "Idempotency-Key": "enc-1" },
+		});
+		expect(encReplay.status).toBe(200);
+		expect(encReplay.headers.get("Idempotency-Replayed")).toBe("true");
+		expect(encReplay.headers.get("Content-Encoding")).toBe("gzip");
+		expect(encReplay.headers.get("X-Request-Id")).toBe("req-2");
+		expect(encReplay.headers.get("X-Safe")).toBe("kept");
+		expect(encReplay.headers.get("Clear-Site-Data")).toBeNull();
+		expect(encReplay.headers.get("WWW-Authenticate")).toBeNull();
+		expect(encReplay.headers.get("Set-Cookie2")).toBeNull();
+		expect(encReplay.headers.get("X-Custom-Hop")).toBeNull();
+		expect(new Uint8Array(await encReplay.arrayBuffer())).toEqual(
+			new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+		);
+
+		const bigRes = await app.request("/oversized-header", {
+			method: "POST",
+			headers: { "Idempotency-Key": "hdr-big" },
+		});
+		expect(bigRes.status).toBe(200);
+		expect(cloneSpyCalls).toBe(0);
+
+		const sseRes = await app.request("/sse", {
+			method: "POST",
+			headers: { "Idempotency-Key": "sse-1" },
+		});
+		expect(sseRes.status).toBe(200);
+		expect(sseCloneCalls).toBe(0);
+
+		const flakyFirst = await app.request("/flaky", {
+			method: "POST",
+			headers: { "Idempotency-Key": "flaky-1" },
+		});
+		expect(failNextSet).toBe(false);
+		expect(flakyFirst.status).toBe(201);
+		expect(await flakyFirst.json()).toEqual({ ok: true, flakyCalls: 1 });
+
+		// Lock was released after commit error, so next call succeeds cleanly rather than 409.
+		const flakySecond = await app.request("/flaky", {
+			method: "POST",
+			headers: { "Idempotency-Key": "flaky-1" },
+		});
+		expect(flakySecond.status).toBe(201);
+		expect(await flakySecond.json()).toEqual({ ok: true, flakyCalls: 2 });
+	});
+
+	test("hashes Hono bodyCache deterministically across multipart/form-data and preserves downstream reads", async () => {
+		const store = new InMemoryKeyValueStore();
+		const app = new Hono();
+		let calls = 0;
+
+		app.use("/form/*", async (c, next) => {
+			await c.req.parseBody();
+			await next();
+		});
+		app.use("/form/*", new IdempotencyKeys(store, { maxRequestBodyBytes: 64 }).use);
+		app.post("/form/upload", async (c) => {
+			calls += 1;
+			const fd = await c.req.formData();
+			const buf = await c.req.arrayBuffer();
+			const file = fd.get("doc");
+			const text = file instanceof File ? await file.text() : "";
+			return c.json({
+				calls,
+				title: fd.get("title"),
+				fileText: text,
+				bufSize: buf.byteLength,
+			});
+		});
+
+		const makeForm = (title: string, fileContent: string) => {
+			const fd = new FormData();
+			fd.append("title", title);
+			fd.append("doc", new File([fileContent], "note.txt", { type: "text/plain" }));
+			return fd;
+		};
+
+		const first = await app.request("/form/upload", {
+			method: "POST",
+			headers: { "Idempotency-Key": "upload-1" },
+			body: makeForm("hello", "abc"),
+		});
+		expect(first.status).toBe(200);
+		const firstJson = await first.json();
+		expect(firstJson).toMatchObject({ calls: 1, title: "hello", fileText: "abc" });
+
+		// Fresh FormData generates a brand-new multipart boundary; replay must still match 200!
+		const replay = await app.request("/form/upload", {
+			method: "POST",
+			headers: { "Idempotency-Key": "upload-1" },
+			body: makeForm("hello", "abc"),
+		});
+		expect(replay.status).toBe(200);
+		expect(replay.headers.get("Idempotency-Replayed")).toBe("true");
+		expect(await replay.json()).toEqual(firstJson);
+		expect(calls).toBe(1);
+
+		const mismatch = await app.request("/form/upload", {
+			method: "POST",
+			headers: { "Idempotency-Key": "upload-1" },
+			body: makeForm("hello", "xyz"),
+		});
+		expect(mismatch.status).toBe(422);
+
+		const tooLarge = await app.request("/form/upload", {
+			method: "POST",
+			headers: { "Idempotency-Key": "upload-big" },
+			body: makeForm("hello", "x".repeat(80)),
+		});
+		expect(tooLarge.status).toBe(413);
 	});
 });

@@ -33,10 +33,11 @@ concern and is wired in individually:
 - **`MaintenanceMode`** — a `KeyValueStore`-backed toggle that serves a 503
   response to every path except the `allowPaths` prefixes (default `["/up"]`;
   a plain string prefix, so `/up` also matches `/upload`).
-- **`IdempotencyKeys`** — middleware that caches non-`5xx` responses for
+- **`IdempotencyKeys`** — middleware that caches cacheable responses
+  (`2xx`, `3xx`, and `4xx` excluding `401`, `403`, `404`, `408`, and `429`) for
   mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) keyed by `(scope, method,
-  path, Idempotency-Key)` and request body SHA-256 hash, returning `422` on
-  payload mismatches and `409 Conflict` when a matching request is in flight.
+  path, Idempotency-Key)` and `(queryString, bodyHash)`, returning `422` on
+  query/payload mismatches and `409 Conflict` when a matching request is in flight.
 
 ## Minimal example
 
@@ -306,13 +307,21 @@ export const ordersRoutes = new Hono()
   derived from a client IP, only use the IP attached by a trusted proxy layer,
   not a client-spoofable header like `X-Forwarded-For` taken at face value.
 - **`IdempotencyKeys` is non-atomic on eventually consistent `KeyValueStore`
-  backends.** Like `RateLimiter`, it performs `get` then `set`, so simultaneous
-  retries or stale KV reads can still race. Always configure `scope(c)` on
-  authenticated or multi-tenant routes, keep in mind that `Set-Cookie` headers
-  and `5xx` responses are never cached, request/response bodies above
-  `maxRequestBodyBytes`/`maxResponseBodyBytes` (1 MiB default) return `413` /
-  bypass caching, and back critical financial writes with a unique database
-  constraint inside a transaction.
+  backends.** While synchronous same-isolate races are blocked in memory and
+  in-flight lock release/completion writes are fenced by `lockId`, `IdempotencyKeys`
+  still performs `get` then `set` against `KeyValueStore`, so simultaneous retries
+  across workers or stale KV reads can still race. Always configure `scope(c)` on
+  authenticated or multi-tenant routes, note that request query strings are
+  included in the payload fingerprint (so query mismatches return `422`), `Set-Cookie` /
+  `Set-Cookie2` / `Clear-Site-Data` / `WWW-Authenticate` / `Connection`-nominated
+  hop-by-hop headers are stripped on replay (while `Content-Encoding` is preserved
+  with the compressed bytes), transient responses (`<200`, `401`, `403`, `404`,
+  `408`, `429`, `>=500`), `text/event-stream` responses, and responses exceeding
+  `maxResponseBodyBytes` bypass caching without cloning and release the lock,
+  upstream Hono `c.req` `bodyCache` (including deterministic `FormData` hashing)
+  and `c.header(...)` are supported cleanly, request bodies above
+  `maxRequestBodyBytes` (1 MiB default) return `413`, and back critical financial
+  writes with a unique database constraint inside a transaction.
 - **Keep user input from forging another key prefix.** If a `key` you pass
   to a `KeyValueStore`-backed class (including `RateLimiter`) is derived from
   user input, build it so the input cannot produce a key in another namespace

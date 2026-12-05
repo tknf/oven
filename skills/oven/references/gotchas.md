@@ -88,10 +88,18 @@
   buffered `File`; use `hono/body-limit` ahead of upload parsing for an overall
   request limit, including header-token requests.
 - **`IdempotencyKeys` inherits `KeyValueStore`'s eventual-consistency and
-  non-atomicity model.** Concurrent retries can still race against stale KV
-  reads; use a database `UNIQUE` constraint when strict exactly-once
-  execution is required. Set `scope(c)` on authenticated endpoints, note that
-  `Set-Cookie` and `5xx` responses are never cached, and keep payloads within
+  non-atomicity model across isolates.** Synchronous same-isolate duplicates are
+  rejected in memory and lock release/commit writes are fenced by `lockId`, but
+  cross-worker retries or eventually consistent KV reads can still race; use a
+  database `UNIQUE` constraint when strict exactly-once execution is required.
+  Set `scope(c)` on authenticated endpoints, note that the query string is bound
+  into the fingerprint (`422` on query or body mismatch), only `2xx`/`3xx`/`4xx`
+  excluding `401`/`403`/`404`/`408`/`429` are cached (`<200`, `>=500`,
+  `text/event-stream`, and oversized `Content-Length` skip cloning and release the
+  lock), `Set-Cookie`/`Set-Cookie2`/`Clear-Site-Data`/`WWW-Authenticate`/
+  `Connection`-nominated headers are stripped on replay (`Content-Encoding` is
+  preserved), Hono `bodyCache` (`FormData`, `text`, `arrayBuffer`, `json`) and
+  upstream `c.header(...)` are supported cleanly, and payloads must stay within
   `maxRequestBodyBytes` / `maxResponseBodyBytes` (default 1 MiB).
 - **`widget: "file"` has no `value`** — browsers refuse to pre-populate
   `input[type=file]`'s selection, so `Form#toInput` never sets a key for it

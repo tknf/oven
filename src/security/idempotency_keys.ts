@@ -2,20 +2,23 @@
  * Idempotency-Key middleware for mutating HTTP endpoints, backed by a `KeyValueStore`.
  *
  * Scopes keys by `(scope, method, path, headerKey)` (SHA-256 hashed before storage),
- * compares request body SHA-256 digests to reject key reuse with different payloads (`422`),
- * rejects concurrent in-flight duplicates with `409 Conflict`, and replays stored non-5xx
- * responses with `Idempotency-Replayed: true`.
+ * binds each key to `(queryString, bodyHash)` to reject key reuse with different
+ * query parameters or payloads (`422`), rejects concurrent in-flight duplicates with
+ * `409 Conflict` (including synchronous same-isolate races via an in-memory map),
+ * fences lock cleanup/writes by per-request `lockId`, and replays stored cacheable
+ * responses (`2xx`/`3xx`/`4xx` excluding transient `401`, `403`, `404`, `408`, `429`)
+ * with `Idempotency-Replayed: true`.
  *
  * **Eventual-consistency / non-atomicity caveat:** `KeyValueStore` exposes only
- * `get`/`set`/`delete` without atomic check-and-set. On eventually consistent stores
- * (such as Cloudflare KV) or under simultaneous retries hitting before the in-flight marker
- * becomes visible, concurrent requests can still race past the check. When strict
- * exactly-once execution is required across concurrent workers, enforce idempotency with a
- * relational database `UNIQUE` constraint (for example inside a transaction) instead of or
- * alongside this middleware.
+ * `get`/`set`/`delete` without atomic check-and-set. While same-isolate concurrent
+ * races are blocked in memory, on eventually consistent stores (such as Cloudflare KV)
+ * or across separate workers/isolates hitting before the in-flight marker becomes
+ * visible, concurrent requests can still race past the check. When strict exactly-once
+ * execution is required across concurrent workers, enforce idempotency with a
+ * relational database `UNIQUE` constraint (for example inside a transaction) instead of
+ * or alongside this middleware.
  */
 import type { Context, Env, MiddlewareHandler, Next } from "hono";
-import { cloneRawRequest } from "hono/request";
 import type { KeyValueStore } from "../kv/key_value_store.js";
 
 /** Options for {@link IdempotencyKeys}. */
@@ -47,6 +50,7 @@ export type IdempotencyKeysOptions<E extends Env = Env> = {
 
 type InFlightRecord = {
 	status: "in_flight";
+	lockId: string;
 	bodyHash: string;
 	expiresAt: number;
 };
@@ -62,6 +66,12 @@ type CompletedRecord = {
 
 type StoredIdempotencyRecord = InFlightRecord | CompletedRecord;
 
+type ActiveKeyEntry = {
+	lockId: string;
+	bodyHash: string;
+	expiresAt: number;
+};
+
 const DEFAULT_TTL_SECONDS = 86_400;
 const DEFAULT_IN_FLIGHT_TTL_SECONDS = 60;
 const DEFAULT_HEADER = "Idempotency-Key";
@@ -69,12 +79,17 @@ const DEFAULT_PREFIX = "idempotency:";
 const DEFAULT_METHODS = ["POST", "PUT", "PATCH", "DELETE"] as const;
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_MAX_KEY_LENGTH = 255;
+const MAX_PREFIX_LENGTH = 128;
 const BASE64_CHUNK_SIZE = 0x2000;
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+const NON_CACHEABLE_STATUSES = new Set([401, 403, 404, 408, 429]);
 
 const SKIPPED_RESPONSE_HEADERS = new Set([
 	"set-cookie",
+	"set-cookie2",
+	"clear-site-data",
+	"www-authenticate",
 	"connection",
 	"keep-alive",
 	"proxy-authenticate",
@@ -84,7 +99,6 @@ const SKIPPED_RESPONSE_HEADERS = new Set([
 	"transfer-encoding",
 	"upgrade",
 	"content-length",
-	"content-encoding",
 	"idempotency-replayed",
 ]);
 
@@ -200,6 +214,80 @@ const readStreamBounded = async (
 	return { ok: true, bytes: merged };
 };
 
+/** Encodes an unsigned 32-bit integer in big-endian byte order for canonical framing. */
+const writeUint32BE = (value: number): Uint8Array => {
+	const buf = new Uint8Array(4);
+	new DataView(buf.buffer).setUint32(0, value >>> 0, false);
+	return buf;
+};
+
+/**
+ * Deterministically serializes `FormData` entries (`string` and `Blob`/`File`) so
+ * repeated `multipart/form-data` requests hash identically across random boundaries
+ * while bounding read bytes by `maxBytes`.
+ */
+const serializeFormDataBounded = async (
+	formData: FormData,
+	maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array<ArrayBuffer> } | { ok: false }> => {
+	const chunks: Uint8Array[] = [];
+	let payloadBytes = 0;
+
+	for (const [key, value] of formData.entries()) {
+		const keyBytes = textEncoder.encode(key);
+		payloadBytes += keyBytes.byteLength;
+		if (payloadBytes > maxBytes) return { ok: false };
+
+		if (typeof value === "string") {
+			const valBytes = textEncoder.encode(value);
+			payloadBytes += valBytes.byteLength;
+			if (payloadBytes > maxBytes) return { ok: false };
+
+			chunks.push(
+				new Uint8Array([0]),
+				writeUint32BE(keyBytes.byteLength),
+				keyBytes,
+				writeUint32BE(valBytes.byteLength),
+				valBytes,
+			);
+		} else {
+			const fileName = "name" in value && typeof value.name === "string" ? value.name : "";
+			const nameBytes = textEncoder.encode(fileName);
+			const typeBytes = textEncoder.encode(value.type);
+			payloadBytes += nameBytes.byteLength + typeBytes.byteLength;
+			if (payloadBytes > maxBytes || payloadBytes + value.size > maxBytes) return { ok: false };
+			const fileBytes = new Uint8Array(await value.arrayBuffer());
+			payloadBytes += fileBytes.byteLength;
+			if (payloadBytes > maxBytes) return { ok: false };
+
+			chunks.push(
+				new Uint8Array([1]),
+				writeUint32BE(keyBytes.byteLength),
+				keyBytes,
+				writeUint32BE(nameBytes.byteLength),
+				nameBytes,
+				writeUint32BE(typeBytes.byteLength),
+				typeBytes,
+				writeUint32BE(fileBytes.byteLength),
+				fileBytes,
+			);
+		}
+	}
+
+	const totalBytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+	const merged = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		merged.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return { ok: true, bytes: merged };
+};
+
+/** Returns whether responses with `status` are eligible for idempotency caching. */
+const shouldCacheResponse = (status: number): boolean =>
+	status >= 200 && status < 500 && !NON_CACHEABLE_STATUSES.has(status);
+
 /** Validates parsed header pairs from JSON storage. */
 const isHeaderTupleArray = (value: unknown): value is Array<[string, string]> => {
 	if (!Array.isArray(value)) return false;
@@ -225,9 +313,14 @@ const parseStoredRecord = (raw: string | null): StoredIdempotencyRecord | null =
 		}
 		if (!Number.isFinite(record.expiresAt)) return null;
 
-		if (record.status === "in_flight") {
+		if (
+			record.status === "in_flight" &&
+			typeof record.lockId === "string" &&
+			record.lockId.length > 0
+		) {
 			return {
 				status: "in_flight",
+				lockId: record.lockId,
 				bodyHash: record.bodyHash,
 				expiresAt: record.expiresAt,
 			};
@@ -237,7 +330,7 @@ const parseStoredRecord = (raw: string | null): StoredIdempotencyRecord | null =
 			record.status === "completed" &&
 			typeof record.responseStatus === "number" &&
 			Number.isInteger(record.responseStatus) &&
-			record.responseStatus >= 100 &&
+			record.responseStatus >= 200 &&
 			record.responseStatus <= 599 &&
 			isHeaderTupleArray(record.headers) &&
 			typeof record.bodyBase64 === "string"
@@ -274,6 +367,7 @@ export class IdempotencyKeys<E extends Env = Env> {
 	private readonly maxRequestBodyBytes: number;
 	private readonly maxResponseBodyBytes: number;
 	private readonly maxKeyLength: number;
+	private readonly activeKeys = new Map<string, ActiveKeyEntry>();
 
 	constructor(store: KeyValueStore, options?: IdempotencyKeysOptions<E>) {
 		this.store = store;
@@ -296,7 +390,18 @@ export class IdempotencyKeys<E extends Env = Env> {
 		}
 		this.header = header;
 
-		this.prefix = options?.prefix ?? DEFAULT_PREFIX;
+		const prefix = options?.prefix ?? DEFAULT_PREFIX;
+		if (
+			typeof prefix !== "string" ||
+			prefix.trim().length === 0 ||
+			prefix.length > MAX_PREFIX_LENGTH ||
+			hasControlChars(prefix)
+		) {
+			throw new RangeError(
+				"IdempotencyKeys: prefix must be a non-empty string (at most 128 characters) without control characters",
+			);
+		}
+		this.prefix = prefix;
 
 		const methodList = options?.methods ?? DEFAULT_METHODS;
 		if (methodList.length === 0) {
@@ -352,15 +457,79 @@ export class IdempotencyKeys<E extends Env = Env> {
 			return { ok: true, hash: await sha256HexBytes(new Uint8Array(0)) };
 		}
 
-		const cloned = await cloneRawRequest(c.req);
-		const read = await readStreamBounded(
-			cloned.body,
-			cloned.headers.get("Content-Length"),
-			this.maxRequestBodyBytes,
-		);
-		if (!read.ok) return { ok: false };
+		if (!c.req.raw.bodyUsed) {
+			const cloned = c.req.raw.clone();
+			const read = await readStreamBounded(
+				cloned.body,
+				cloned.headers.get("Content-Length"),
+				this.maxRequestBodyBytes,
+			);
+			if (!read.ok) return { ok: false };
+			return { ok: true, hash: await sha256HexBytes(read.bytes) };
+		}
 
-		return { ok: true, hash: await sha256HexBytes(read.bytes) };
+		const bodyCache = c.req.bodyCache;
+		if (bodyCache.arrayBuffer !== undefined) {
+			const bytes = new Uint8Array(await Promise.resolve(bodyCache.arrayBuffer));
+			if (bytes.byteLength > this.maxRequestBodyBytes) return { ok: false };
+			return { ok: true, hash: await sha256HexBytes(bytes) };
+		}
+		if (bodyCache.blob !== undefined) {
+			const blob = await Promise.resolve(bodyCache.blob);
+			if (blob.size > this.maxRequestBodyBytes) return { ok: false };
+			const bytes = new Uint8Array(await blob.arrayBuffer());
+			if (bytes.byteLength > this.maxRequestBodyBytes) return { ok: false };
+			return { ok: true, hash: await sha256HexBytes(bytes) };
+		}
+		if (bodyCache.text !== undefined) {
+			const text = await Promise.resolve(bodyCache.text);
+			const encoded = textEncoder.encode(text);
+			if (encoded.byteLength > this.maxRequestBodyBytes) return { ok: false };
+			const copy = new Uint8Array(encoded.byteLength);
+			copy.set(encoded);
+			return { ok: true, hash: await sha256HexBytes(copy) };
+		}
+		if (bodyCache.formData !== undefined) {
+			const formData = await Promise.resolve(bodyCache.formData);
+			const serialized = await serializeFormDataBounded(formData, this.maxRequestBodyBytes);
+			if (!serialized.ok) return { ok: false };
+			return { ok: true, hash: await sha256HexBytes(serialized.bytes) };
+		}
+		if (bodyCache.json !== undefined) {
+			const encoded = textEncoder.encode(JSON.stringify(await Promise.resolve(bodyCache.json)));
+			if (encoded.byteLength > this.maxRequestBodyBytes) return { ok: false };
+			const copy = new Uint8Array(encoded.byteLength);
+			copy.set(encoded);
+			return { ok: true, hash: await sha256HexBytes(copy) };
+		}
+
+		throw new TypeError(
+			"IdempotencyKeys: request body has already been consumed without Hono bodyCache",
+		);
+	};
+
+	/** Deletes the in-flight marker only if this request's `lockId` still owns it. */
+	private releaseOwnedLock = async (storageKey: string, lockId: string): Promise<void> => {
+		const current = parseStoredRecord(await this.store.get(storageKey));
+		if (current?.status === "in_flight" && current.lockId === lockId) {
+			await this.store.delete(storageKey);
+		}
+	};
+
+	/** Commits a completed response only if no newer request has claimed the lock. */
+	private commitOwnedRecord = async (
+		storageKey: string,
+		lockId: string,
+		completedRecord: CompletedRecord,
+	): Promise<void> => {
+		const current = parseStoredRecord(await this.store.get(storageKey));
+		if (current === null || (current.status === "in_flight" && current.lockId === lockId)) {
+			await this.store.set(
+				storageKey,
+				JSON.stringify(completedRecord),
+				Math.max(1, Math.ceil(this.ttlSeconds)),
+			);
+		}
 	};
 
 	/** Arrow-function middleware field so `app.use(idempotency.use)` can be passed by reference. */
@@ -389,95 +558,149 @@ export class IdempotencyKeys<E extends Env = Env> {
 		if (!bodyDigest.ok) {
 			return c.text("Payload Too Large", 413);
 		}
-		const bodyHash = bodyDigest.hash;
+		const requestFingerprint = await sha256HexString(
+			JSON.stringify([new URL(c.req.url).search, bodyDigest.hash]),
+		);
 
 		const scopeValue = this.scope ? await this.scope(c) : "";
 		const storageKey = `${this.prefix}${await sha256HexString(
 			JSON.stringify([scopeValue, method, c.req.path, key]),
 		)}`;
 
-		const existing = parseStoredRecord(await this.store.get(storageKey));
 		const now = Date.now();
-		if (existing !== null && existing.expiresAt > now) {
-			if (existing.bodyHash !== bodyHash) {
+		const localActive = this.activeKeys.get(storageKey);
+		if (localActive !== undefined && localActive.expiresAt > now) {
+			if (localActive.bodyHash !== requestFingerprint) {
 				return c.text(
 					"Idempotency key has already been used with a different request payload",
 					422,
 				);
 			}
-
-			if (existing.status === "in_flight") {
-				return c.text("A request with this Idempotency-Key is currently in progress", 409);
-			}
-
-			const decodedBody = NULL_BODY_STATUSES.has(existing.responseStatus)
-				? null
-				: decodeBase64(existing.bodyBase64);
-			if (decodedBody !== null || NULL_BODY_STATUSES.has(existing.responseStatus)) {
-				const headers = new Headers();
-				for (const [name, value] of existing.headers) {
-					headers.append(name, value);
-				}
-				headers.set("Idempotency-Replayed", "true");
-				return new Response(decodedBody, { status: existing.responseStatus, headers });
-			}
+			return c.text("A request with this Idempotency-Key is currently in progress", 409);
 		}
 
-		const inFlightRecord: InFlightRecord = {
-			status: "in_flight",
-			bodyHash,
+		const lockId = crypto.randomUUID();
+		this.activeKeys.set(storageKey, {
+			lockId,
+			bodyHash: requestFingerprint,
 			expiresAt: now + this.inFlightTtlSeconds * 1000,
-		};
-		await this.store.set(
-			storageKey,
-			JSON.stringify(inFlightRecord),
-			Math.max(1, Math.ceil(this.inFlightTtlSeconds)),
-		);
-
-		try {
-			await next();
-		} catch (error) {
-			await this.store.delete(storageKey).catch(() => {});
-			throw error;
-		}
-
-		if (c.res.status >= 500) {
-			await this.store.delete(storageKey).catch(() => {});
-			return;
-		}
-
-		const responseBytes = NULL_BODY_STATUSES.has(c.res.status)
-			? ({ ok: true, bytes: new Uint8Array(0) } as const)
-			: await readStreamBounded(
-					c.res.clone().body,
-					c.res.headers.get("Content-Length"),
-					this.maxResponseBodyBytes,
-				);
-
-		if (!responseBytes.ok) {
-			await this.store.delete(storageKey).catch(() => {});
-			return;
-		}
-
-		const headers: Array<[string, string]> = [];
-		c.res.headers.forEach((value, name) => {
-			if (!SKIPPED_RESPONSE_HEADERS.has(name.toLowerCase())) {
-				headers.push([name, value]);
-			}
 		});
 
-		const completedRecord: CompletedRecord = {
-			status: "completed",
-			bodyHash,
-			expiresAt: Date.now() + this.ttlSeconds * 1000,
-			responseStatus: c.res.status,
-			headers,
-			bodyBase64: encodeBase64(responseBytes.bytes),
-		};
-		await this.store.set(
-			storageKey,
-			JSON.stringify(completedRecord),
-			Math.max(1, Math.ceil(this.ttlSeconds)),
-		);
+		try {
+			const existing = parseStoredRecord(await this.store.get(storageKey));
+			const checkNow = Date.now();
+			if (existing !== null && existing.expiresAt > checkNow) {
+				if (existing.bodyHash !== requestFingerprint) {
+					return c.text(
+						"Idempotency key has already been used with a different request payload",
+						422,
+					);
+				}
+
+				if (existing.status === "in_flight") {
+					return c.text("A request with this Idempotency-Key is currently in progress", 409);
+				}
+
+				const decodedBody = NULL_BODY_STATUSES.has(existing.responseStatus)
+					? null
+					: decodeBase64(existing.bodyBase64);
+				if (decodedBody !== null || NULL_BODY_STATUSES.has(existing.responseStatus)) {
+					const headers = new Headers();
+					for (const [name, value] of existing.headers) {
+						headers.append(name, value);
+					}
+					headers.set("Idempotency-Replayed", "true");
+					return c.newResponse(
+						decodedBody,
+						new Response(null, { status: existing.responseStatus, headers }),
+					);
+				}
+			}
+
+			const inFlightRecord: InFlightRecord = {
+				status: "in_flight",
+				lockId,
+				bodyHash: requestFingerprint,
+				expiresAt: checkNow + this.inFlightTtlSeconds * 1000,
+			};
+			await this.store.set(
+				storageKey,
+				JSON.stringify(inFlightRecord),
+				Math.max(1, Math.ceil(this.inFlightTtlSeconds)),
+			);
+
+			try {
+				await next();
+			} catch (error) {
+				await this.releaseOwnedLock(storageKey, lockId).catch(() => {});
+				throw error;
+			}
+
+			if (!shouldCacheResponse(c.res.status)) {
+				await this.releaseOwnedLock(storageKey, lockId).catch(() => {});
+				return;
+			}
+
+			const contentType = c.res.headers.get("Content-Type")?.toLowerCase() ?? "";
+			const isEventStream = contentType.split(";", 1)[0]?.trim() === "text/event-stream";
+			const resContentLength = c.res.headers.get("Content-Length")?.trim();
+			const isOversizedHeader =
+				resContentLength !== undefined &&
+				/^\d+$/.test(resContentLength) &&
+				Number(resContentLength) > this.maxResponseBodyBytes;
+			if (isEventStream || isOversizedHeader) {
+				await this.releaseOwnedLock(storageKey, lockId).catch(() => {});
+				return;
+			}
+
+			try {
+				const responseBytes = NULL_BODY_STATUSES.has(c.res.status)
+					? ({ ok: true, bytes: new Uint8Array(0) } as const)
+					: await readStreamBounded(
+							c.res.clone().body,
+							c.res.headers.get("Content-Length"),
+							this.maxResponseBodyBytes,
+						);
+
+				if (!responseBytes.ok) {
+					await this.releaseOwnedLock(storageKey, lockId).catch(() => {});
+					return;
+				}
+
+				const connectionNominated = new Set<string>();
+				const connectionHeader = c.res.headers.get("Connection");
+				if (connectionHeader) {
+					for (const token of connectionHeader.split(",")) {
+						const trimmed = token.trim().toLowerCase();
+						if (trimmed.length > 0) connectionNominated.add(trimmed);
+					}
+				}
+
+				const headers: Array<[string, string]> = [];
+				c.res.headers.forEach((value, name) => {
+					const lower = name.toLowerCase();
+					if (!SKIPPED_RESPONSE_HEADERS.has(lower) && !connectionNominated.has(lower)) {
+						headers.push([name, value]);
+					}
+				});
+
+				const completedRecord: CompletedRecord = {
+					status: "completed",
+					bodyHash: requestFingerprint,
+					expiresAt: Date.now() + this.ttlSeconds * 1000,
+					responseStatus: c.res.status,
+					headers,
+					bodyBase64: encodeBase64(responseBytes.bytes),
+				};
+				await this.commitOwnedRecord(storageKey, lockId, completedRecord);
+			} catch {
+				await this.releaseOwnedLock(storageKey, lockId).catch(() => {});
+			}
+		} finally {
+			const currentActive = this.activeKeys.get(storageKey);
+			if (currentActive?.lockId === lockId) {
+				this.activeKeys.delete(storageKey);
+			}
+		}
 	};
 }
