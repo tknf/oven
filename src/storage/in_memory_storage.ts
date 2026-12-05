@@ -115,10 +115,13 @@ export class InMemoryStorage extends Storage implements MultipartUploader {
 			bytes.set(part, offset);
 			offset += part.byteLength;
 		}
+		const etag = await InMemoryStorage.computeEtag(bytes);
+		/** Recheck after hashing: another call may have completed or aborted the upload while awaiting. */
+		const verified = this.pendingUpload(upload);
 		this.store.set(upload.key, {
 			bytes,
-			contentType: pending.contentType,
-			etag: await InMemoryStorage.computeEtag(bytes),
+			contentType: verified.contentType,
+			etag,
 			lastModifiedMs: Date.now(),
 		});
 		this.uploads.delete(upload.uploadId);

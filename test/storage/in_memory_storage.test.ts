@@ -94,4 +94,21 @@ describe("InMemoryStorage", () => {
 		expect(completed?.lastModifiedMs).toBe(Date.parse("2026-07-02T00:00:00.000Z"));
 		vi.useRealTimers();
 	});
+
+	test("populates 0-byte object metadata and fences concurrent completeMultipartUpload against abort", async () => {
+		const storage = new InMemoryStorage();
+		await storage.put("zero.bin", new ArrayBuffer(0), "application/octet-stream");
+		const zero = await storage.get("zero.bin");
+		expect(zero?.size).toBe(0);
+		expect(zero?.etag).toMatch(/^"[0-9a-f]{64}"$/);
+
+		const upload = await storage.createMultipartUpload("raced.bin", "application/octet-stream");
+		const part = await storage.uploadPart(upload, 1, new TextEncoder().encode("abc").buffer);
+		const completePromise = storage.completeMultipartUpload(upload, [part]);
+		const abortPromise = storage.abortMultipartUpload(upload);
+
+		const [completeOutcome] = await Promise.allSettled([completePromise, abortPromise]);
+		expect(completeOutcome.status).toBe("rejected");
+		expect(await storage.get("raced.bin")).toBeNull();
+	});
 });

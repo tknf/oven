@@ -377,9 +377,14 @@ const report = await cache.remember(
   wildcards such as `"image/*"` or explicitly lists `"image/svg+xml"` or
   `"text/html"`, `storageResponse` forces active-content MIME types back to
   `"attachment"`. `Range` handling streams slices without full buffering when
-  `StorageObject#size` is known (all built-in adapters populate it); custom
-  `Storage` adapters that omit `size` fall back to buffering in memory to
-  compute total length for single-range requests.
+  `StorageObject#size` is known (all built-in adapters populate it unless an
+  HTTP backend returned a compressed `Content-Encoding` payload where
+  `Content-Length` reflects compressed bytes); custom `Storage` adapters (or
+  compressed HTTP objects) that omit `size` fall back to buffering in memory
+  for `GET` single-range requests, while unknown-size `HEAD` requests ignore
+  `Range` and invalid `Range` syntax fails `416` without buffering. `416`
+  responses emit only `X-Content-Type-Options: nosniff` and `Content-Range`
+  (no `Cache-Control`, `Content-Disposition`, or `Content-Type` leakage).
 - **`Cache` values must be JSON-serializable, and `null`/`undefined` can't
   be cached.** `put` throws if `JSON.stringify` would produce `undefined`.
   `remember`'s `compute` returning `null`/`undefined` is not stored — the

@@ -553,5 +553,260 @@ describe("storageResponse", () => {
 			expect(res.status).toBe(304);
 			expect((await res.arrayBuffer()).byteLength).toBe(0);
 		});
+
+		test("blocks comma-separated Content-Type parser differentials, non-ASCII params, and extended legacy active MIME types", async () => {
+			for (const badMime of [
+				"image/png; x=1, text/html",
+				"text/plain; charset=utf-8, image/svg+xml",
+				'text/plain; name="日本語"',
+			]) {
+				const storage = new StubStorage(() => ({
+					body: new Blob(["<script>alert(1)</script>"]).stream(),
+					contentType: badMime,
+					size: 25,
+				}));
+				const app = createApp(storage, () => ({ disposition: "inline" }));
+				const res = await app.request("/files/item");
+				expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+				expect(res.headers.get("Content-Type")).toBe("application/octet-stream");
+				expect(res.headers.get("Content-Disposition")).toBe("attachment");
+			}
+
+			for (const activeMime of [
+				"text/x-javascript",
+				"text/javascript1.5",
+				"text/jscript",
+				"text/livescript",
+				"text/x-ecmascript",
+				"application/x-ecmascript",
+				"text/xsl",
+				"multipart/related",
+				"message/rfc822",
+			]) {
+				const storage = new InMemoryStorage();
+				await storage.put("active", new Blob(["alert(1)"]), activeMime);
+				const app = createApp(storage, () => ({
+					disposition: "inline",
+					inlineTypes: ["text/*", "application/*", "multipart/*", "message/*", activeMime],
+				}));
+				const res = await app.request("/files/active");
+				expect(res.headers.get("Content-Disposition")).toBe("attachment");
+			}
+		});
+
+		test("validates cacheControl/etag before reading, safely ignores malformed backend etag, and cancels stream on errors", async () => {
+			const getSpy = vi.fn();
+			const uncalledStorage = new StubStorage((key) => {
+				getSpy(key);
+				return { body: new Blob(["x"]).stream(), contentType: "text/plain", size: 1 };
+			});
+
+			const badApp = new Hono();
+			badApp.onError((err, c) => c.text(err.message, 500));
+			badApp.get("/bad-cache/:key", (c) =>
+				storageResponse(c, uncalledStorage, c.req.param("key"), {
+					cacheControl: "public, 日本語",
+				}),
+			);
+			badApp.get("/bad-etag/:key", (c) =>
+				storageResponse(c, uncalledStorage, c.req.param("key"), { etag: '""' }),
+			);
+			expect((await badApp.request("/bad-cache/a")).status).toBe(500);
+			expect((await badApp.request("/bad-etag/a")).status).toBe(500);
+			expect(getSpy).not.toHaveBeenCalled();
+
+			const malformedBackendStorage = new StubStorage(() => ({
+				body: new Blob(["ok"]).stream(),
+				contentType: "text/plain",
+				size: 2,
+				etag: '"bad\r\netag"',
+				lastModifiedMs: 1e16,
+			}));
+			const okApp = createApp(malformedBackendStorage, () => ({
+				filename: 'report "final";1.pdf',
+			}));
+			const okRes = await okApp.request("/files/a");
+			expect(okRes.status).toBe(200);
+			expect(okRes.headers.get("ETag")).toBeNull();
+			expect(okRes.headers.get("Last-Modified")).toBeNull();
+			expect(okRes.headers.get("Content-Disposition")).toBe(
+				"attachment; filename=\"report _final__1.pdf\"; filename*=UTF-8''report%20%22final%22%3B1.pdf",
+			);
+
+			const cancelSpy = vi.fn(async () => {});
+			const badChunkStorage = new StubStorage(() => ({
+				body: new ReadableStream({
+					pull(controller) {
+						controller.enqueue("not-bytes" as unknown as Uint8Array);
+					},
+					cancel: cancelSpy,
+				}),
+				contentType: "text/plain",
+				size: 9,
+			}));
+			const sliceApp = new Hono();
+			sliceApp.onError((err, c) => c.text(err.message, 500));
+			sliceApp.get("/files/:key", (c) => storageResponse(c, badChunkStorage, c.req.param("key")));
+			const badChunkRes = await sliceApp.request("/files/chunk", {
+				headers: { Range: "bytes=0-3" },
+			});
+			await badChunkRes.text().catch(() => {});
+			expect(cancelSpy).toHaveBeenCalledOnce();
+		});
+
+		test("sanitizes leading space-dot filenames and lone UTF-16 surrogates cleanly", async () => {
+			const storage = new InMemoryStorage();
+			await storage.put("item", new Blob(["x"]), "text/plain");
+			const app = new Hono();
+			app.get("/env", (c) => storageResponse(c, storage, "item", { filename: ". .env" }));
+			app.get("/nonascii-dot", (c) =>
+				storageResponse(c, storage, "item", { filename: " .日本語.pdf" }),
+			);
+			app.get("/surrogate", (c) =>
+				storageResponse(c, storage, "item", { filename: "bad\uD800file.txt" }),
+			);
+
+			const envRes = await app.request("/env");
+			expect(envRes.headers.get("Content-Disposition")).toBe('attachment; filename="env"');
+
+			const nonAsciiRes = await app.request("/nonascii-dot");
+			expect(nonAsciiRes.headers.get("Content-Disposition")).toBe(
+				`attachment; filename="download.pdf"; filename*=UTF-8''${encodeURIComponent("日本語.pdf")}`,
+			);
+
+			const surRes = await app.request("/surrogate");
+			expect(surRes.headers.get("Content-Disposition")).toBe('attachment; filename="badfile.txt"');
+		});
+
+		test("416 responses do not leak Cache-Control, Content-Type, Content-Disposition, ETag, or Last-Modified", async () => {
+			const storage = new InMemoryStorage();
+			await storage.put("secret.pdf", new Blob(["0123456789"]), "application/pdf");
+			const app = createApp(storage, () => ({
+				filename: "secret-report.pdf",
+				cacheControl: "public, max-age=31536000, immutable",
+				etag: '"s1"',
+				lastModifiedMs: Date.parse("2026-07-01T12:00:00.000Z"),
+			}));
+
+			const res = await app.request("/files/secret.pdf", {
+				headers: { Range: "bytes=999-1000" },
+			});
+			expect(res.status).toBe(416);
+			expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+			expect(res.headers.get("Content-Range")).toBe("bytes */10");
+			expect(res.headers.get("Cache-Control")).toBeNull();
+			expect(res.headers.get("Content-Disposition")).toBeNull();
+			expect(res.headers.get("Content-Type")).toBeNull();
+			expect(res.headers.get("ETag")).toBeNull();
+			expect(res.headers.get("Last-Modified")).toBeNull();
+		});
+
+		test("supports comma-separated If-None-Match, If-None-Match: * without ETag, HEAD 304, and non-GET/HEAD methods", async () => {
+			const storage = new StubStorage(() => ({
+				body: new Blob(["ok"]).stream(),
+				contentType: "text/plain",
+				size: 2,
+			}));
+			const app = new Hono();
+			app.get("/etag", (c) =>
+				storageResponse(c, storage, "x", { etag: '"abc123"', cacheControl: "no-cache" }),
+			);
+			app.on("HEAD", "/etag", (c) => storageResponse(c, storage, "x", { etag: '"abc123"' }));
+			app.get("/no-etag", (c) => storageResponse(c, storage, "x"));
+			app.post("/post", (c) =>
+				storageResponse(c, storage, "x", { etag: '"p1"', lastModifiedMs: 1000 }),
+			);
+
+			expect(
+				(await app.request("/etag", { headers: { "If-None-Match": '"v0", W/"abc123"' } })).status,
+			).toBe(304);
+			expect(
+				(await app.request("/etag", { method: "HEAD", headers: { "If-None-Match": '"abc123"' } }))
+					.status,
+			).toBe(304);
+			expect((await app.request("/no-etag", { headers: { "If-None-Match": "*" } })).status).toBe(
+				304,
+			);
+
+			const postRes = await app.request("/post", { method: "POST" });
+			expect(postRes.status).toBe(200);
+			expect(postRes.headers.get("ETag")).toBeNull();
+			expect(postRes.headers.get("Last-Modified")).toBeNull();
+			expect(await postRes.text()).toBe("ok");
+		});
+
+		test("handles 0-byte objects, UINT64_MAX ranges, and unknown-size HEAD/invalid ranges without buffering", async () => {
+			const storage = new InMemoryStorage();
+			await storage.put("empty.txt", new Blob([""]), "text/plain");
+			await storage.put("ten.txt", new Blob(["0123456789"]), "text/plain");
+			const app = createApp(storage);
+
+			const emptyGet = await app.request("/files/empty.txt");
+			expect(emptyGet.status).toBe(200);
+			expect(emptyGet.headers.get("Content-Length")).toBe("0");
+			expect((await emptyGet.arrayBuffer()).byteLength).toBe(0);
+
+			const emptyHead = await app.request("/files/empty.txt", { method: "HEAD" });
+			expect(emptyHead.status).toBe(200);
+			expect(emptyHead.headers.get("Content-Length")).toBe("0");
+
+			expect(
+				(await app.request("/files/empty.txt", { headers: { Range: "bytes=-1" } })).status,
+			).toBe(416);
+			expect(
+				(await app.request("/files/empty.txt", { headers: { Range: "bytes=0-" } })).status,
+			).toBe(416);
+
+			const u64End = await app.request("/files/ten.txt", {
+				headers: { Range: "bytes=0-18446744073709551615" },
+			});
+			expect(u64End.status).toBe(206);
+			expect(u64End.headers.get("Content-Range")).toBe("bytes 0-9/10");
+
+			const u64Suffix = await app.request("/files/ten.txt", {
+				headers: { Range: "bytes=-18446744073709551615" },
+			});
+			expect(u64Suffix.status).toBe(206);
+			expect(u64Suffix.headers.get("Content-Range")).toBe("bytes 0-9/10");
+
+			const reads: number[] = [];
+			const cancelSpies: Array<ReturnType<typeof vi.fn>> = [];
+			const unknownSizeStorage = new StubStorage(() => {
+				const cancel = vi.fn(async () => {});
+				cancelSpies.push(cancel);
+				return {
+					body: new ReadableStream(
+						{
+							pull() {
+								reads.push(1);
+							},
+							cancel,
+						},
+						{ highWaterMark: 0 },
+					),
+					contentType: "text/plain",
+				};
+			});
+			const unknownApp = createApp(unknownSizeStorage);
+
+			const unknownHead = await unknownApp.request("/files/x", {
+				method: "HEAD",
+				headers: { Range: "bytes=0-0" },
+			});
+			expect(unknownHead.status).toBe(200);
+
+			for (const badSyntax of ["bytes=abc", "bytes=5-2", "bytes=-0"]) {
+				const badRes = await unknownApp.request("/files/x", {
+					headers: { Range: badSyntax },
+				});
+				expect(badRes.status).toBe(416);
+				expect(badRes.headers.get("Content-Range")).toBe("bytes */*");
+			}
+			expect(reads).toEqual([]);
+			expect(cancelSpies).toHaveLength(4);
+			for (const spy of cancelSpies) {
+				expect(spy).toHaveBeenCalledOnce();
+			}
+		});
 	});
 });

@@ -10,8 +10,13 @@ export const extractHttpStorageMetadata = (
 ): Pick<StorageObject, "size" | "etag" | "lastModifiedMs"> => {
 	const metadata: Pick<StorageObject, "size" | "etag" | "lastModifiedMs"> = {};
 
+	const contentEncoding = headers.get("content-encoding")?.trim().toLowerCase();
 	const rawSize = headers.get("content-length")?.trim();
-	if (rawSize !== undefined && /^\d+$/.test(rawSize)) {
+	if (
+		(!contentEncoding || contentEncoding === "identity") &&
+		rawSize !== undefined &&
+		/^\d+$/.test(rawSize)
+	) {
 		const parsedSize = Number(rawSize);
 		if (Number.isSafeInteger(parsedSize) && parsedSize >= 0) {
 			metadata.size = parsedSize;

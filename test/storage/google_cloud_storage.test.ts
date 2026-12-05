@@ -363,4 +363,51 @@ describe("GoogleCloudStorage", () => {
 		expect(object?.etag).toBe('"gcs-etag"');
 		expect(object?.lastModifiedMs).toBe(Date.parse("2026-07-01T12:00:00.000Z"));
 	});
+
+	test("get omits size when Content-Encoding is compressed and handles malformed metadata headers", async () => {
+		const fetch = vi
+			.fn<typeof globalThis.fetch>()
+			.mockResolvedValueOnce(
+				new Response("decompressed-payload", {
+					status: 200,
+					headers: {
+						"content-type": "text/plain",
+						"content-encoding": "br",
+						"content-length": "4",
+					},
+				}),
+			)
+			.mockResolvedValueOnce(
+				new Response("ok", {
+					status: 200,
+					headers: {
+						"content-type": "text/plain",
+						"content-encoding": "identity",
+						"content-length": "2",
+					},
+				}),
+			)
+			.mockResolvedValueOnce(
+				new Response("raw", {
+					status: 200,
+					headers: {
+						"content-length": "-5",
+						"last-modified": "not-a-date",
+						etag: "",
+					},
+				}),
+			);
+		const storage = buildStorage(fetch);
+
+		const brObj = await storage.get("br");
+		expect(brObj?.size).toBeUndefined();
+
+		const identityObj = await storage.get("id");
+		expect(identityObj?.size).toBe(2);
+
+		const malformedObj = await storage.get("bad");
+		expect(malformedObj?.size).toBeUndefined();
+		expect(malformedObj?.etag).toBeUndefined();
+		expect(malformedObj?.lastModifiedMs).toBeUndefined();
+	});
 });

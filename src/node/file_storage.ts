@@ -62,6 +62,7 @@ export class FileStorage extends Storage {
 			}
 			throw error;
 		}
+		if (!stats.isFile()) return null;
 
 		const lastModifiedMs = Math.trunc(stats.mtimeMs);
 		const etag = `W/"${stats.size.toString(16)}-${lastModifiedMs.toString(16)}"`;
