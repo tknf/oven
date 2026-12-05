@@ -266,10 +266,11 @@ It validates the message with `assertNoMailHeaderInjection` itself (like
 `FetchMailer`, just implemented directly since it doesn't extend
 `FetchMailer`), then hands the message to the binding's
 `EmailMessageBuilder` overload — the binding composes the outgoing MIME
-message, so this adapter never constructs raw MIME. `MailAttachment.content`
-is base64-encoded automatically unless it's already `encoding: "base64"`,
-since the binding requires attachment content to be base64 when it's a
-`string`.
+message, so this adapter never constructs raw MIME. Each
+`MailAttachment.content` is converted to raw bytes (`Uint8Array`) —
+Base64-decoded when `encoding: "base64"`, or UTF-8 encoded otherwise — because
+the binding Base64-encodes attachment content itself when composing MIME
+(passing a Base64 `string` would double-encode it).
 
 **Mounting `MailPreviewHandler` for development.** It takes a table of
 preview name → factory returning a `MailMessage`, and exposes a listing

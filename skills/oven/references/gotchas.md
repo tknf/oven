@@ -102,8 +102,8 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   `rateLimiter`** — a `RateLimiter` (`@tknf/oven/security`), applied to
   `POST /login` before `auth.authenticate` runs (5 attempts per submitted
   username per 5 minutes, key `` `admin-login:${normalizeAdminUsername(username)}` ``
-  — see `normalize_username.ts` — so case/whitespace variants of one username
-  share one budget instead of each getting their own); a rejected
+  or `` `admin-login:sha256:<digest>` `` when the normalized/encoded username
+  exceeds 128 chars, keeping keys bounded across KV/SQL/file stores); a rejected
   attempt re-renders the login screen with a generic message and `429`
   without calling `authenticate` at all, and a successful login resets the
   counter. Only meaningful when login is wired (`auth`/`accounts`); when it
@@ -308,8 +308,8 @@ code)` (verifies against the pending secret, only then sets
 - **`AdminPanel`'s list screen is numbered pagination + single-column sort**,
   built on `AdminModel#listPage` (not `Model#paginate`) — `?o=<i>`/`?o=-<i>`
   sorts the `i`-th display column (`AdminResource#columns()`'s order)
-  ascending/descending, falling back to primary key descending when absent or
-  out of range; `?p=<n>` selects the 0-based page. Clicking a column header or
+  ascending/descending with a primary-key descending tiebreaker (falling back
+  to primary key descending when absent or out of range); `?p=<n>` selects the 0-based page. Clicking a column header or
   a filter link resets to page 0; only the paginator's own page links keep the
   current sort/search/filters. Both the resource list and the accounts-user
   list render this pagination with `OffsetPaginationView`
@@ -332,7 +332,7 @@ code)` (verifies against the pending secret, only then sets
   no "add another row" JS. Row `i`'s fields use the name prefix
   `${key}-${i}`; an existing row additionally carries hidden
   `${key}-${i}-__pk` and a `${key}-${i}-__delete` checkbox, and the group
-  carries a hidden `${key}-__total`. Submitting the parent form validates
+  carries a hidden `${key}-__total` (clamped at 1,000 rows). Submitting the parent form validates
   the parent and every row first (re-rendering `422` with nothing written
   if any of them fails), then creates/updates/deletes each row via
   `inline.model` — a checked `__delete` on a row with `__pk` deletes it, a
@@ -364,17 +364,26 @@ code)` (verifies against the pending secret, only then sets
   application boundary; `UpstashRedisStore` rejects `"."`/`".."` and
   `FileStorage` checks symlinks on `get`/`put`/`delete`.
 - **The remote adapters below auto-switch `put` to a multi-request upload
-  above 100 MiB, but the protocol and streaming story differ per backend.**
+  above 100 MiB, but the threshold, protocol, and streaming story differ per
+  backend.**
   `S3Storage` buffers a `ReadableStream` fully first (SigV4 needs the whole
   body); configure `maxBytes` to reject and cancel a stream as soon as its
   running byte count crosses the cap, before signing or sending. This limits
-  accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above the threshold.
-  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above the threshold to
-  a resumable upload, while a `ReadableStream` always stays on the simple
-  upload (with `duplex: "half"` for Node streaming, optional `maxBytes` byte
-  capping on the stream, and optional `timeoutMs`). `R2Storage` (`@tknf/oven/cloudflare`)
-  multiparts all three body types above the threshold, including a
-  `ReadableStream` (chunked on the fly, no full buffering).
+  accepted bytes, not producer allocations or buffering/signing copies. It then
+  multiparts a `Blob`/`ArrayBuffer` above 100 MiB.
+  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above 100 MiB to a
+  resumable upload, while a `ReadableStream` always stays on the simple upload
+  (with `duplex: "half"` for Node streaming, optional `maxBytes` byte capping
+  on the stream, and optional `timeoutMs`). `R2Storage`
+  (`@tknf/oven/cloudflare`) passes `Blob`/`File`/`ArrayBuffer` directly to
+  `bucket.put` up to 100 MiB and slices into 100 MiB multipart parts above
+  100 MiB — pass `File`/`Blob` directly rather than calling `.stream()`.
+  Known-length `ReadableStream`s (`Request`/`Response` bodies with
+  `Content-Length`, `FixedLengthStream`) pass straight to `bucket.put` without
+  buffering (up to ~5 GiB single-put limit; use `MultipartUploader` above that);
+  unknown-length streams fall back to O(n) 5 MiB chunking (holding at most one
+  full part in memory at a time) and switch to Multipart Upload above 5 MiB (up
+  to ~48.8 GiB across 10,000 parts).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
   (HTTP other than 404, or transport errors) warn without sensitive request
   details, preserving the original upload error. Monitor warnings and configure

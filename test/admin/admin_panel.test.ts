@@ -18,6 +18,7 @@ import type { AdminAuditRow, AdminJobRow } from "../../src/admin/admin_types.js"
 import { SQLiteAuditLog } from "../../src/audit/sqlite_audit_log.js";
 import { SQLiteJobsConsole } from "../../src/jobs/sqlite_jobs_console.js";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
+import { KeyValueStore } from "../../src/kv/key_value_store.js";
 import { FeatureFlags } from "../../src/kv/feature_flags.js";
 import { Csrf } from "../../src/security/csrf.js";
 import { MaintenanceMode } from "../../src/security/maintenance_mode.js";
@@ -1151,6 +1152,52 @@ describe("AdminPanel", () => {
 			expect(warnSpy).not.toHaveBeenCalled();
 
 			warnSpy.mockRestore();
+		});
+
+		test("hashes oversized usernames into a fixed-length rate-limit key while preserving readable keys for normal usernames", async () => {
+			const inner = new InMemoryKeyValueStore();
+			const observedKeys: string[] = [];
+			class RecordingStore extends KeyValueStore {
+				async get(key: string): Promise<string | null> {
+					observedKeys.push(key);
+					return inner.get(key);
+				}
+				async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
+					observedKeys.push(key);
+					return inner.set(key, value, ttlSeconds);
+				}
+				async delete(key: string): Promise<void> {
+					observedKeys.push(key);
+					return inner.delete(key);
+				}
+			}
+
+			const rateLimiter = new RateLimiter(new RecordingStore());
+			const { app } = buildRateLimitedApp({ rateLimiter });
+			const submitAs = (username: string) =>
+				app.request("/admin/login", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({ username, password: "wrong" }).toString(),
+				});
+
+			await submitAs("Admin");
+			expect(observedKeys).toContain("admin-login:admin");
+
+			observedKeys.length = 0;
+			const hugeUsername = "a".repeat(1_000);
+			for (let i = 0; i < 5; i += 1) {
+				const res = await submitAs(hugeUsername);
+				expect(res.status).toBe(401);
+			}
+			const blockedRes = await submitAs(hugeUsername);
+			expect(blockedRes.status).toBe(429);
+
+			expect(observedKeys.length).toBeGreaterThan(0);
+			for (const key of observedKeys) {
+				expect(key.startsWith("admin-login:sha256:")).toBe(true);
+				expect(key.length).toBeLessThanOrEqual(80);
+			}
 		});
 	});
 

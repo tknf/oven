@@ -390,7 +390,8 @@ the new form (no parent row yet) renders only blank rows. Each rendered
 row's fields use the name prefix `${key}-${index}` (0-based), an existing
 row additionally carries a hidden `${key}-${index}-__pk` (the child's
 primary key) and a `${key}-${index}-__delete` checkbox, and the group as a
-whole carries a hidden `${key}-__total` (the rendered row count). A
+whole carries a hidden `${key}-__total` (the rendered row count; submitted
+counts are capped at 1,000 rows per inline). A
 resource that doesn't implement `inlines()` renders no inline group, same
 opt-in pattern as `filters()`.
 
@@ -774,9 +775,10 @@ read-only resource rules, and bulk-action handling apply to the mounted routes.
 - **Primary keys are assumed to be strings.** Number-PK tables aren't
   supported by `AdminResource` today.
 - **List sort/pagination is single-column and offset-based.** `?o=`
-  supports sorting by exactly one display column at a time (clicking a
-  different header replaces, not adds to, the active sort); `?p=` pages
-  via `listPage`'s `offset`.
+  supports sorting by one display column at a time (clicking a
+  different header replaces, not adds to, the active sort) with a primary-key
+  descending tiebreaker when sorting on another column so `?p=` pagination
+  remains deterministic across ties.
 - **CSV export is capped at 10,000 rows and is never paginated.** Unlike the
   list screen's `?p=` pagination, `GET /resources/<key>/export.csv` always
   fetches up to the cap in one `AdminModel#listPage` call and silently
