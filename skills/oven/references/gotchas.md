@@ -87,6 +87,12 @@
   buffering cannot be undone. `validateUploadedFile` still checks an already
   buffered `File`; use `hono/body-limit` ahead of upload parsing for an overall
   request limit, including header-token requests.
+- **`IdempotencyKeys` inherits `KeyValueStore`'s eventual-consistency and
+  non-atomicity model.** Concurrent retries can still race against stale KV
+  reads; use a database `UNIQUE` constraint when strict exactly-once
+  execution is required. Set `scope(c)` on authenticated endpoints, note that
+  `Set-Cookie` and `5xx` responses are never cached, and keep payloads within
+  `maxRequestBodyBytes` / `maxResponseBodyBytes` (default 1 MiB).
 - **`widget: "file"` has no `value`** — browsers refuse to pre-populate
   `input[type=file]`'s selection, so `Form#toInput` never sets a key for it
   either; render a previously uploaded file separately if you need to show it.

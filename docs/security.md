@@ -33,6 +33,10 @@ concern and is wired in individually:
 - **`MaintenanceMode`** — a `KeyValueStore`-backed toggle that serves a 503
   response to every path except the `allowPaths` prefixes (default `["/up"]`;
   a plain string prefix, so `/up` also matches `/upload`).
+- **`IdempotencyKeys`** — middleware that caches non-`5xx` responses for
+  mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) keyed by `(scope, method,
+  path, Idempotency-Key)` and request body SHA-256 hash, returning `422` on
+  payload mismatches and `409 Conflict` when a matching request is in flight.
 
 ## Minimal example
 
@@ -238,6 +242,26 @@ await maintenanceMode.enable();
 await maintenanceMode.disable();
 ```
 
+**Making mutating API endpoints idempotent with `IdempotencyKeys`:**
+
+```ts
+import { IdempotencyKeys } from "@tknf/oven/security";
+import { InMemoryKeyValueStore } from "@tknf/oven/kv";
+
+const idempotency = new IdempotencyKeys(new InMemoryKeyValueStore(), {
+  ttlSeconds: 86_400, // keep completed responses for 24 hours
+  scope: (c) => currentAccountId(c), // isolate keys per caller/tenant
+});
+
+export const ordersRoutes = new Hono()
+  .use("/orders/*", idempotency.use)
+  .post("/orders", async (c) => {
+    const body = await c.req.json(); // request body remains readable downstream
+    const order = await createOrder(body);
+    return c.json(order, 201);
+  });
+```
+
 ## Gotchas / Security notes
 
 - **`secrets` (for `CookieSessionStorage`, `Encrypter`, `UrlSigner`, and the
@@ -281,6 +305,14 @@ await maintenanceMode.disable();
   wider race window before the failed verification is counted. If `key` is
   derived from a client IP, only use the IP attached by a trusted proxy layer,
   not a client-spoofable header like `X-Forwarded-For` taken at face value.
+- **`IdempotencyKeys` is non-atomic on eventually consistent `KeyValueStore`
+  backends.** Like `RateLimiter`, it performs `get` then `set`, so simultaneous
+  retries or stale KV reads can still race. Always configure `scope(c)` on
+  authenticated or multi-tenant routes, keep in mind that `Set-Cookie` headers
+  and `5xx` responses are never cached, request/response bodies above
+  `maxRequestBodyBytes`/`maxResponseBodyBytes` (1 MiB default) return `413` /
+  bypass caching, and back critical financial writes with a unique database
+  constraint inside a transaction.
 - **Keep user input from forging another key prefix.** If a `key` you pass
   to a `KeyValueStore`-backed class (including `RateLimiter`) is derived from
   user input, build it so the input cannot produce a key in another namespace
