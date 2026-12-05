@@ -88,6 +88,8 @@ export type OAuthFlowJwksOptions = {
 	requestInit?: RequestInit;
 	/** Optional fetch timeout in milliseconds when fetching `jwksUri`. */
 	timeoutMs?: number;
+	/** Clock skew leeway in seconds applied to `exp`, `nbf`, and `iat`. Defaults to `60`. */
+	clockToleranceSeconds?: number;
 	/** Verify `nbf` claim when present. Defaults to `true`. */
 	nbf?: boolean;
 	/** Verify `iat` claim when present. Defaults to `true`. */
@@ -140,6 +142,7 @@ export type OAuthFlowResult = {
 
 type PendingOAuthState = {
 	state: string;
+	clientId: string;
 	redirectUri: string;
 	expiresAt: number;
 	codeVerifier?: string;
@@ -148,14 +151,19 @@ type PendingOAuthState = {
 
 const DEFAULT_SESSION_KEY = "oven_oauth_flow";
 const DEFAULT_TTL_SECONDS = 600;
+const DEFAULT_CLOCK_TOLERANCE_SECONDS = 60;
+const MAX_CALLBACK_BODY_BYTES = 65_536;
 const DEFAULT_ALLOWED_ALGORITHMS: readonly OAuthAllowedAlgorithm[] = ["RS256"];
 const FORM_POST_CONTENT_TYPE_RE =
 	/^\s*(application\/x-www-form-urlencoded|multipart\/form-data)\b/i;
+const URL_ENCODED_CONTENT_TYPE_RE = /^\s*application\/x-www-form-urlencoded\b/i;
+const COMPACT_JWS_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 const RESERVED_AUTH_PARAMS = new Set([
 	"response_type",
 	"client_id",
 	"redirect_uri",
+	"scope",
 	"state",
 	"code_challenge",
 	"code_challenge_method",
@@ -163,6 +171,38 @@ const RESERVED_AUTH_PARAMS = new Set([
 ]);
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+const assertStatelessRegExp = (pattern: RegExp, optionName: string): void => {
+	if (pattern.global || pattern.sticky) {
+		throw new RangeError(`OAuthFlow ${optionName} RegExp must not set 'g' or 'y' flags`);
+	}
+};
+
+const parseExpectedAudience = (
+	audience: string | string[] | RegExp,
+): string | string[] | RegExp => {
+	if (audience instanceof RegExp) {
+		assertStatelessRegExp(audience, "jwks.audience");
+		return audience;
+	}
+	if (typeof audience === "string") {
+		if (audience.length === 0) {
+			throw new RangeError("OAuthFlow jwks.audience / clientId must not be empty");
+		}
+		return audience;
+	}
+	if (
+		!Array.isArray(audience) ||
+		audience.length === 0 ||
+		audience.some((entry) => typeof entry !== "string" || entry.length === 0)
+	) {
+		throw new RangeError(
+			"OAuthFlow jwks.audience array must contain at least one non-empty string",
+		);
+	}
+	return audience;
+};
 
 const constantTimeStringEqual = (left: string, right: string): boolean => {
 	const leftBytes = textEncoder.encode(left);
@@ -174,6 +214,9 @@ const constantTimeStringEqual = (left: string, right: string): boolean => {
 const parsePendingOAuthState = (raw: unknown): PendingOAuthState | null => {
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
 	if (!("state" in raw) || typeof raw.state !== "string" || raw.state.length === 0) return null;
+	if (!("clientId" in raw) || typeof raw.clientId !== "string" || raw.clientId.length === 0) {
+		return null;
+	}
 	if (
 		!("redirectUri" in raw) ||
 		typeof raw.redirectUri !== "string" ||
@@ -203,6 +246,7 @@ const parsePendingOAuthState = (raw: unknown): PendingOAuthState | null => {
 
 	return {
 		state: raw.state,
+		clientId: raw.clientId,
 		redirectUri: raw.redirectUri,
 		expiresAt: raw.expiresAt,
 		codeVerifier,
@@ -213,6 +257,86 @@ const parsePendingOAuthState = (raw: unknown): PendingOAuthState | null => {
 const stringParam = (value: unknown): string | undefined =>
 	typeof value === "string" ? value : undefined;
 
+const callbackEntrySize = (value: unknown): number => {
+	if (typeof value === "string") return textEncoder.encode(value).byteLength;
+	if (value instanceof Blob) return value.size;
+	if (Array.isArray(value)) {
+		let sum = 0;
+		for (const item of value) {
+			sum += callbackEntrySize(item);
+		}
+		return sum;
+	}
+	return 0;
+};
+
+const toUint8ArrayChunk = (value: unknown): Uint8Array | null => {
+	if (value instanceof Uint8Array) return value;
+	if (ArrayBuffer.isView(value)) {
+		return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+	}
+	return null;
+};
+
+const readBoundedFormText = async (c: Context, maxBytes: number): Promise<string> => {
+	const request = c.req.raw;
+	const contentLength = request.headers.get("content-length")?.trim();
+	if (
+		contentLength !== undefined &&
+		/^\d+$/.test(contentLength) &&
+		Number(contentLength) > maxBytes
+	) {
+		throw new OAuthFlowError("invalid_state", "OAuth callback form body exceeds maximum size");
+	}
+	if (request.body === null) return "";
+
+	if (request.bodyUsed) {
+		if (c.req.bodyCache.text !== undefined) {
+			const cached = await Promise.resolve(c.req.bodyCache.text);
+			if (textEncoder.encode(cached).byteLength > maxBytes) {
+				throw new OAuthFlowError("invalid_state", "OAuth callback form body exceeds maximum size");
+			}
+			return cached;
+		}
+		throw new OAuthFlowError(
+			"invalid_state",
+			"OAuth callback request body has already been consumed",
+		);
+	}
+
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let totalBytes = 0;
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value === undefined) continue;
+			const bytes = toUint8ArrayChunk(value);
+			if (!bytes) {
+				throw new OAuthFlowError("invalid_state", "Malformed OAuth callback form body");
+			}
+			totalBytes += bytes.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new OAuthFlowError("invalid_state", "OAuth callback form body exceeds maximum size");
+			}
+			chunks.push(bytes);
+		}
+	} finally {
+		reader.releaseLock();
+	}
+
+	const merged = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		merged.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return textDecoder.decode(merged);
+};
+
 const readCallbackParams = async (
 	c: Context,
 ): Promise<{
@@ -221,11 +345,50 @@ const readCallbackParams = async (
 	error?: string;
 	errorDescription?: string;
 }> => {
-	if (
-		c.req.method.toUpperCase() === "POST" &&
-		FORM_POST_CONTENT_TYPE_RE.test(c.req.header("content-type") ?? "")
-	) {
-		const body = await c.req.parseBody();
+	if (c.req.method.toUpperCase() === "POST") {
+		const contentType = c.req.header("content-type") ?? "";
+		if (!FORM_POST_CONTENT_TYPE_RE.test(contentType)) {
+			throw new OAuthFlowError(
+				"invalid_state",
+				"OAuth POST callback requires form_post content type",
+			);
+		}
+
+		if (URL_ENCODED_CONTENT_TYPE_RE.test(contentType)) {
+			const rawText = await readBoundedFormText(c, MAX_CALLBACK_BODY_BYTES);
+			const params = new URLSearchParams(rawText);
+			return {
+				code: params.get("code") ?? undefined,
+				state: params.get("state") ?? undefined,
+				error: params.get("error") ?? undefined,
+				errorDescription: params.get("error_description") ?? undefined,
+			};
+		}
+
+		const contentLength = c.req.raw.headers.get("content-length")?.trim();
+		if (
+			contentLength !== undefined &&
+			/^\d+$/.test(contentLength) &&
+			Number(contentLength) > MAX_CALLBACK_BODY_BYTES
+		) {
+			throw new OAuthFlowError("invalid_state", "OAuth callback form body exceeds maximum size");
+		}
+
+		let body: Awaited<ReturnType<Context["req"]["parseBody"]>>;
+		try {
+			body = await c.req.parseBody();
+		} catch {
+			throw new OAuthFlowError("invalid_state", "Malformed OAuth callback form body");
+		}
+
+		let parsedSize = 0;
+		for (const [key, value] of Object.entries(body)) {
+			parsedSize += textEncoder.encode(key).byteLength + callbackEntrySize(value);
+			if (parsedSize > MAX_CALLBACK_BODY_BYTES) {
+				throw new OAuthFlowError("invalid_state", "OAuth callback form body exceeds maximum size");
+			}
+		}
+
 		return {
 			code: stringParam(body.code),
 			state: stringParam(body.state),
@@ -259,6 +422,8 @@ export class OAuthFlow<E extends Env = Env> {
 	private readonly pkce: boolean;
 	private readonly useNonce: boolean;
 	private readonly jwks?: OAuthFlowJwksOptions;
+	private readonly expectedAudience?: string | string[] | RegExp;
+	private readonly clockToleranceSeconds: number;
 	private readonly allowedAlgorithms: readonly OAuthAllowedAlgorithm[];
 
 	constructor(options: OAuthFlowOptions<E>) {
@@ -272,6 +437,9 @@ export class OAuthFlow<E extends Env = Env> {
 		this.useNonce = options.nonce ?? true;
 		this.jwks = options.jwks;
 
+		if (typeof this.client.clientId !== "string" || this.client.clientId.length === 0) {
+			throw new RangeError("OAuthFlow client.clientId must not be empty");
+		}
 		if (this.sessionKey.length === 0) {
 			throw new RangeError("OAuthFlow sessionKey must not be empty");
 		}
@@ -283,9 +451,22 @@ export class OAuthFlow<E extends Env = Env> {
 			if (!this.useNonce) {
 				throw new Error("OAuthFlow cannot disable nonce when jwks OIDC verification is configured");
 			}
-			if (typeof this.jwks.issuer === "string" && this.jwks.issuer.length === 0) {
+			if (this.jwks.issuer instanceof RegExp) {
+				assertStatelessRegExp(this.jwks.issuer, "jwks.issuer");
+			} else if (typeof this.jwks.issuer !== "string" || this.jwks.issuer.length === 0) {
 				throw new RangeError("OAuthFlow jwks.issuer must not be empty");
 			}
+			this.expectedAudience = parseExpectedAudience(this.jwks.audience ?? this.client.clientId);
+
+			const clockToleranceSeconds =
+				this.jwks.clockToleranceSeconds ?? DEFAULT_CLOCK_TOLERANCE_SECONDS;
+			if (!Number.isFinite(clockToleranceSeconds) || clockToleranceSeconds < 0) {
+				throw new RangeError(
+					"OAuthFlow jwks.clockToleranceSeconds must be a non-negative finite number",
+				);
+			}
+			this.clockToleranceSeconds = clockToleranceSeconds;
+
 			const hasJwksUri = typeof this.jwks.jwksUri === "string" && this.jwks.jwksUri.length > 0;
 			const hasKeys = Array.isArray(this.jwks.keys) && this.jwks.keys.length > 0;
 			if (!hasJwksUri && !hasKeys) {
@@ -303,6 +484,7 @@ export class OAuthFlow<E extends Env = Env> {
 			}
 			this.allowedAlgorithms = allowedAlgorithms;
 		} else {
+			this.clockToleranceSeconds = DEFAULT_CLOCK_TOLERANCE_SECONDS;
 			this.allowedAlgorithms = DEFAULT_ALLOWED_ALGORITHMS;
 		}
 	}
@@ -329,6 +511,7 @@ export class OAuthFlow<E extends Env = Env> {
 
 		const pending: PendingOAuthState = {
 			state,
+			clientId: this.client.clientId,
 			redirectUri: resolvedRedirectUri,
 			expiresAt: Date.now() + this.ttlSeconds * 1000,
 			...(codeVerifier !== undefined ? { codeVerifier } : {}),
@@ -404,11 +587,21 @@ export class OAuthFlow<E extends Env = Env> {
 		// Consume pending state immediately once `state` matches to prevent replay.
 		session.unset(this.sessionKey);
 
+		if (pending.clientId !== this.client.clientId) {
+			throw new OAuthFlowError(
+				"invalid_state",
+				"OAuth authorization state does not match this client",
+			);
+		}
+
 		if (error) {
 			throw new OAuthError(error, errorDescription);
 		}
 
-		if (options.redirectUri !== undefined && options.redirectUri !== pending.redirectUri) {
+		const expectedRedirectUri =
+			options.redirectUri ??
+			(typeof this.redirectUri === "function" ? this.redirectUri(c) : this.redirectUri);
+		if (expectedRedirectUri !== undefined && expectedRedirectUri !== pending.redirectUri) {
 			throw new OAuthFlowError(
 				"redirect_uri_mismatch",
 				"Callback redirectUri does not match authorization request",
@@ -417,6 +610,19 @@ export class OAuthFlow<E extends Env = Env> {
 
 		if (!code) {
 			throw new OAuthFlowError("missing_code", "OAuth callback is missing authorization code");
+		}
+
+		if (this.pkce && pending.codeVerifier === undefined) {
+			throw new OAuthFlowError(
+				"invalid_state",
+				"Pending OAuth state is missing required PKCE codeVerifier",
+			);
+		}
+		if ((this.useNonce || this.jwks !== undefined) && pending.nonce === undefined) {
+			throw new OAuthFlowError(
+				"invalid_nonce",
+				"Pending OAuth state is missing required OIDC nonce",
+			);
 		}
 
 		const tokens = await this.client.exchangeCode({
@@ -436,9 +642,12 @@ export class OAuthFlow<E extends Env = Env> {
 		if (!idToken) {
 			throw new OAuthFlowError("missing_id_token", "OAuth token response is missing id_token");
 		}
+		if (!COMPACT_JWS_RE.test(idToken)) {
+			throw new OAuthFlowError("invalid_id_token", "OIDC ID token is not a valid compact JWS");
+		}
 
 		const jwks = this.jwks;
-		const expectedAudience = jwks.audience ?? this.client.clientId;
+		const expectedAudience = this.expectedAudience ?? this.client.clientId;
 		const requestInit =
 			jwks.timeoutMs !== undefined && !jwks.requestInit?.signal
 				? { ...jwks.requestInit, signal: timeoutSignal(jwks.timeoutMs) }
@@ -455,17 +664,24 @@ export class OAuthFlow<E extends Env = Env> {
 					verification: {
 						iss: jwks.issuer,
 						aud: expectedAudience,
-						exp: true,
-						nbf: jwks.nbf ?? true,
-						iat: jwks.iat ?? true,
+						exp: false,
+						nbf: false,
+						iat: false,
 					},
 				},
 				requestInit,
 			);
 		} catch (verifyError) {
-			if (verifyError instanceof Error && verifyError.name.startsWith("Jwt")) {
+			if (
+				(verifyError instanceof Error && verifyError.name.startsWith("Jwt")) ||
+				(typeof DOMException !== "undefined" &&
+					verifyError instanceof DOMException &&
+					(verifyError.name === "DataError" || verifyError.name === "InvalidCharacterError"))
+			) {
+				const sanitizedCause = new Error(`${verifyError.name}: OIDC ID token verification failed`);
+				sanitizedCause.name = verifyError.name;
 				throw new OAuthFlowError("invalid_id_token", "OIDC ID token verification failed", {
-					cause: verifyError,
+					cause: sanitizedCause,
 				});
 			}
 			throw verifyError;
@@ -475,9 +691,32 @@ export class OAuthFlow<E extends Env = Env> {
 		const iss = payload.iss;
 		const sub = payload.sub;
 		const aud = payload.aud;
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		const tolerance = this.clockToleranceSeconds;
 
 		if (typeof exp !== "number" || !Number.isFinite(exp)) {
 			throw new OAuthFlowError("invalid_id_token", "OIDC ID token is missing a valid exp claim");
+		}
+		if (exp + tolerance <= nowSeconds) {
+			throw new OAuthFlowError("invalid_id_token", "OIDC ID token has expired");
+		}
+		if ((jwks.nbf ?? true) && payload.nbf !== undefined) {
+			if (
+				typeof payload.nbf !== "number" ||
+				!Number.isFinite(payload.nbf) ||
+				payload.nbf - tolerance > nowSeconds
+			) {
+				throw new OAuthFlowError("invalid_id_token", "OIDC ID token is not yet valid");
+			}
+		}
+		if ((jwks.iat ?? true) && payload.iat !== undefined) {
+			if (
+				typeof payload.iat !== "number" ||
+				!Number.isFinite(payload.iat) ||
+				nowSeconds + tolerance < payload.iat
+			) {
+				throw new OAuthFlowError("invalid_id_token", "OIDC ID token issued-at claim is invalid");
+			}
 		}
 		if (typeof iss !== "string" || iss.length === 0) {
 			throw new OAuthFlowError("invalid_id_token", "OIDC ID token is missing a valid iss claim");

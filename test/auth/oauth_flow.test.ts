@@ -567,6 +567,9 @@ describe("OAuthFlow", () => {
 		if (capturedError instanceof OAuthFlowError) {
 			expect(capturedError.message).not.toContain(badSigToken);
 			expect(capturedError.cause).toBeInstanceOf(Error);
+			if (capturedError.cause instanceof Error) {
+				expect(capturedError.cause.message).not.toContain(badSigToken);
+			}
 		}
 
 		// 5. Wrong issuer / audience / expired / missing exp / missing sub / azp / alg / HS256 / bad nonce
@@ -613,7 +616,7 @@ describe("OAuthFlow", () => {
 							iss: "https://issuer.example.com",
 							sub: "u",
 							aud: "client-1",
-							exp: nowSec - 1,
+							exp: nowSec - 61,
 							nonce,
 						},
 						rsa.privateJwk,
@@ -755,5 +758,256 @@ describe("OAuthFlow", () => {
 					),
 			}),
 		).rejects.toThrow(/failed to fetch JWKS/);
+
+		// 7. Clock skew tolerance defaults to 60s on exp/nbf/iat and honors explicit clockToleranceSeconds: 0
+		const withinDefaultSkew = await runCallback({
+			jwksOptions: { issuer: "https://issuer.example.com", keys: [rsa.publicJwk] },
+			buildToken: (nonce) =>
+				sign(
+					{
+						iss: "https://issuer.example.com",
+						sub: "u",
+						aud: "client-1",
+						exp: nowSec - 5,
+						nbf: nowSec + 30,
+						iat: nowSec + 30,
+						nonce,
+					},
+					rsa.privateJwk,
+				),
+		});
+		expect(withinDefaultSkew.outcome.status).toBe(200);
+
+		await expect(
+			runCallback({
+				jwksOptions: {
+					issuer: "https://issuer.example.com",
+					keys: [rsa.publicJwk],
+					clockToleranceSeconds: 0,
+				},
+				buildToken: (nonce) =>
+					sign(
+						{
+							iss: "https://issuer.example.com",
+							sub: "u",
+							aud: "client-1",
+							exp: nowSec - 5,
+							nonce,
+						},
+						rsa.privateJwk,
+					),
+			}),
+		).rejects.toMatchObject({ code: "invalid_id_token" });
+
+		for (const skewedClaims of [{ nbf: nowSec + 61 }, { iat: nowSec + 61 }]) {
+			await expect(
+				runCallback({
+					jwksOptions: { issuer: "https://issuer.example.com", keys: [rsa.publicJwk] },
+					buildToken: (nonce) =>
+						sign(
+							{
+								iss: "https://issuer.example.com",
+								sub: "u",
+								aud: "client-1",
+								exp: nowSec + 300,
+								...skewedClaims,
+								nonce,
+							},
+							rsa.privateJwk,
+						),
+				}),
+			).rejects.toMatchObject({ code: "invalid_id_token" });
+		}
+
+		// 8. Malformed non-JWT and corrupt-base64 id_tokens map to invalid_id_token without leaking raw token
+		for (const malformedToken of ["not-a-jwt", "!!!.???.***", "a.b.c"]) {
+			const malformedErr = await runCallback({
+				jwksOptions: { issuer: "https://issuer.example.com", keys: [rsa.publicJwk] },
+				idToken: malformedToken,
+			}).catch((error: unknown) => error);
+			expect(malformedErr).toMatchObject({ name: "OAuthFlowError", code: "invalid_id_token" });
+			if (malformedErr instanceof OAuthFlowError && malformedErr.cause instanceof Error) {
+				expect(malformedErr.cause.message).not.toContain(malformedToken);
+			}
+		}
+	});
+
+	test("hardens client/jwks constructor checks, cross-client state, redirectUri matching, tampered PKCE/nonce, reserved scope, and POST form_post callbacks", async () => {
+		const storage = new InMemorySessionStorage();
+		const sessionAccessor = new SessionAccessor<TestEnv, "session">("session", storage);
+		const emptyIdClient = new OAuthClient({
+			authorizationEndpoint: "https://provider.example.com/authorize",
+			tokenEndpoint: "https://provider.example.com/token",
+			clientId: "",
+			clientSecret: "s",
+		});
+		expect(
+			() => new OAuthFlow<TestEnv>({ client: emptyIdClient, session: sessionAccessor.use }),
+		).toThrow(RangeError);
+
+		const validClient = buildClient(vi.fn<typeof fetch>());
+		for (const badJwks of [
+			{ issuer: /issuer/g, keys: [{ kty: "RSA" }] },
+			{ issuer: /issuer/y, keys: [{ kty: "RSA" }] },
+			{ issuer: "https://issuer.example.com", audience: "", keys: [{ kty: "RSA" }] },
+			{ issuer: "https://issuer.example.com", audience: [], keys: [{ kty: "RSA" }] },
+			{ issuer: "https://issuer.example.com", audience: ["client-1", ""], keys: [{ kty: "RSA" }] },
+			{ issuer: "https://issuer.example.com", audience: /client/g, keys: [{ kty: "RSA" }] },
+			{ issuer: "https://issuer.example.com", clockToleranceSeconds: -1, keys: [{ kty: "RSA" }] },
+			{
+				issuer: "https://issuer.example.com",
+				clockToleranceSeconds: Number.NaN,
+				keys: [{ kty: "RSA" }],
+			},
+		]) {
+			expect(
+				() =>
+					new OAuthFlow<TestEnv>({
+						client: validClient,
+						session: sessionAccessor.use,
+						jwks: badJwks,
+					}),
+			).toThrow(RangeError);
+		}
+
+		// Reserved `scope` in extraParams is ignored.
+		const scopeFetch = vi.fn<typeof fetch>(
+			async () =>
+				new Response(JSON.stringify({ access_token: "ok", token_type: "Bearer" }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		const flowA = new OAuthFlow<TestEnv>({
+			client: buildClient(scopeFetch),
+			session: sessionAccessor.use,
+			redirectUri: "https://app.example.com/callback",
+			scopes: ["openid"],
+		});
+		const otherClient = new OAuthClient({
+			authorizationEndpoint: "https://other.example.com/authorize",
+			tokenEndpoint: "https://other.example.com/token",
+			clientId: "other-client",
+			clientSecret: "other-secret",
+			fetch: scopeFetch,
+		});
+		const flowB = new OAuthFlow<TestEnv>({
+			client: otherClient,
+			session: sessionAccessor.use,
+			redirectUri: "https://app.example.com/callback",
+		});
+
+		const app = new Hono<TestEnv>()
+			.use(sessionAccessor.register)
+			.get("/start", (c) => flowA.begin(c, { extraParams: { scope: "admin", prompt: "consent" } }))
+			.get("/start-alt", (c) =>
+				flowA.begin(c, { redirectUri: "https://evil.example.com/other-callback" }),
+			)
+			.get("/tamper-pkce", (c) => {
+				const session = sessionAccessor.use(c);
+				session.set("oven_oauth_flow", {
+					state: "s-pkce",
+					clientId: "client-1",
+					redirectUri: "https://app.example.com/callback",
+					expiresAt: Date.now() + 60_000,
+					nonce: "n-1",
+				});
+				return c.text("ok");
+			})
+			.get("/tamper-nonce", (c) => {
+				const session = sessionAccessor.use(c);
+				session.set("oven_oauth_flow", {
+					state: "s-nonce",
+					clientId: "client-1",
+					redirectUri: "https://app.example.com/callback",
+					expiresAt: Date.now() + 60_000,
+					codeVerifier: "v-1",
+				});
+				return c.text("ok");
+			})
+			.all("/callback-a", async (c) => {
+				try {
+					return c.json(await flowA.complete(c));
+				} catch (error) {
+					if (error instanceof OAuthFlowError) return c.json({ code: error.code }, 400);
+					throw error;
+				}
+			})
+			.get("/callback-b", async (c) => {
+				try {
+					return c.json(await flowB.complete(c));
+				} catch (error) {
+					if (error instanceof OAuthFlowError) return c.json({ code: error.code }, 400);
+					throw error;
+				}
+			});
+
+		const startRes = await app.request("http://localhost/start");
+		const startUrl = new URL(startRes.headers.get("location") ?? "");
+		expect(startUrl.searchParams.get("scope")).toBe("openid");
+		expect(startUrl.searchParams.get("prompt")).toBe("consent");
+		const startState = startUrl.searchParams.get("state") ?? "";
+		const startCookie = extractCookiePair(startRes);
+
+		// Cross-client state cannot be redeemed by flowB sharing sessionKey.
+		const crossClient = await app.request(
+			`http://localhost/callback-b?code=c&state=${encodeURIComponent(startState)}`,
+			{ headers: { cookie: startCookie } },
+		);
+		expect(crossClient.status).toBe(400);
+		expect(await crossClient.json()).toEqual({ code: "invalid_state" });
+		expect(scopeFetch).not.toHaveBeenCalled();
+
+		// Constructor redirectUri mismatch caught even when complete(c) omits options.redirectUri.
+		const altRes = await app.request("http://localhost/start-alt");
+		const altState = new URL(altRes.headers.get("location") ?? "").searchParams.get("state") ?? "";
+		const altResCb = await app.request(
+			`http://localhost/callback-a?code=c&state=${encodeURIComponent(altState)}`,
+			{ headers: { cookie: extractCookiePair(altRes) } },
+		);
+		expect(await altResCb.json()).toEqual({ code: "redirect_uri_mismatch" });
+
+		// Tampered session state missing codeVerifier or nonce fails BEFORE exchangeCode.
+		const pkceSeed = await app.request("http://localhost/tamper-pkce");
+		const pkceCb = await app.request("http://localhost/callback-a?code=c&state=s-pkce", {
+			headers: { cookie: extractCookiePair(pkceSeed) },
+		});
+		expect(await pkceCb.json()).toEqual({ code: "invalid_state" });
+
+		const nonceSeed = await app.request("http://localhost/tamper-nonce");
+		const nonceCb = await app.request("http://localhost/callback-a?code=c&state=s-nonce", {
+			headers: { cookie: extractCookiePair(nonceSeed) },
+		});
+		expect(await nonceCb.json()).toEqual({ code: "invalid_nonce" });
+		expect(scopeFetch).not.toHaveBeenCalled();
+
+		// POST callback rejects non-form Content-Type (without query fallback) and oversized form_post (> 64 KiB).
+		const postStart = await app.request("http://localhost/start");
+		const postState =
+			new URL(postStart.headers.get("location") ?? "").searchParams.get("state") ?? "";
+		const postCookie = extractCookiePair(postStart);
+
+		const jsonPost = await app.request(
+			`http://localhost/callback-a?code=c&state=${encodeURIComponent(postState)}`,
+			{
+				method: "POST",
+				headers: { cookie: postCookie, "content-type": "application/json" },
+				body: JSON.stringify({ code: "c", state: postState }),
+			},
+		);
+		expect(await jsonPost.json()).toEqual({ code: "invalid_state" });
+
+		const hugeBody = new URLSearchParams({
+			code: "c",
+			state: postState,
+			pad: "x".repeat(70_000),
+		});
+		const oversizedPost = await app.request("http://localhost/callback-a", {
+			method: "POST",
+			headers: { cookie: postCookie },
+			body: hugeBody,
+		});
+		expect(await oversizedPost.json()).toEqual({ code: "invalid_state" });
+		expect(scopeFetch).not.toHaveBeenCalled();
 	});
 });

@@ -451,7 +451,7 @@ export const apiRoutes = new Hono<AppEnv>().use(
 
 ```ts
 import { Hono } from "hono";
-import { OAuthClient, OAuthFlow, OAuthFlowError } from "@tknf/oven/auth";
+import { OAuthClient, OAuthError, OAuthFlow, OAuthFlowError } from "@tknf/oven/auth";
 import type { AppEnv } from "../../env.js";
 import { csrf } from "../../lib/security.js";
 import { sessionAccessor } from "../../lib/session.js";
@@ -473,6 +473,7 @@ const googleFlow = new OAuthFlow<AppEnv>({
     issuer: "https://accounts.google.com",
     jwksUri: "https://www.googleapis.com/oauth2/v3/certs",
     allowedAlgorithms: ["RS256"],
+    clockToleranceSeconds: 60,
     timeoutMs: 10_000,
   },
 });
@@ -489,21 +490,27 @@ export const oauthRoutes = new Hono<AppEnv>()
       csrf.rotate(c);
       return c.redirect("/dashboard", 303);
     } catch (error) {
+      // Catch both so SessionAccessor commits the consumed single-use OAuth state
+      // cleanly even on provider errors (such as error=access_denied).
       if (error instanceof OAuthFlowError) {
         return c.text(`OAuth sign-in failed (${error.code})`, 400);
+      }
+      if (error instanceof OAuthError) {
+        return c.text(`OAuth provider error (${error.error})`, 400);
       }
       throw error;
     }
   });
 ```
 
-`begin(c)` stores random `state`, PKCE `code_verifier` (`pkce: true` by default),
+`begin(c)` stores random `state`, the bound `clientId`, PKCE `code_verifier` (`pkce: true` by default),
 OIDC `nonce` (`nonce: true` by default), and expiration in the session before
 redirecting with `Cache-Control: no-store`. `complete(c)` checks `state` in
-constant time, consumes the session record single-use before exchanging the
-code, validates OIDC ID tokens (`iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `sub`,
-and `nonce`) via `hono/jwt`'s `verifyWithJwks` when `jwks` is configured, and
-returns `{ tokens, idTokenClaims, nonce }`.
+constant time, consumes the session record single-use before verifying `clientId`,
+`redirectUri`, and exchanging the code, validates OIDC ID tokens (`iss`, `aud`,
+`azp`, `exp`, `nbf`, `iat` with `clockToleranceSeconds` leeway defaulting to `60`,
+required `sub`, and `nonce`) via `hono/jwt`'s `verifyWithJwks` when `jwks` is
+configured, and returns `{ tokens, idTokenClaims, nonce }`.
 
 **Decoding an OAuth ID token — and verifying it when the trust chain
 requires it.** `OAuthClient.exchangeCode` returns `OAuthTokens.idToken` as
@@ -656,11 +663,21 @@ login second step) instead of wiring the primitives above by hand.
   redirect and callback.** Standard redirect callbacks work with
   `SameSite: "Lax"`, whereas cross-site `response_mode=form_post` callbacks
   require a `SameSite: "None"` + `Secure` session cookie (plus a matching
-  `Csrf` exception if CSRF middleware runs on the callback). Without `jwks`,
-  `OAuthFlow#complete` exchanges the authorization code and returns `tokens`
-  without validating `idToken` — configure `jwks` whenever trusting OIDC ID
-  token claims, and call `session.regenerate()` + `csrf.rotate(c)` after
-  setting the logged-in identity.
+  `Csrf` exception if CSRF middleware runs on the callback). Back sessions
+  with a server-side `SessionStorage` rather than `CookieSessionStorage`: a
+  client holding an older encrypted cookie can otherwise replay pending OAuth
+  `state` before `ttlSeconds` expires. Configure a distinct `sessionKey` per
+  provider when users can initiate multiple concurrent logins in separate tabs,
+  catch both `OAuthFlowError` and `OAuthError` in callback handlers so
+  `SessionAccessor` persists single-use state deletion even when the provider
+  returns `error=...`, pass the matching `{ redirectUri }` option to
+  `complete()` if you override a constructor `redirectUri` inside `begin()`,
+  pair dynamic `redirectUri` resolvers built from `c.req.url` with
+  `TrustedHost`, and configure `jwks` (with `clockToleranceSeconds`, default
+  `60`) whenever trusting OIDC ID token claims — without `jwks`,
+  `OAuthFlow#complete` exchanges the code and returns `tokens` without
+  validating `idToken`. Always call `session.regenerate()` + `csrf.rotate(c)`
+  after establishing identity.
 - **`decodeIdToken` never checks the signature.** It's only
   safe to trust the payload it returns when the ID token was obtained
   directly from the provider's token endpoint over TLS — verify with
