@@ -172,10 +172,12 @@ const parseTokenResponse = async (response: Response): Promise<OAuthTokens> => {
  * from handlers.
  */
 export class OAuthClient {
+	readonly clientId: string;
 	private readonly options: OAuthClientOptions;
 	private readonly fetch: typeof fetch;
 
 	constructor(options: OAuthClientOptions) {
+		this.clientId = options.clientId;
 		this.options = options;
 		this.fetch = options.fetch ?? fetch;
 	}
@@ -296,6 +298,9 @@ const randomBytes = (length: number): Uint8Array => crypto.getRandomValues(new U
 
 /** Generates the CSRF-protection state parameter (base64url of 32 random bytes, 43 characters). */
 export const generateState = (): string => encodeBase64Url(randomBytes(32));
+
+/** Generates an OIDC nonce parameter (base64url of 32 random bytes, 43 characters). */
+export const generateNonce = (): string => encodeBase64Url(randomBytes(32));
 
 /** Generates a PKCE code verifier (RFC 7636; base64url of 32 random bytes, 43 characters). */
 export const generateCodeVerifier = (): string => encodeBase64Url(randomBytes(32));

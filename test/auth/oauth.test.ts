@@ -8,6 +8,7 @@ import {
 	codeChallengeS256,
 	decodeIdToken,
 	generateCodeVerifier,
+	generateNonce,
 	generateState,
 	OAuthClient,
 	OAuthError,
@@ -318,14 +319,22 @@ describe("OAuthClient", () => {
 });
 
 describe("generateCodeVerifier/codeChallengeS256", () => {
+	test("exposes clientId on OAuthClient", () => {
+		const client = buildClient(vi.fn<typeof fetch>());
+		expect(client.clientId).toBe("client-1");
+	});
+
 	test("the generated verifier is a 43-character base64url string", () => {
 		const verifier = generateCodeVerifier();
 		expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);
 	});
 
-	test("the generated state is a 43-character base64url string", () => {
+	test("the generated state and nonce are 43-character base64url strings", () => {
 		const state = generateState();
+		const nonce = generateNonce();
 		expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		expect(nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
+		expect(nonce).not.toBe(state);
 	});
 
 	test("verifies the challenge against the RFC 7636 Appendix B test vectors", async () => {

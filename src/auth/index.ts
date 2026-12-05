@@ -6,6 +6,7 @@ export * from "./data_token.js";
 export * from "./email_verification.js";
 export * from "./guard.js";
 export * from "./oauth.js";
+export * from "./oauth_flow.js";
 export * from "./password.js";
 export * from "./password_reset.js";
 export * from "./passwordless_login.js";

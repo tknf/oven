@@ -23,8 +23,9 @@ rather than folded into a single "auth module":
   `verifyPassword` (PBKDF2-HMAC-SHA256 via Web Crypto), `ApiToken`
   (long-lived, non-rotating tokens for API clients), `RememberToken`
   (rotating "remember me" cookies), `EmailVerification`/`PasswordReset`/
-  `PasswordlessLogin` (signed, expiring one-time links), and `OAuthClient` (a
-  thin OAuth2 code exchange helper).
+  `PasswordlessLogin` (signed, expiring one-time links), `OAuthClient` (low-level
+  OAuth 2.0 client), and `OAuthFlow` (session-bound OAuth 2.0 / OIDC flow
+  orchestrator with PKCE, `state`/`nonce` management, and ID token verification).
 - **TOTP two-factor codes** — `totp.ts`'s `generateTotpSecret`/
   `buildOtpauthUrl`/`generateTotpCode`/`verifyTotpCode` implement RFC 6238
   (Time-Based One-Time Password) on Web Crypto alone, no dependency. Admin
@@ -446,6 +447,64 @@ export const apiRoutes = new Hono<AppEnv>().use(
 );
 ```
 
+**Running OAuth 2.0 / OIDC login flows with `OAuthFlow`:**
+
+```ts
+import { Hono } from "hono";
+import { OAuthClient, OAuthFlow, OAuthFlowError } from "@tknf/oven/auth";
+import type { AppEnv } from "../../env.js";
+import { csrf } from "../../lib/security.js";
+import { sessionAccessor } from "../../lib/session.js";
+
+const googleClient = new OAuthClient({
+  authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+  tokenEndpoint: "https://oauth2.googleapis.com/token",
+  clientId: env.GOOGLE_CLIENT_ID,
+  clientSecret: env.GOOGLE_CLIENT_SECRET,
+  timeoutMs: 10_000,
+});
+
+const googleFlow = new OAuthFlow<AppEnv>({
+  client: googleClient,
+  session: sessionAccessor.use,
+  redirectUri: "https://example.com/auth/google/callback",
+  scopes: ["openid", "email", "profile"],
+  jwks: {
+    issuer: "https://accounts.google.com",
+    jwksUri: "https://www.googleapis.com/oauth2/v3/certs",
+    allowedAlgorithms: ["RS256"],
+    timeoutMs: 10_000,
+  },
+});
+
+export const oauthRoutes = new Hono<AppEnv>()
+  .get("/auth/google", (c) => googleFlow.begin(c))
+  .get("/auth/google/callback", async (c) => {
+    try {
+      const { idTokenClaims } = await googleFlow.complete(c);
+      const user = await upsertOAuthAccount(idTokenClaims?.sub ?? "");
+      const session = sessionAccessor.use(c);
+      session.set("accountId", user.id);
+      session.regenerate();
+      csrf.rotate(c);
+      return c.redirect("/dashboard", 303);
+    } catch (error) {
+      if (error instanceof OAuthFlowError) {
+        return c.text(`OAuth sign-in failed (${error.code})`, 400);
+      }
+      throw error;
+    }
+  });
+```
+
+`begin(c)` stores random `state`, PKCE `code_verifier` (`pkce: true` by default),
+OIDC `nonce` (`nonce: true` by default), and expiration in the session before
+redirecting with `Cache-Control: no-store`. `complete(c)` checks `state` in
+constant time, consumes the session record single-use before exchanging the
+code, validates OIDC ID tokens (`iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `sub`,
+and `nonce`) via `hono/jwt`'s `verifyWithJwks` when `jwks` is configured, and
+returns `{ tokens, idTokenClaims, nonce }`.
+
 **Decoding an OAuth ID token — and verifying it when the trust chain
 requires it.** `OAuthClient.exchangeCode` returns `OAuthTokens.idToken` as
 a raw JWT string. `decodeIdToken` (a function exported from
@@ -593,6 +652,15 @@ login second step) instead of wiring the primitives above by hand.
   hides whether the resource exists at all, matching oven's error-handling
   policy. Override `denyStatus` to `403` in a subclass only when revealing
   existence is acceptable.
+- **`OAuthFlow` requires a browser-accessible session cookie across the
+  redirect and callback.** Standard redirect callbacks work with
+  `SameSite: "Lax"`, whereas cross-site `response_mode=form_post` callbacks
+  require a `SameSite: "None"` + `Secure` session cookie (plus a matching
+  `Csrf` exception if CSRF middleware runs on the callback). Without `jwks`,
+  `OAuthFlow#complete` exchanges the authorization code and returns `tokens`
+  without validating `idToken` — configure `jwks` whenever trusting OIDC ID
+  token claims, and call `session.regenerate()` + `csrf.rotate(c)` after
+  setting the logged-in identity.
 - **`decodeIdToken` never checks the signature.** It's only
   safe to trust the payload it returns when the ID token was obtained
   directly from the provider's token endpoint over TLS — verify with

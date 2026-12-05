@@ -27,6 +27,14 @@
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
+- **`OAuthFlow` (`@tknf/oven/auth`) binds OAuth/OIDC `state`, PKCE
+  `code_verifier`, and `nonce` to the `Session` and consumes them single-use
+  before exchanging the authorization code.** Pass `jwks` (`issuer` plus `keys`
+  or `jwksUri`) to validate OIDC ID tokens (`iss`, `aud`/`azp`, `exp`, `nbf`,
+  `iat`, `sub`, and `nonce`) via `hono/jwt`'s `verifyWithJwks`, and call
+  `session.regenerate()` + `csrf.rotate(c)` after establishing identity.
+  Cross-site `form_post` callbacks require `SameSite: "None"` + `Secure` on the
+  session cookie and a matching `Csrf` exception.
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
   `session`/`identityKey`/`provider` with optional `remember`; omit the other mode's
   properties entirely, even undefined ones. Both modes default to
