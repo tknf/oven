@@ -136,19 +136,29 @@ registry.register(new GreetJob());
 const queue = new SQLiteDatabaseJobQueue(db, jobsTable);
 await queue.enqueue(new GreetJob(), { name: "Alice" });
 
-const worker = new SQLiteDatabaseJobWorker(db, jobsTable, registry, {
-  maxAttempts: 5,
-  backoffSeconds: (attempt) => Math.min(3600, 30 * 2 ** (attempt - 1)), // default shown explicitly
-  visibilityTimeoutSeconds: 300,
-  batchSize: 10,
-});
+const worker = new SQLiteDatabaseJobWorker(
+  db,
+  jobsTable,
+  registry,
+  {
+    maxAttempts: 5,
+    backoffSeconds: (attempt) => Math.min(3600, 30 * 2 ** (attempt - 1)), // default shown explicitly
+    visibilityTimeoutSeconds: 300,
+    batchSize: 10,
+  },
+  {
+    onUnknownJob: (name) => console.warn(`unknown job ${name}`),
+    onJobError: (name, error) => console.error(`job ${name} failed`, error),
+    onWorkerError: (error) => console.error("worker poll failed", error),
+  },
+);
 
 // One-off (e.g. driven from a Cloudflare cron via ScheduledDispatcher):
 await worker.runOnce();
 
 // Or a long-running poll loop (e.g. a Node worker process):
 const controller = new AbortController();
-await worker.run({ signal: controller.signal, intervalMs: 1000 });
+await worker.run({ signal: controller.signal, intervalMs: 1000, maxErrorBackoffMs: 30_000 });
 ```
 
 Use the matching `{Pg,SQLite,MySql}JobsConsole` to inspect/operate on the
@@ -241,16 +251,27 @@ handler.
   of the batch.
 - **The DB-backed workers don't use dialect-specific locking** (no
   `SELECT ... FOR UPDATE SKIP LOCKED`) — claiming is a SELECT followed by
-  an optimistic per-row UPDATE, so the same claim algorithm works
-  identically across SQLite/Postgres/MySQL. This means claim throughput is
-  bounded by row-level contention, not designed for very high concurrency.
+  an optimistic per-row UPDATE that records `lockedAt` and increments
+  `attempts` at claim time, so the same claim algorithm works identically
+  across SQLite/Postgres/MySQL. This means claim throughput is bounded by
+  row-level contention, not designed for very high concurrency. Rows that
+  already reached `maxAttempts` (e.g. after repeated worker crashes) are
+  marked `failedAt` immediately without running `perform()`, and completion
+  `DELETE` / failure `UPDATE` queries are fenced by both `lockedAt` and
+  `attempts` so a slow worker whose lease expired cannot overwrite a newer
+  worker's claim.
 - **`{Pg,SQLite,MySql}DatabaseJobWorker#run` is for long-running processes**
-  (e.g. Node). It is not for Cloudflare Workers — there, call `runOnce()`
-  directly from a `scheduled` handler via `ScheduledDispatcher` instead.
+  (e.g. Node). Transient errors thrown by `runOnce()` are reported to
+  `hooks.onWorkerError` and retried with exponential backoff up to
+  `maxErrorBackoffMs` (default `30_000`). It is not for Cloudflare Workers —
+  there, call `runOnce()` directly from a `scheduled` handler via
+  `ScheduledDispatcher` instead.
 - **`Schedule#runDue` matches at minute granularity.** Calling it more than
   once within the same minute runs the same due entries again — the caller
   is responsible for not doing that (e.g. don't call it from both a
-  1-second poll loop and a cron trigger for the same schedule).
+  1-second poll loop and a cron trigger for the same schedule). `Schedule#run`
+  tracks processed minute epochs so early timer wakeups do not double-fire
+  the same minute and slow `runDue` calls catch up without skipping a minute.
 - **Payloads must be JSON-serializable**, and this is not enforced by the
   type system. On the DB-backed queues a `Date` becomes a string, functions
   are dropped, and circular references throw at enqueue.

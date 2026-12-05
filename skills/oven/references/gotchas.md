@@ -436,7 +436,13 @@ code)` (verifies against the pending secret, only then sets
   other credential (Worker secret, not checked-in config); it can sign a
   download URL for anything in the bucket.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
-  `InlineJobQueue` is for dev/tests only.
+  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobWorker`
+  increments `attempts` when claiming a row, aborts poison rows that already
+  reached `maxAttempts`, fences completion `DELETE`/failure `UPDATE` statements
+  against `lockedAt` + `attempts`, and catches `runOnce()` infrastructure errors
+  in `run()` via `onWorkerError` + exponential backoff (`maxErrorBackoffMs`).
+  `Schedule#run` tracks processed minute epochs so early timer wakeups do not
+  double-fire and slow `runDue` runs catch up without skipping a minute.
 - **DB-backed `KeyValueStore`/`SessionStorage` tables never GC themselves** —
   expiry is checked lazily on `get` only. Sweep them with
   `{SQLite,Pg,MySql}PruneExpiredRecordsJob`, invoked directly

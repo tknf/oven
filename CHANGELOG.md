@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed concurrent `SessionStorage#commit` resurrection after `destroy()` across SQLite, PostgreSQL, MySQL, KV, and in-memory storages by updating existing sessions conditionally instead of blindly upserting.
 - Fixed `{SQLite,Pg,MySql}DatabaseKeyValueStore#get` lazy expired-row cleanup to require `expires_at <= now`, preventing deletion of concurrently written fresh values.
 - Fixed `Cache#get` to return `null` on corrupt JSON and fixed `Cache#remember` SWR to bound stale serving and physical TTL by a hard `staleUntil` deadline while failing soft when inline revalidation throws within the grace window.
+- Fixed `{SQLite,Pg,MySql}DatabaseJobWorker#run` terminating on transient `runOnce()` errors by adding `DatabaseJobWorkerHooks.onWorkerError` and exponential error backoff capped at `maxErrorBackoffMs` (default `30_000`).
+- Fixed `{SQLite,Pg,MySql}DatabaseJobWorker#runOnce` to increment `attempts` at claim time, abort poison rows that already reached `maxAttempts` after crashes without invoking `perform()`, and fence completion `DELETE` / failure `UPDATE` writes by `lockedAt` and `attempts`.
+- Fixed `Schedule#run` double-firing on early timer wakeups or skipping minutes after slow `runDue` executions by tracking processed minute epochs.
 
 ## [3.1.0] - 2026-10-03
 
