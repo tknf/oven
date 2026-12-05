@@ -445,6 +445,15 @@ code)` (verifies against the pending secret, only then sets
   key's `client_email`/`private_key` fields — treat `privateKeyPem` like any
   other credential (Worker secret, not checked-in config); it can sign a
   download URL for anything in the bucket.
+- **`storageResponse` hardens HTTP file downloads, not key authorization.**
+  Authorize the caller and validate user-derived keys before calling
+  `storageResponse(c, storage, key, options?)`. It always attaches
+  `X-Content-Type-Options: nosniff`, defaults `Content-Disposition` to
+  `"attachment"`, sanitizes `filename` (with RFC 5987 `filename*` for non-ASCII
+  names), downgrades active-content MIME types (`image/svg+xml`, `text/html`,
+  `*+xml`, `*+html`, JS) to `"attachment"` even if listed in `inlineTypes`,
+  integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
+  `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
   `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
   returns a transaction-bound queue sharing the same options and ID generator so
