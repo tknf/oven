@@ -7,7 +7,9 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
+import { Hono } from "hono";
 import { FileStorage } from "../../src/node/file_storage.js";
+import { storageResponse } from "../../src/storage/storage_response.js";
 
 /** Reads a `ReadableStream<Uint8Array>` body fully into a UTF-8 string. */
 const readBodyAsText = async (body: ReadableStream): Promise<string> => {
@@ -44,6 +46,9 @@ describe("FileStorage", () => {
 		const object = await storage.get("greetings/hello.txt");
 		expect(object).not.toBeNull();
 		expect(object?.contentType).toBe("text/plain");
+		expect(object?.size).toBe(5);
+		expect(object?.etag).toMatch(/^W\/"[0-9a-f]+-[0-9a-f]+"$/);
+		expect(typeof object?.lastModifiedMs).toBe("number");
 		expect(await readBodyAsText(object?.body as ReadableStream)).toBe("hello");
 	});
 
@@ -161,5 +166,42 @@ describe("FileStorage", () => {
 		expect(object).not.toBeNull();
 		expect(object?.contentType).toBeNull();
 		expect(await readBodyAsText(object?.body as ReadableStream)).toBe("data");
+	});
+
+	test("get returns null for directory keys and integrates cleanly with storageResponse", async () => {
+		await storage.put("nested/doc.txt", new Blob(["0123456789"]), "text/plain");
+		expect(await storage.get("nested")).toBeNull();
+
+		const app = new Hono();
+		app.get("/files/:key{.+}", (c) =>
+			storageResponse(c, storage, c.req.param("key"), {
+				disposition: "inline",
+				filename: "doc.txt",
+			}),
+		);
+
+		const initial = await app.request("/files/nested/doc.txt");
+		expect(initial.status).toBe(200);
+		const weakEtag = initial.headers.get("ETag") ?? "";
+		expect(weakEtag).toMatch(/^W\/"/);
+		expect(await initial.text()).toBe("0123456789");
+
+		const notMod = await app.request("/files/nested/doc.txt", {
+			headers: { "If-None-Match": weakEtag },
+		});
+		expect(notMod.status).toBe(304);
+
+		// Weak ETag fails strong If-Range comparison and falls back to 200.
+		const weakIfRange = await app.request("/files/nested/doc.txt", {
+			headers: { Range: "bytes=0-3", "If-Range": weakEtag },
+		});
+		expect(weakIfRange.status).toBe(200);
+		expect(await weakIfRange.text()).toBe("0123456789");
+
+		const partial = await app.request("/files/nested/doc.txt", {
+			headers: { Range: "bytes=2-5" },
+		});
+		expect(partial.status).toBe(206);
+		expect(await partial.text()).toBe("2345");
 	});
 });

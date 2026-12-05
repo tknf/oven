@@ -11,6 +11,12 @@
 export type StorageObject = {
 	body: ReadableStream;
 	contentType: string | null;
+	/** Byte length of the object when known by the backend. */
+	size?: number;
+	/** Entity tag returned by the backend (quoted or unquoted, strong or weak). */
+	etag?: string;
+	/** Last-modified timestamp in epoch milliseconds when known by the backend. */
+	lastModifiedMs?: number;
 };
 
 export abstract class Storage {

@@ -15,6 +15,8 @@ import type { Job } from "./job.js";
  * `InlineJobQueue` only validates it and ignores the delay itself, since it's for
  * development).
  */
+const MAX_UNIQUE_KEY_LENGTH = 255;
+
 export type EnqueueOptions = {
 	/**
 	 * Number of seconds to delay execution. Only non-negative integers are allowed.
@@ -32,11 +34,20 @@ export type EnqueueOptions = {
 	 * validates it and ignores the value.
 	 */
 	priority?: number;
+
+	/**
+	 * Optional deduplication key (non-empty trimmed string, at most 255 characters).
+	 * Interpreted by the DB-backed queue adapters (`{SQLite,Pg,MySql}DatabaseJobQueue`)
+	 * to ignore duplicate enqueues while a pending job with the same `uniqueKey` still
+	 * holds the row; other adapters validate it at enqueue time.
+	 */
+	uniqueKey?: string;
 };
 
 /**
  * Runtime validation for `EnqueueOptions`. Throws if `delaySeconds` is not a
- * non-negative integer, or if `priority` is not an integer.
+ * non-negative integer, if `priority` is not an integer, or if `uniqueKey` is
+ * empty/whitespace-only or longer than 255 characters.
  * Each adapter calls this at the start of `enqueue` so invalid values are never
  * silently ignored or rounded.
  */
@@ -52,6 +63,19 @@ export const assertValidEnqueueOptions = (options: EnqueueOptions | undefined): 
 	if (options?.priority !== undefined) {
 		if (!Number.isInteger(options.priority)) {
 			throw new Error(`priority must be an integer (received: ${options.priority})`);
+		}
+	}
+
+	if (options?.uniqueKey !== undefined) {
+		if (
+			typeof options.uniqueKey !== "string" ||
+			options.uniqueKey.trim().length === 0 ||
+			options.uniqueKey.trim() !== options.uniqueKey
+		) {
+			throw new Error("uniqueKey must be a non-empty trimmed string");
+		}
+		if (options.uniqueKey.length > MAX_UNIQUE_KEY_LENGTH) {
+			throw new Error(`uniqueKey must be at most ${MAX_UNIQUE_KEY_LENGTH} characters`);
 		}
 	}
 };

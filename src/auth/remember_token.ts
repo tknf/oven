@@ -32,6 +32,7 @@ import { constantTimeEqual } from "../support/constant_time.js";
 import { CookieAccessor } from "../support/cookie.js";
 import { warnInsecureCookieInProduction } from "../support/cookie_security_warning.js";
 import type { KeyValueStore } from "../kv/key_value_store.js";
+import { constantTimeStringEqual, deriveCredentialStamp } from "./credential_stamp.js";
 import {
 	hashValidator,
 	randomToken,
@@ -74,7 +75,31 @@ export type RememberTokenOptions = {
 	rotationGraceSeconds?: number;
 };
 
-/** The value stored in the store. Holds only hashes; plaintext `validator` and raw fingerprints are never stored. */
+/** Options accepted by {@link RememberToken.issue}. */
+export type RememberTokenIssueOptions = {
+	/**
+	 * Optional raw credential stamp (for example, a password hash or security
+	 * stamp). Hashed with SHA-256 before storage and preserved across token
+	 * rotations; verified on `consume` when `expectedStamp` is supplied.
+	 */
+	stamp?: string;
+};
+
+/** Options accepted by {@link RememberToken.consume}. */
+export type RememberTokenConsumeOptions = {
+	/**
+	 * Optional callback returning the identity's current credential stamp.
+	 * Verified in constant time against the hashed stamp persisted at `issue`
+	 * time BEFORE rotating the token; missing stored stamps, nullish/empty
+	 * values, or mismatches immediately revoke the token (and grace entry) and
+	 * clear the cookie without rotating.
+	 */
+	expectedStamp?: (
+		identity: string,
+	) => string | null | undefined | Promise<string | null | undefined>;
+};
+
+/** The value stored in the store. Holds only hashes; plaintext `validator`, fingerprints, and stamps are never stored. */
 type StoredToken = {
 	identity: string;
 	validatorHash: string;
@@ -88,6 +113,8 @@ type StoredToken = {
 	epoch?: string;
 	/** SHA-256 digest of the configured `fingerprint(identity)` at issuance. */
 	fingerprintHash?: string;
+	/** SHA-256 digest of the `stamp` supplied at issuance (`Guard#login` / `issue(..., { stamp })`). */
+	stampHash?: string;
 	/** Grace expiry timestamp (Unix milliseconds) for recently rotated entries. */
 	graceUntil?: number;
 };
@@ -97,15 +124,6 @@ const DEFAULT_COOKIE_NAME = "remember_token";
 const DEFAULT_PREFIX = "remember:";
 const DEFAULT_ROTATION_GRACE_SECONDS = 10;
 const EPOCH_BYTE_LENGTH = 16;
-
-const textEncoder = new TextEncoder();
-
-const constantTimeStringEqual = (left: string, right: string): boolean => {
-	const leftBytes = textEncoder.encode(left);
-	const rightBytes = textEncoder.encode(right);
-	if (leftBytes.length !== rightBytes.length) return false;
-	return constantTimeEqual(leftBytes, rightBytes);
-};
 
 /** Validates the raw value read back from the store as a `StoredToken` and returns it. Returns `null` if malformed. */
 const parseStoredToken = (raw: string | null): StoredToken | null => {
@@ -127,6 +145,7 @@ const parseStoredToken = (raw: string | null): StoredToken | null => {
 			const epoch = typeof record.epoch === "string" ? record.epoch : undefined;
 			const fingerprintHash =
 				typeof record.fingerprintHash === "string" ? record.fingerprintHash : undefined;
+			const stampHash = typeof record.stampHash === "string" ? record.stampHash : undefined;
 			const graceUntil = typeof record.graceUntil === "number" ? record.graceUntil : undefined;
 			if ("epoch" in record && record.epoch !== undefined && epoch === undefined) return null;
 			if (
@@ -134,6 +153,9 @@ const parseStoredToken = (raw: string | null): StoredToken | null => {
 				record.fingerprintHash !== undefined &&
 				fingerprintHash === undefined
 			) {
+				return null;
+			}
+			if ("stampHash" in record && record.stampHash !== undefined && stampHash === undefined) {
 				return null;
 			}
 			if ("graceUntil" in record && record.graceUntil !== undefined && graceUntil === undefined) {
@@ -145,6 +167,7 @@ const parseStoredToken = (raw: string | null): StoredToken | null => {
 				expiresAt: parsed.expiresAt,
 				...(epoch !== undefined ? { epoch } : {}),
 				...(fingerprintHash !== undefined ? { fingerprintHash } : {}),
+				...(stampHash !== undefined ? { stampHash } : {}),
 				...(graceUntil !== undefined ? { graceUntil } : {}),
 			};
 		}
@@ -154,15 +177,24 @@ const parseStoredToken = (raw: string | null): StoredToken | null => {
 	}
 };
 
-/** Splits a cookie value `${selector}.${validator}`. Returns `null` if there is no separator. */
+/** Strict Base64URL character class enforced on cookie `selector` values to prevent key-namespace injection. */
+const BASE64URL_SELECTOR_RE = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Splits a cookie value `${selector}.${validator}`. Returns `null` if the separator
+ * is missing, `selector` contains characters outside Base64URL, or `validator` is empty.
+ */
 const splitCookieValue = (value: string): { selector: string; validator: string } | null => {
 	const separatorIndex = value.indexOf(".");
-	if (separatorIndex === -1) return null;
+	if (separatorIndex <= 0) return null;
 
-	return {
-		selector: value.slice(0, separatorIndex),
-		validator: value.slice(separatorIndex + 1),
-	};
+	const selector = value.slice(0, separatorIndex);
+	const validator = value.slice(separatorIndex + 1);
+	if (!BASE64URL_SELECTOR_RE.test(selector) || validator.length === 0) {
+		return null;
+	}
+
+	return { selector, validator };
 };
 
 /**
@@ -209,8 +241,11 @@ export class RememberToken<E extends Env> {
 	private readonly epochKey = async (identity: string): Promise<string> =>
 		`${this.prefix}epoch:${await hashValidator(identity)}`;
 
-	/** Issues a new token for `identity`, saving it to the store and writing it to the cookie. */
-	readonly issue = async (c: Context<E>, identity: string): Promise<void> => {
+	private readonly issueWithStampHash = async (
+		c: Context<E>,
+		identity: string,
+		stampHash?: string,
+	): Promise<void> => {
 		const selector = randomToken(SELECTOR_BYTE_LENGTH);
 		const validator = randomToken(VALIDATOR_BYTE_LENGTH);
 		const validatorHash = await hashValidator(validator);
@@ -232,23 +267,51 @@ export class RememberToken<E extends Env> {
 			expiresAt,
 			...(currentEpoch !== null ? { epoch: currentEpoch } : {}),
 			...(fingerprintHash !== undefined ? { fingerprintHash } : {}),
+			...(stampHash !== undefined ? { stampHash } : {}),
 		};
 		await this.store.set(`${this.prefix}${selector}`, JSON.stringify(stored), this.ttlSeconds);
 		this.cookie.set(c, `${selector}.${validator}`);
 	};
 
+	/** Issues a new token for `identity`, saving it to the store and writing it to the cookie. */
+	readonly issue = async (
+		c: Context<E>,
+		identity: string,
+		options?: RememberTokenIssueOptions,
+	): Promise<void> => {
+		let stampHash: string | undefined;
+		if (options?.stamp !== undefined) {
+			if (typeof options.stamp !== "string" || options.stamp.length === 0) {
+				throw new Error("RememberToken#issue: stamp must be a non-empty string");
+			}
+			stampHash = await deriveCredentialStamp(options.stamp);
+		}
+		const previousCookie = this.cookie.get(c);
+		const previousParts = previousCookie ? splitCookieValue(previousCookie) : null;
+		await this.issueWithStampHash(c, identity, stampHash);
+		if (previousParts) {
+			await this.store.delete(`${this.prefix}${previousParts.selector}`);
+			if (this.rotationGraceSeconds > 0) {
+				await this.store.delete(`${this.prefix}rotated:${previousParts.selector}`);
+			}
+		}
+	};
+
 	/**
 	 * Verifies the cookie's token and, on success, returns `identity`. On
-	 * success, the token is rotated (issuing a fresh token, keeping a short
-	 * `rotationGraceSeconds` window for concurrent requests when enabled, and
-	 * deleting the old `selector` entry).
+	 * success, the token is rotated (issuing a fresh token preserving any
+	 * bound `stampHash`, keeping a short `rotationGraceSeconds` window for
+	 * concurrent requests when enabled, and deleting the old `selector` entry).
 	 *
 	 * On failure (no cookie, malformed format, missing store entry, `validator`
-	 * hash mismatch, revocation via `forgetAll`, `fingerprint` mismatch, or
-	 * expiry), returns `null`, invalidates the store entry, and deletes the
-	 * cookie.
+	 * hash mismatch, revocation via `forgetAll`, `fingerprint` mismatch,
+	 * `expectedStamp` mismatch, or expiry), returns `null`, invalidates the
+	 * store entry (and grace entry), and deletes the cookie.
 	 */
-	readonly consume = async (c: Context<E>): Promise<string | null> => {
+	readonly consume = async (
+		c: Context<E>,
+		options?: RememberTokenConsumeOptions,
+	): Promise<string | null> => {
 		const cookieValue = this.cookie.get(c);
 		if (!cookieValue) return null;
 
@@ -292,6 +355,15 @@ export class RememberToken<E extends Env> {
 			currentEpoch === null ||
 			(stored.epoch !== undefined && constantTimeStringEqual(stored.epoch, currentEpoch));
 
+		if (!hashMatches || !notExpired || !graceValid || !epochValid) {
+			await this.store.delete(key);
+			if (this.rotationGraceSeconds > 0) {
+				await this.store.delete(graceKey);
+			}
+			this.cookie.delete(c);
+			return null;
+		}
+
 		let fingerprintValid = true;
 		if (this.fingerprint) {
 			if (stored.fingerprintHash === undefined) {
@@ -310,7 +382,22 @@ export class RememberToken<E extends Env> {
 			}
 		}
 
-		if (!hashMatches || !notExpired || !graceValid || !epochValid || !fingerprintValid) {
+		let stampValid = true;
+		if (options?.expectedStamp) {
+			if (stored.stampHash === undefined) {
+				stampValid = false;
+			} else {
+				const currentStamp = await options.expectedStamp(stored.identity);
+				if (typeof currentStamp !== "string" || currentStamp.length === 0) {
+					stampValid = false;
+				} else {
+					const expectedStampHash = await deriveCredentialStamp(currentStamp);
+					stampValid = constantTimeStringEqual(stored.stampHash, expectedStampHash);
+				}
+			}
+		}
+
+		if (!fingerprintValid || !stampValid) {
 			await this.store.delete(key);
 			if (this.rotationGraceSeconds > 0) {
 				await this.store.delete(graceKey);
@@ -323,7 +410,7 @@ export class RememberToken<E extends Env> {
 			return stored.identity;
 		}
 
-		await this.issue(c, stored.identity);
+		await this.issueWithStampHash(c, stored.identity, stored.stampHash);
 		if (this.rotationGraceSeconds > 0) {
 			const graceTtl = Math.max(1, Math.ceil(this.rotationGraceSeconds));
 			const graceRecord: StoredToken = {

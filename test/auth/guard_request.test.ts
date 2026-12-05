@@ -273,6 +273,7 @@ describe("Guard mode configuration", () => {
 	const remember = { consume: async () => "alice" };
 
 	test("rejects mixed and incomplete modes at compile time and construction time", () => {
+		const stamp = () => "v1";
 		// @ts-expect-error Request authentication cannot include a session accessor.
 		const withSession: GuardOptions<RequestEnv, "account"> = { ...createOptions(), session };
 		// @ts-expect-error Request authentication cannot include an identity key.
@@ -284,6 +285,13 @@ describe("Guard mode configuration", () => {
 		const withProvider: GuardOptions<RequestEnv, "account"> = { ...createOptions(), provider };
 		// @ts-expect-error Request authentication cannot include remember-me session restoration.
 		const withRemember: GuardOptions<RequestEnv, "account"> = { ...createOptions(), remember };
+		// @ts-expect-error Request authentication cannot include a session credential stamp.
+		const withStamp: GuardOptions<RequestEnv, "account"> = { ...createOptions(), stamp };
+		// @ts-expect-error Request authentication cannot include a session stampKey.
+		const withStampKey: GuardOptions<RequestEnv, "account"> = {
+			...createOptions(),
+			stampKey: "customStamp",
+		};
 		// @ts-expect-error An authentication mode is required.
 		const missingMode: GuardOptions<RequestEnv, "account"> = { onFailure };
 		// @ts-expect-error A session mode must include its provider.
@@ -297,11 +305,29 @@ describe("Guard mode configuration", () => {
 			withIdentity,
 			withProvider,
 			withRemember,
+			withStamp,
+			withStampKey,
 			missingMode,
 			partialSession,
 		]) {
 			expect(() => new Guard("account", options)).toThrow("Guard:");
 		}
+	});
+
+	test("calling Guard#login in request mode throws", async () => {
+		const guard = new Guard<RequestEnv, "account">("account", createOptions());
+		expect(guard.stampKey).toBeUndefined();
+
+		const app = new Hono<RequestEnv>();
+		app.onError((err, c) => c.text(err.message, 500));
+		app.post("/login", async (c) => {
+			await guard.login(c, "alice");
+			return c.text("ok");
+		});
+
+		const res = await app.request("/login", { method: "POST" });
+		expect(res.status).toBe(500);
+		expect(await res.text()).toContain("only available in session mode");
 	});
 
 	test("the callback subject must match the selected context variable", () => {

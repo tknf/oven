@@ -77,7 +77,13 @@ export class R2Storage extends Storage implements MultipartUploader {
 	async get(key: string): Promise<StorageObject | null> {
 		const object = await this.bucket.get(key);
 		if (!object) return null;
-		return { body: object.body, contentType: object.httpMetadata?.contentType ?? null };
+		return {
+			body: object.body,
+			contentType: object.httpMetadata?.contentType ?? null,
+			size: object.size,
+			etag: object.httpEtag,
+			lastModifiedMs: object.uploaded.getTime(),
+		};
 	}
 
 	async delete(key: string): Promise<void> {

@@ -9,9 +9,11 @@
   any session-bound CSRF secret automatically; custom login handlers should
   call `csrf.rotate(c)` after authentication.
 - **`RememberToken` supports per-identity revocation (`forgetAll`) and
-  credential binding (`fingerprint`).** Pair `rotationGraceSeconds` (default
-  10s) for concurrent requests with `forgetAll(identity)` or a hashed
-  `fingerprint` callback when password changes or global logouts must revoke
+  credential binding (`fingerprint` / `stamp`).** Pair `rotationGraceSeconds`
+  (default 10s) for concurrent requests with `forgetAll(identity)`, `fingerprint`,
+  or `issue(c, id, { stamp })` + `consume(c, { expectedStamp })` (which revokes
+  both active and grace-window entries without rotating on mismatch or missing
+  `stampHash`) when password changes or global logouts must invalidate
   outstanding remember cookies.
 - **`CacheControl#use` downgrades shared caching on `Set-Cookie`.** Register
   it outside `SessionAccessor#register` so responses carrying `Set-Cookie`
@@ -27,16 +29,37 @@
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
+- **`OAuthFlow` (`@tknf/oven/auth`) binds OAuth/OIDC `state`, `clientId`, PKCE
+  `code_verifier`, and `nonce` to the `Session` and consumes them single-use
+  before exchanging the authorization code.** Pass `jwks` (`issuer` plus `keys`
+  or `jwksUri`, optional `clockToleranceSeconds` defaulting to `60`) to
+  validate OIDC ID tokens (`iss`, `aud`/`azp`, `exp`, `nbf`, `iat`, `sub`, and
+  `nonce`) via `hono/jwt`'s `verifyWithJwks`, and call `session.regenerate()` +
+  `csrf.rotate(c)` after establishing identity. Prefer a server-side
+  `SessionStorage` over `CookieSessionStorage` (which cannot enforce
+  single-use pending-state consumption across replayed cookies), use distinct
+  `sessionKey` values per provider for concurrent multi-provider tabs, catch
+  both `OAuthFlowError` and `OAuthError` in callbacks so consumed state commits
+  on provider errors, pass matching `{ redirectUri }` to `complete()` if
+  overriding a constructor `redirectUri` in `begin()`, pair `c.req.url`-derived
+  `redirectUri`s with `TrustedHost`, and note cross-site `form_post` callbacks
+  require `SameSite: "None"` + `Secure` on the session cookie and a matching
+  `Csrf` exception.
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
-  `session`/`identityKey`/`provider` with optional `remember`; omit the other mode's
-  properties entirely, even undefined ones. Both modes default to
-  `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
-  an application-owned verifier that checks signature, issuer, audience, expiry,
-  and claim types before returning a subject; a decoded payload alone is not
-  proof. See the auth guide's [request example](https://github.com/tknf/oven/blob/main/docs/auth.md#authenticate-each-request-without-a-session).
-  Null/undefined fails, service errors
-  propagate, and no subject is reused across requests. Authentication does not
-  replace CSRF: an independent session can hold only the CSRF secret.
+  `session`/`identityKey`/`provider` with optional `remember`, `stamp`, and
+  `stampKey`; omit the other mode's properties entirely, even undefined ones. When
+  `stamp` is configured, use `Guard#login` to resolve and bind `remember`
+  before mutating `session` (`identityKey` and SHA-256 `stampKey`), clear any
+  prior remember cookie when `remember: true` is omitted, and rotate the session
+  - CSRF secret together; unstamped or mismatched sessions/remember tokens fail
+    closed and clear the session and remember cookie. Both modes default to
+    `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
+    an application-owned verifier that checks signature, issuer, audience, expiry,
+    and claim types before returning a subject; a decoded payload alone is not
+    proof. See the auth guide's [request example](https://github.com/tknf/oven/blob/main/docs/auth.md#authenticate-each-request-without-a-session).
+    Null/undefined fails, service errors
+    propagate, and no subject is reused across requests. Authentication does not
+    replace CSRF: an independent session can hold only the CSRF secret.
 - **Password reset requires an atomic conditional update.**
   `PasswordReset.updatePassword(user, passwordHash, expectedFingerprint)` returns
   true only if the stored fingerprint still matches and the password changed.
@@ -56,8 +79,18 @@
   read-back remains non-atomic without `with(tx)` because MySQL lacks
   `RETURNING`.
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
-  `CookieSessionStorage`, ...). Weak/short secrets only emit a `console.warn`,
-  never throw — do not rely on the runtime to catch it.
+  `WebhookVerifier`, `CookieSessionStorage`, ...). Weak/short secrets only emit
+  a `console.warn`, never throw — do not rely on the runtime to catch it.
+- **`WebhookVerifier#verify` verifies raw-byte HMACs and preserves Hono `bodyCache`**
+  (capped at `maxBodyBytes` / 1 MiB default; calling `verify(rawRequest)` twice
+  on a consumed non-Hono `Request` throws `TypeError`) and supports combined
+  (`t=...,v1=...`) or separate `timestampHeader` formats across
+  `hex`/`base64`/`base64url` encodings. `replayStore` entries are only recorded
+  after HMAC and timestamp verification pass, always deduplicating on the
+  signed `(timestamp, rawBody)` digest first and additionally on `idHeader` when
+  present (note `idHeader` is unsigned). `KeyValueStore` replay checks are
+  read-then-write (pair with a DB unique constraint if concurrent delivery
+  atomicity is required).
 - **`Model#paginate` is keyset (cursor) pagination**, not offset — options are
   `{ limit, cursor?, direction?, where? }`; there is no `page` number. For an
   arbitrary-column-order, numbered-page listing (e.g. admin), use
@@ -87,6 +120,20 @@
   buffering cannot be undone. `validateUploadedFile` still checks an already
   buffered `File`; use `hono/body-limit` ahead of upload parsing for an overall
   request limit, including header-token requests.
+- **`IdempotencyKeys` inherits `KeyValueStore`'s eventual-consistency and
+  non-atomicity model across isolates.** Synchronous same-isolate duplicates are
+  rejected in memory and lock release/commit writes are fenced by `lockId`, but
+  cross-worker retries or eventually consistent KV reads can still race; use a
+  database `UNIQUE` constraint when strict exactly-once execution is required.
+  Set `scope(c)` on authenticated endpoints, note that the query string is bound
+  into the fingerprint (`422` on query or body mismatch), only `2xx`/`3xx`/`4xx`
+  excluding `401`/`403`/`404`/`408`/`429` are cached (`<200`, `>=500`,
+  `text/event-stream`, and oversized `Content-Length` skip cloning and release the
+  lock), `Set-Cookie`/`Set-Cookie2`/`Clear-Site-Data`/`WWW-Authenticate`/
+  `Connection`-nominated headers are stripped on replay (`Content-Encoding` is
+  preserved), Hono `bodyCache` (`FormData`, `text`, `arrayBuffer`, `json`) and
+  upstream `c.header(...)` are supported cleanly, and payloads must stay within
+  `maxRequestBodyBytes` / `maxResponseBodyBytes` (default 1 MiB).
 - **`widget: "file"` has no `value`** — browsers refuse to pre-populate
   `input[type=file]`'s selection, so `Form#toInput` never sets a key for it
   either; render a previously uploaded file separately if you need to show it.
@@ -136,6 +183,17 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   is and `rateLimiter` is omitted, a one-time `console.warn` fires at
   construction (`/login` still serves every submission — no fail-closed
   default).
+- **`rateLimit` (`@tknf/oven/security`) hashes composite keys with
+  `normalizeRateLimitKey` and uses atomic DB counters when available.** Return
+  an ordered tuple (such as `[trustedIp, normalizedEmail]`) from `keys(c)` to
+  avoid delimiter collisions and length limits (`<= 119` URL-encoded chars), or
+  `null`/`undefined` to skip rate limiting. `rateLimit` does not include
+  `c.req.path` implicitly — pass a distinct `prefix` or include `c.req.path`
+  when sharing one `RateLimiter` across routes, and place body-reading `keys`
+  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`
+  and `{SQLite,Pg,MySql}DatabaseKeyValueStore` implement
+  `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
+  `FileKeyValueStore` fall back to non-atomic `get` -> `set`.
 - **Use `RateLimiter.isLimited` for failure-only verification flows** — probe
   before verification, call `consume` only after a failed verification, and do
   not reset or consume after success. The probe accepts `windowSeconds` for API
@@ -451,14 +509,41 @@ code)` (verifies against the pending secret, only then sets
   key's `client_email`/`private_key` fields — treat `privateKeyPem` like any
   other credential (Worker secret, not checked-in config); it can sign a
   download URL for anything in the bucket.
+- **`storageResponse` hardens HTTP file downloads, not key authorization.**
+  Authorize the caller and validate user-derived keys before calling
+  `storageResponse(c, storage, key, options?)`. It always attaches
+  `X-Content-Type-Options: nosniff`, defaults `Content-Disposition` to
+  `"attachment"`, sanitizes `filename` (with RFC 5987 `filename*` for non-ASCII
+  names), downgrades active-content MIME types (`image/svg+xml`, `text/html`,
+  `*+xml`, `*+html`, JS) to `"attachment"` even if listed in `inlineTypes`,
+  integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
+  `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
-  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobWorker`
-  increments `attempts` when claiming a row, aborts poison rows that already
-  reached `maxAttempts`, fences completion `DELETE`/failure `UPDATE` statements
-  against `lockedAt` + `attempts`, and catches `runOnce()` infrastructure errors
-  in `run()` via `onWorkerError` + exponential backoff (`maxErrorBackoffMs`).
-  `Schedule#run` tracks processed minute epochs so early timer wakeups do not
-  double-fire and slow `runDue` runs catch up without skipping a minute.
+  `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
+  returns a transaction-bound queue sharing the same options and ID generator so
+  domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`
+  requires a `uniqueKey` column + composite `UNIQUE(name, unique_key)` index
+  (`{sqlite,pg,mysql}JobsTable` now include this — apps upgrading those
+  factory tables must run a migration; custom tables without `uniqueKey` fail
+  only when `uniqueKey` is passed). `uniqueKey` must be a trimmed non-empty
+  string (<= 255 chars), is scoped per `Job#name`, and on MySQL is subject to
+  column collation case-/accent-folding unless using a binary collation.
+  Duplicate enqueues no-op while an active row exists; workers delete rows on
+  completion and set `uniqueKey = null` on permanent failure/abort. Optional
+  `Job#schema` (`StandardSchemaV1`) validates payloads at enqueue time
+  (`DB`/`Cloudflare`/`Test` queues — `InlineJobQueue` validates once inside
+  `JobRegistry`) and before `perform` (`JobRegistry`); keep transforms
+  JSON-round-trip idempotent. DB workers dead-letter only candidate payload
+  validation failures (`JobPayloadValidationError` from the claimed row's own
+  `schema`), routing `perform()` errors (including failed child enqueues) to
+  retry backoff.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` increments `attempts` when claiming a row,
+  aborts poison rows that already reached `maxAttempts`, fences completion
+  `DELETE`/failure `UPDATE` statements against `lockedAt` + `attempts`, and
+  catches `runOnce()` infrastructure errors in `run()` via `onWorkerError` +
+  exponential backoff (`maxErrorBackoffMs`). `Schedule#run` tracks processed
+  minute epochs so early timer wakeups do not double-fire and slow `runDue` runs
+  catch up without skipping a minute.
 - **DB-backed `KeyValueStore`/`SessionStorage` tables never GC themselves** —
   expiry is checked lazily on `get` only. Sweep them with
   `{SQLite,Pg,MySql}PruneExpiredRecordsJob`, invoked directly

@@ -23,8 +23,9 @@ rather than folded into a single "auth module":
   `verifyPassword` (PBKDF2-HMAC-SHA256 via Web Crypto), `ApiToken`
   (long-lived, non-rotating tokens for API clients), `RememberToken`
   (rotating "remember me" cookies), `EmailVerification`/`PasswordReset`/
-  `PasswordlessLogin` (signed, expiring one-time links), and `OAuthClient` (a
-  thin OAuth2 code exchange helper).
+  `PasswordlessLogin` (signed, expiring one-time links), `OAuthClient` (low-level
+  OAuth 2.0 client), and `OAuthFlow` (session-bound OAuth 2.0 / OIDC flow
+  orchestrator with PKCE, `state`/`nonce` management, and ID token verification).
 - **TOTP two-factor codes** — `totp.ts`'s `generateTotpSecret`/
   `buildOtpauthUrl`/`generateTotpCode`/`verifyTotpCode` implement RFC 6238
   (Time-Based One-Time Password) on Web Crypto alone, no dependency. Admin
@@ -163,8 +164,8 @@ Do not put authentication subjects in an application-wide cache.
 
 Choose exactly one option shape:
 
-- Session: `session`, `identityKey`, `provider`, and optional `remember`.
-- Request: `authenticate`, with none of the four session-mode properties.
+- Session: `session`, `identityKey`, `provider`, and optional `remember`, `stamp`, `stampKey`.
+- Request: `authenticate`, with none of the session-mode properties.
 
 Both require `onFailure` and support the same `require`/`register`/`use`, `except`,
 and `cacheControl` behavior. Types reject incomplete modes and mixing configured
@@ -288,6 +289,54 @@ export const accountsRoutes = new Hono<AppEnv>()
     return c.redirect("/login");
   });
 ```
+
+### Revoke sessions and remember tokens on credential changes
+
+Configure `stamp` on a session-mode `Guard` to bind both session logins and
+remember cookies to a credential stamp (such as `account.passwordHash` combined
+with a per-account revocation counter or `totpEnabledAt`), and establish
+logins with `guard.login`:
+
+```ts
+const accountGuard = new Guard<AppEnv, "account">("account", {
+  session: sessionAccessor.use,
+  identityKey: "accountId",
+  provider: (identity) => accounts.get(identity),
+  stamp: (account) => `${account.passwordHash}:${account.sessionVersion}`,
+  remember: rememberToken,
+  onFailure: (c) => c.redirect("/login", 303),
+});
+
+app.post("/login", async (c) => {
+  const account = await authenticateAccount(c);
+  if (!account) return c.redirect("/login?error=invalid", 303);
+  // Sets identityKey + SHA-256 hashed stampKey, regenerates session + CSRF secret,
+  // and optionally issues a stamp-bound RememberToken cookie.
+  await accountGuard.login(c, account.id, { subject: account, remember: true });
+  return c.redirect("/dashboard", 303);
+});
+
+app.post("/password", accountGuard.require, async (c) => {
+  const account = accountGuard.use(c);
+  await updateAccountPassword(account.id, newHash); // also bumps passwordHash / sessionVersion
+  // Other devices' active sessions and remember cookies now fail stamp verification.
+  // Call login() again here if the current browser should stay signed in:
+  await accountGuard.login(c, account.id, { remember: true });
+  return c.redirect("/dashboard", 303);
+});
+```
+
+Both `Guard` and `RememberToken` hash the raw stamp with SHA-256 before writing
+it to the session or key-value store and compare digests in constant time on
+every request. On mismatch (or when an existing session or remember token carries
+no stamp at all), `Guard` fails closed, unsets `identityKey` and `stampKey`,
+regenerates the session ID and CSRF secret, clears any remember cookie, and
+delegates to `onFailure`. `Guard#login` validates options and completes any
+`remember.issue` or `remember.forget` update before mutating the session; when
+called without `remember: true`, it clears any pre-existing remember cookie and
+KV selector so an account switch never leaves an earlier user's remember token
+active. `RememberToken#issue` and `RememberToken#consume` also accept `{ stamp }`
+and `{ expectedStamp }` directly when used standalone.
 
 ### Reset passwords atomically
 
@@ -446,6 +495,71 @@ export const apiRoutes = new Hono<AppEnv>().use(
 );
 ```
 
+**Running OAuth 2.0 / OIDC login flows with `OAuthFlow`:**
+
+```ts
+import { Hono } from "hono";
+import { OAuthClient, OAuthError, OAuthFlow, OAuthFlowError } from "@tknf/oven/auth";
+import type { AppEnv } from "../../env.js";
+import { csrf } from "../../lib/security.js";
+import { sessionAccessor } from "../../lib/session.js";
+
+const googleClient = new OAuthClient({
+  authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+  tokenEndpoint: "https://oauth2.googleapis.com/token",
+  clientId: env.GOOGLE_CLIENT_ID,
+  clientSecret: env.GOOGLE_CLIENT_SECRET,
+  timeoutMs: 10_000,
+});
+
+const googleFlow = new OAuthFlow<AppEnv>({
+  client: googleClient,
+  session: sessionAccessor.use,
+  redirectUri: "https://example.com/auth/google/callback",
+  scopes: ["openid", "email", "profile"],
+  jwks: {
+    issuer: "https://accounts.google.com",
+    jwksUri: "https://www.googleapis.com/oauth2/v3/certs",
+    allowedAlgorithms: ["RS256"],
+    clockToleranceSeconds: 60,
+    timeoutMs: 10_000,
+  },
+});
+
+export const oauthRoutes = new Hono<AppEnv>()
+  .get("/auth/google", (c) => googleFlow.begin(c))
+  .get("/auth/google/callback", async (c) => {
+    try {
+      const { idTokenClaims } = await googleFlow.complete(c);
+      const user = await upsertOAuthAccount(idTokenClaims?.sub ?? "");
+      const session = sessionAccessor.use(c);
+      session.set("accountId", user.id);
+      session.regenerate();
+      csrf.rotate(c);
+      return c.redirect("/dashboard", 303);
+    } catch (error) {
+      // Catch both so SessionAccessor commits the consumed single-use OAuth state
+      // cleanly even on provider errors (such as error=access_denied).
+      if (error instanceof OAuthFlowError) {
+        return c.text(`OAuth sign-in failed (${error.code})`, 400);
+      }
+      if (error instanceof OAuthError) {
+        return c.text(`OAuth provider error (${error.error})`, 400);
+      }
+      throw error;
+    }
+  });
+```
+
+`begin(c)` stores random `state`, the bound `clientId`, PKCE `code_verifier` (`pkce: true` by default),
+OIDC `nonce` (`nonce: true` by default), and expiration in the session before
+redirecting with `Cache-Control: no-store`. `complete(c)` checks `state` in
+constant time, consumes the session record single-use before verifying `clientId`,
+`redirectUri`, and exchanging the code, validates OIDC ID tokens (`iss`, `aud`,
+`azp`, `exp`, `nbf`, `iat` with `clockToleranceSeconds` leeway defaulting to `60`,
+required `sub`, and `nonce`) via `hono/jwt`'s `verifyWithJwks` when `jwks` is
+configured, and returns `{ tokens, idTokenClaims, nonce }`.
+
 **Decoding an OAuth ID token — and verifying it when the trust chain
 requires it.** `OAuthClient.exchangeCode` returns `OAuthTokens.idToken` as
 a raw JWT string. `decodeIdToken` (a function exported from
@@ -553,6 +667,12 @@ login second step) instead of wiring the primitives above by hand.
   subjects from `authenticate`; return nullish values for invalid credentials
   and propagate service errors. Authentication does not remove the need for
   CSRF protection on browser writes; a separate CSRF session is supported.
+- **`Guard#stamp` fails closed on unstamped or mismatched sessions and remember tokens.**
+  When `stamp` is configured, establish sessions via `guard.login(c, identity, options?)`
+  (with `remember: true` to issue a stamp-bound `RememberToken` cookie) rather
+  than setting `identityKey` directly; legacy/manual sessions without `stampKey`,
+  legacy remember tokens without a persisted `stampHash`, or remember adapters
+  that ignore `expectedStamp` are rejected and cleared immediately.
 - **In session mode, `identityKey` must be set with `session.set`, never `session.flash`.**
   `Guard` reads it with a plain `session.get`, and a flashed value is
   consumed (and disappears) on the very first read — this manifests as
@@ -593,6 +713,25 @@ login second step) instead of wiring the primitives above by hand.
   hides whether the resource exists at all, matching oven's error-handling
   policy. Override `denyStatus` to `403` in a subclass only when revealing
   existence is acceptable.
+- **`OAuthFlow` requires a browser-accessible session cookie across the
+  redirect and callback.** Standard redirect callbacks work with
+  `SameSite: "Lax"`, whereas cross-site `response_mode=form_post` callbacks
+  require a `SameSite: "None"` + `Secure` session cookie (plus a matching
+  `Csrf` exception if CSRF middleware runs on the callback). Back sessions
+  with a server-side `SessionStorage` rather than `CookieSessionStorage`: a
+  client holding an older encrypted cookie can otherwise replay pending OAuth
+  `state` before `ttlSeconds` expires. Configure a distinct `sessionKey` per
+  provider when users can initiate multiple concurrent logins in separate tabs,
+  catch both `OAuthFlowError` and `OAuthError` in callback handlers so
+  `SessionAccessor` persists single-use state deletion even when the provider
+  returns `error=...`, pass the matching `{ redirectUri }` option to
+  `complete()` if you override a constructor `redirectUri` inside `begin()`,
+  pair dynamic `redirectUri` resolvers built from `c.req.url` with
+  `TrustedHost`, and configure `jwks` (with `clockToleranceSeconds`, default
+  `60`) whenever trusting OIDC ID token claims — without `jwks`,
+  `OAuthFlow#complete` exchanges the code and returns `tokens` without
+  validating `idToken`. Always call `session.regenerate()` + `csrf.rotate(c)`
+  after establishing identity.
 - **`decodeIdToken` never checks the signature.** It's only
   safe to trust the payload it returns when the ID token was obtained
   directly from the provider's token endpoint over TLS — verify with
