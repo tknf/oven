@@ -529,6 +529,9 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 			commitLagMs: 0,
 		});
 		await broadcaster.publish("room:1", { data: "before-sub" });
+		const [beforeRow] = await ctx.db.select({ id: schema.broadcasts.id }).from(schema.broadcasts);
+		if (!beforeRow) throw new Error("expected before-sub row to be inserted");
+		const beforeSubId = String(beforeRow.id);
 
 		const originalQuery = ctx.connection.query.bind(ctx.connection);
 		let replayIntercepted = false;
@@ -568,7 +571,7 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 		let unsub: (() => void) | undefined;
 		try {
 			unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
-			const replayPromise = broadcaster.replay("room:1", "1");
+			const replayPromise = broadcaster.replay("room:1", beforeSubId);
 
 			await replayRead;
 			await broadcaster.publish("room:1", { data: "concurrent-live" });
