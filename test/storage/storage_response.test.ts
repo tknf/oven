@@ -635,9 +635,9 @@ describe("storageResponse", () => {
 
 			const cancelSpy = vi.fn(async () => {});
 			const badChunkStorage = new StubStorage(() => ({
-				body: new ReadableStream({
+				body: new ReadableStream<unknown>({
 					pull(controller) {
-						controller.enqueue("not-bytes" as unknown as Uint8Array);
+						controller.enqueue("not-bytes");
 					},
 					cancel: cancelSpy,
 				}),
