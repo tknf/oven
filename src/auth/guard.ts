@@ -61,6 +61,32 @@ import type { Context, Env, MiddlewareHandler, Next } from "hono";
 import { ContextAccessor } from "../routing/context_accessor.js";
 import { rotateCsrfSecretIfPresent } from "../security/csrf_secret.js";
 import type { Session } from "../session/session.js";
+import {
+	constantTimeStringEqual,
+	defaultStampKey,
+	deriveCredentialStamp,
+} from "./credential_stamp.js";
+
+/** Options accepted by {@link Guard.login}. */
+export type GuardLoginOptions<TSubject = unknown> = {
+	/** Already-resolved subject for computing `stamp(subject, c)` without re-calling `provider`. */
+	subject?: TSubject;
+	/** When `true`, also issues a remember-me cookie bound to the same credential stamp via `remember.issue`. */
+	remember?: boolean;
+};
+
+type GuardRemember<E extends Env> = {
+	consume: (
+		c: Context<E>,
+		options?: {
+			expectedStamp?: (
+				identity: string,
+			) => string | null | undefined | Promise<string | null | undefined>;
+		},
+	) => Promise<string | null>;
+	issue?: (c: Context<E>, identity: string, options?: { stamp?: string }) => Promise<void>;
+	forget?: (c: Context<E>) => Promise<void>;
+};
 
 type GuardSessionOptions<E extends Env, K extends keyof E["Variables"] & string> = {
 	/** Session accessor. Intended to be passed `SessionAccessor`'s `use` as-is. */
@@ -95,7 +121,17 @@ type GuardSessionOptions<E extends Env, K extends keyof E["Variables"] & string>
 	 * resolution. Intended to be passed `RememberToken#consume` as-is (accepted
 	 * as a structural type, so there is no direct dependency).
 	 */
-	remember?: { consume: (c: Context<E>) => Promise<string | null> };
+	remember?: GuardRemember<E>;
+	/**
+	 * Derives a credential stamp (for example, a password hash, TOTP marker, or
+	 * per-user security version string) from the resolved subject. When set,
+	 * `Guard#login` persists its SHA-256 hash in the session (under `stampKey`)
+	 * and `Guard#require` re-verifies it on every request, revoking stale
+	 * sessions and remember tokens immediately on mismatch.
+	 */
+	stamp?: (subject: E["Variables"][K], c: Context<E>) => string | Promise<string>;
+	/** Session key holding the hashed credential stamp. Defaults to `__oven_stamp__:<identityKey>`. */
+	stampKey?: string;
 	authenticate?: never;
 };
 
@@ -113,6 +149,8 @@ type GuardRequestOptions<E extends Env, K extends keyof E["Variables"] & string>
 	identityKey?: never;
 	provider?: never;
 	remember?: never;
+	stamp?: never;
+	stampKey?: never;
 };
 
 /** Exactly one authentication mode: session/provider or request authentication. */
@@ -146,32 +184,114 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 	K
 > {
 	private readonly options: GuardOptions<E, K>;
+	/** Session key used to store the SHA-256 credential stamp digest when `stamp` is configured. */
+	readonly stampKey: string | undefined;
 
 	constructor(key: K, options: GuardOptions<E, K>) {
 		super(key);
 		if ("authenticate" in options) {
 			if (
 				typeof options.authenticate !== "function" ||
-				["session", "identityKey", "provider", "remember"].some((name) => name in options)
+				["session", "identityKey", "provider", "remember", "stamp", "stampKey"].some(
+					(name) => name in options,
+				)
 			) {
 				throw new TypeError(
-					"Guard: authenticate must be a function and cannot be combined with session, identityKey, provider, or remember",
+					"Guard: authenticate must be a function and cannot be combined with session, identityKey, provider, remember, stamp, or stampKey",
 				);
 			}
-		} else if (
-			typeof options.session !== "function" ||
-			typeof options.identityKey !== "string" ||
-			typeof options.provider !== "function"
-		) {
-			throw new TypeError(
-				"Guard: provide authenticate or all of session, identityKey, and provider",
-			);
+			this.stampKey = undefined;
+		} else {
+			if (
+				typeof options.session !== "function" ||
+				typeof options.identityKey !== "string" ||
+				typeof options.provider !== "function"
+			) {
+				throw new TypeError(
+					"Guard: provide authenticate or all of session, identityKey, and provider",
+				);
+			}
+			if (
+				"stamp" in options &&
+				options.stamp !== undefined &&
+				typeof options.stamp !== "function"
+			) {
+				throw new TypeError("Guard: stamp must be a function");
+			}
+			if ("stampKey" in options && options.stampKey !== undefined) {
+				if (
+					typeof options.stampKey !== "string" ||
+					options.stampKey.length === 0 ||
+					options.stampKey === options.identityKey
+				) {
+					throw new TypeError(
+						"Guard: stampKey must be a non-empty string distinct from identityKey",
+					);
+				}
+			}
+			this.stampKey =
+				options.stamp !== undefined
+					? (options.stampKey ?? defaultStampKey(options.identityKey))
+					: undefined;
 		}
 		if (typeof options.onFailure !== "function") {
 			throw new TypeError("Guard: onFailure must be a function");
 		}
 		this.options = options;
 	}
+
+	/**
+	 * Establishes an authenticated session for `identity`, regenerating the
+	 * session ID, rotating any session-bound CSRF secret, storing the SHA-256
+	 * credential stamp digest when `stamp` is configured, and optionally issuing
+	 * a remember-me cookie bound to the same stamp (`options.remember: true`).
+	 */
+	readonly login = async (
+		c: Context<E>,
+		identity: string,
+		loginOptions?: GuardLoginOptions<E["Variables"][K]>,
+	): Promise<void> => {
+		if (this.options.authenticate !== undefined) {
+			throw new Error("Guard#login is only available in session mode");
+		}
+
+		const { session: useSession, identityKey, provider, remember, stamp } = this.options;
+		if (loginOptions?.remember === true && !remember?.issue) {
+			throw new Error("Guard#login: remember: true requires a remember adapter with issue()");
+		}
+
+		const session = useSession(c);
+		let rawStamp: string | undefined;
+		let stampHash: string | undefined;
+
+		if (stamp !== undefined) {
+			const subject =
+				loginOptions?.subject !== undefined ? loginOptions.subject : await provider(identity, c);
+			if (subject === null || subject === undefined) {
+				throw new Error("Guard#login: unable to resolve subject for credential stamp");
+			}
+			rawStamp = await stamp(subject, c);
+			if (typeof rawStamp !== "string" || rawStamp.length === 0) {
+				throw new Error("Guard: stamp must return a non-empty string");
+			}
+			stampHash = await deriveCredentialStamp(rawStamp);
+		}
+
+		if (loginOptions?.remember === true && remember?.issue) {
+			await remember.issue(c, identity, rawStamp !== undefined ? { stamp: rawStamp } : undefined);
+		} else if (remember?.forget) {
+			await remember.forget(c);
+		}
+
+		session.set(identityKey, identity);
+		if (stampHash !== undefined && this.stampKey !== undefined) {
+			session.set(this.stampKey, stampHash);
+		} else if (this.stampKey !== undefined) {
+			session.unset(this.stampKey);
+		}
+		session.regenerate();
+		rotateCsrfSecretIfPresent(session);
+	};
 
 	/**
 	 * The same instance as the base class's `register` (the base class field is
@@ -192,6 +312,82 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 		let subject: E["Variables"][K] | null | undefined;
 		if (options.authenticate !== undefined) {
 			subject = await options.authenticate(c);
+		} else if (options.stamp !== undefined) {
+			const { session: useSession, identityKey, provider, remember, stamp } = options;
+			const stampKey = this.stampKey;
+			const session = useSession(c);
+			const identity = session.get(identityKey);
+
+			const clearRevokedSession = async (targetSession: Session): Promise<void> => {
+				targetSession.unset(identityKey);
+				if (stampKey !== undefined) targetSession.unset(stampKey);
+				targetSession.regenerate();
+				rotateCsrfSecretIfPresent(targetSession);
+				await remember?.forget?.(c);
+			};
+
+			if (typeof identity === "string") {
+				subject = await provider(identity, c);
+				if (subject === null || subject === undefined) {
+					await clearRevokedSession(session);
+					return onFailure(c);
+				}
+
+				const storedStamp = stampKey !== undefined ? session.get(stampKey) : undefined;
+				const rawExpected = await stamp(subject, c);
+				const stampMatches =
+					typeof storedStamp === "string" &&
+					typeof rawExpected === "string" &&
+					rawExpected.length > 0 &&
+					constantTimeStringEqual(storedStamp, await deriveCredentialStamp(rawExpected));
+				if (!stampMatches) {
+					await clearRevokedSession(session);
+					return onFailure(c);
+				}
+			} else if (remember) {
+				let stampCheckedByRemember = false;
+				let expectedIdentity: string | undefined;
+				let rememberedSubject: E["Variables"][K] | null | undefined;
+				let rememberedStampHash: string | undefined;
+
+				const rememberedIdentity = await remember.consume(c, {
+					expectedStamp: async (candidateIdentity) => {
+						stampCheckedByRemember = true;
+						expectedIdentity = candidateIdentity;
+						rememberedSubject = undefined;
+						rememberedStampHash = undefined;
+						const candidate = await provider(candidateIdentity, c);
+						if (candidate === null || candidate === undefined) return null;
+						const rawStamp = await stamp(candidate, c);
+						if (typeof rawStamp !== "string" || rawStamp.length === 0) return null;
+						rememberedSubject = candidate;
+						rememberedStampHash = await deriveCredentialStamp(rawStamp);
+						return rawStamp;
+					},
+				});
+
+				if (
+					typeof rememberedIdentity === "string" &&
+					stampCheckedByRemember &&
+					rememberedIdentity === expectedIdentity &&
+					rememberedSubject !== null &&
+					rememberedSubject !== undefined &&
+					rememberedStampHash !== undefined
+				) {
+					session.set(identityKey, rememberedIdentity);
+					if (stampKey !== undefined) session.set(stampKey, rememberedStampHash);
+					session.regenerate();
+					rotateCsrfSecretIfPresent(session);
+					subject = rememberedSubject;
+				} else {
+					if (typeof rememberedIdentity === "string") {
+						await remember.forget?.(c);
+					}
+					return onFailure(c);
+				}
+			} else {
+				return onFailure(c);
+			}
 		} else {
 			const { session: useSession, identityKey, provider, remember } = options;
 			const session = useSession(c);
