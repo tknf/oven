@@ -6,6 +6,7 @@
  * test-only).
  */
 import type { Job } from "../jobs/job.js";
+import { validateJobPayload } from "../jobs/job.js";
 import type { EnqueueOptions } from "../jobs/job_queue.js";
 import { assertValidEnqueueOptions, JobQueue } from "../jobs/job_queue.js";
 
@@ -26,8 +27,9 @@ export class TestJobQueue extends JobQueue {
 		options?: EnqueueOptions,
 	): Promise<void> {
 		assertValidEnqueueOptions(options);
+		const validated = await validateJobPayload(job, payload);
 
-		this.enqueued.push({ name: job.name, payload, options });
+		this.enqueued.push({ name: job.name, payload: validated, options });
 	}
 
 	/**

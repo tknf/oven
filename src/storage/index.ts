@@ -9,3 +9,4 @@ export * from "./presigner.js";
 export * from "./s3_storage.js";
 export * from "./s3_url_signer.js";
 export * from "./storage.js";
+export * from "./storage_response.js";
