@@ -15,11 +15,13 @@ concern and is wired in individually:
 - **`SecureHeaders`** — a thin preset over `hono/secure-headers` (no header
   logic of its own), strengthening only `xFrameOptions` to `"DENY"`. It does
   not set a `Content-Security-Policy` — see the Gotchas note below.
-- **`RateLimiter`** — fixed-window rate limiting backed by a
-  `KeyValueStore` (`@tknf/oven/kv`), suitable for coarse-grained use cases
-  like login-attempt throttling. Its `isLimited` probe reads the current
-  state without changing it. Not an IP allow/deny list either — it throttles
-  by whatever `key` you pass, not by network address.
+- **`RateLimiter` & `rateLimit`** — fixed-window rate limiting backed by a
+  `KeyValueStore` (`@tknf/oven/kv`), plus the `rateLimit` Hono middleware and
+  `normalizeRateLimitKey` helper for bounded, collision-resistant composite
+  keys. `InMemoryKeyValueStore` and the Drizzle database KV stores
+  (`{SQLite,Pg,MySql}DatabaseKeyValueStore`) implement
+  `AtomicFixedWindowCounter` for atomic increments; `RateLimiter#isLimited`
+  probes without mutating state for failure-only verification flows.
 - **`TrustedHost`** — fail-closed `Host` header validation against an allow
   list, guarding against Host header spoofing behind misconfigured
   proxies. This is **not** an IP allow/deny list — see below.
@@ -157,6 +159,54 @@ const csrf = new Csrf<AppEnv>({
   exceptions: [{ origin: "https://provider.example", path: "/auth/callback" }],
 });
 ```
+
+**Rate-limiting requests with `rateLimit` middleware and composite keys:**
+
+```ts
+import { rateLimit, RateLimiter, normalizeRateLimitKey } from "@tknf/oven/security";
+import { SQLiteDatabaseKeyValueStore, sqliteKeyValueTable } from "@tknf/oven/kv";
+
+const kvEntries = sqliteKeyValueTable();
+const rateLimiter = new RateLimiter(new SQLiteDatabaseKeyValueStore(db, kvEntries));
+
+export const loginRoutes = new Hono<AppEnv>().post(
+  "/login",
+  rateLimit({
+    limiter: rateLimiter,
+    prefix: "login:ip-email",
+    keys: async (c) => {
+      const body = await c.req.parseBody();
+      const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+      return [c.req.header("CF-Connecting-IP") ?? "unknown", email];
+    },
+    limit: 5,
+    windowSeconds: 300,
+    onLimited: (c, result) =>
+      c.text("Too many attempts", 429, {
+        "Retry-After": String(Math.max(1, result.retryAfterSeconds)),
+      }),
+  }),
+  async (c) => {
+    // ... authenticate user
+    const body = await c.req.parseBody();
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    await rateLimiter.reset(
+      await normalizeRateLimitKey([c.req.header("CF-Connecting-IP") ?? "unknown", email], {
+        prefix: "login:ip-email",
+      }),
+    );
+    return c.redirect("/dashboard", 303);
+  },
+);
+```
+
+`rateLimit` passes `keys(c)` to `normalizeRateLimitKey`, which SHA-256 hashes the
+tuple into `${prefix}:sha256:<digest>` so attacker-controlled inputs cannot forge
+tuple boundaries or exceed KV (512-byte), MySQL (`varchar(255)`), or filesystem
+key limits. Returning `null` or `undefined` from `keys` skips rate limiting for
+that request. When backed by `{SQLite,Pg,MySql}DatabaseKeyValueStore` or
+`InMemoryKeyValueStore`, `RateLimiter#attempt` and `consume` use atomic
+fixed-window increments (`AtomicFixedWindowCounter`).
 
 **Rate-limiting failed login attempts:**
 
@@ -336,15 +386,23 @@ export const ordersRoutes = new Hono()
   authorization**, performed in the `authorize` hook or inside the
   `channels` callback, to prevent Cross-Site WebSocket Hijacking. This is
   outside the scope of this page — see [Realtime](./realtime.md).
-- **`RateLimiter` is not atomic.** It reads then writes against a
-  `KeyValueStore` in two steps, so concurrent requests against the same
-  key can race and let the effective count exceed `limit` — an accepted
-  tradeoff for coarse use cases like login throttling. In a failure-only
-  flow, `isLimited` → verification → `consume` is also non-atomic: an
-  eventually-consistent store can return stale data, and the probe creates a
-  wider race window before the failed verification is counted. If `key` is
-  derived from a client IP, only use the IP attached by a trusted proxy layer,
-  not a client-spoofable header like `X-Forwarded-For` taken at face value.
+- **`RateLimiter` atomicity depends on the injected `KeyValueStore`.**
+  `InMemoryKeyValueStore`, `SQLiteDatabaseKeyValueStore`,
+  `PgDatabaseKeyValueStore`, and `MySqlDatabaseKeyValueStore` implement
+  `AtomicFixedWindowCounter` for atomic fixed-window increments. Stores that
+  only implement basic `get`/`set`/`delete` (such as `CloudflareKVStore`,
+  `UpstashRedisStore`, or `FileKeyValueStore`) fall back to non-atomic two-step
+  updates where concurrent requests against the same key can exceed `limit`. In
+  a failure-only flow, `isLimited` → verification → `consume` is also non-atomic
+  across all stores because of the gap between probing and consuming. If a key
+  uses a client IP, read only the address attached by a trusted proxy layer, not
+  a client-spoofable header such as `X-Forwarded-For` taken at face value.
+- **`rateLimit` does not implicitly scope keys by request path.** Only the
+  values returned by `keys(c)` and the optional `prefix` distinguish buckets;
+  include `c.req.path` (or a dedicated `prefix`) when limiting multiple routes
+  against one `RateLimiter`. When `keys` reads a request body, run `rateLimit`
+  downstream of `hono/body-limit` and `csrf.verify` (after body-size and CSRF
+  checks have passed).
 - **`IdempotencyKeys` is non-atomic on eventually consistent `KeyValueStore`
   backends.** While synchronous same-isolate races are blocked in memory and
   in-flight lock release/completion writes are fenced by `lockId`, `IdempotencyKeys`
@@ -361,10 +419,10 @@ export const ordersRoutes = new Hono()
   and `c.header(...)` are supported cleanly, request bodies above
   `maxRequestBodyBytes` (1 MiB default) return `413`, and back critical financial
   writes with a unique database constraint inside a transaction.
-- **Keep user input from forging another key prefix.** If a `key` you pass
-  to a `KeyValueStore`-backed class (including `RateLimiter`) is derived from
-  user input, build it so the input cannot produce a key in another namespace
-  (e.g. one starting with `login:`).
+- **Keep user input from forging another key prefix.** Prefer
+  `rateLimit` / `normalizeRateLimitKey` when keys include user-supplied strings;
+  raw `RateLimiter` calls preserve short keys verbatim for compatibility and hash
+  empty, `"."`/`".."`, and oversized keys.
 - **`UrlSigner` excludes the origin (scheme/host/port) from what gets
   signed** — only the path and query are covered. This is intentional (a
   reverse proxy's internal hostname often differs from the public one),

@@ -6,9 +6,11 @@
  * `cloudflare_kv_store.ts`, following the same style as `test/workers/cloudflare_kv_store.test.ts`).
  */
 import { env } from "cloudflare:workers";
+import { Hono } from "hono";
 import { describe, expect, test } from "vite-plus/test";
 import { CloudflareKVStore } from "../../src/cloudflare/cloudflare_kv_store.js";
-import { RateLimiter } from "../../src/security/rate_limiter.js";
+import { rateLimit } from "../../src/security/rate_limit.js";
+import { normalizeRateLimitKey, RateLimiter } from "../../src/security/rate_limiter.js";
 
 describe("RateLimiter (real KV)", () => {
 	test("further consumes are rejected once the limit is reached", async () => {
@@ -65,5 +67,39 @@ describe("RateLimiter (real KV)", () => {
 		await limiter.reset(key);
 
 		expect(await limiter.consume(key, 1, 30)).toBe(true);
+	});
+
+	test("rateLimit middleware, normalizeRateLimitKey, and attempt work end-to-end in workerd", async () => {
+		const limiter = new RateLimiter(new CloudflareKVStore(env.KV));
+		const normalized = await normalizeRateLimitKey(["203.0.113.10", "alice@example.com"], {
+			prefix: "wrk-attempt",
+		});
+		const firstAttempt = await limiter.attempt(normalized, 2, 60);
+		expect(firstAttempt.allowed).toBe(true);
+		expect(firstAttempt.limit).toBe(2);
+		expect(firstAttempt.remaining).toBe(1);
+		expect(firstAttempt.count).toBe(1);
+
+		const app = new Hono()
+			.use(
+				rateLimit({
+					limiter,
+					prefix: "wrk-mw",
+					keys: (c) => ["tenant-a", c.req.header("CF-Connecting-IP") ?? "unknown"],
+					limit: 2,
+					windowSeconds: 60,
+				}),
+			)
+			.get("/ping", (c) => c.text("pong"));
+
+		expect(
+			(await app.request("/ping", { headers: { "CF-Connecting-IP": "1.2.3.4" } })).status,
+		).toBe(200);
+		expect(
+			(await app.request("/ping", { headers: { "CF-Connecting-IP": "1.2.3.4" } })).status,
+		).toBe(200);
+		const limited = await app.request("/ping", { headers: { "CF-Connecting-IP": "1.2.3.4" } });
+		expect(limited.status).toBe(429);
+		expect(Number(limited.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
 	});
 });
