@@ -21,6 +21,7 @@
  * (this is a deliberate per-backend difference, see docs/storage-kv.md).
  */
 import { timeoutSignal } from "../support/fetch_timeout.js";
+import { extractHttpStorageMetadata } from "./http_metadata.js";
 import { Storage, type StorageObject } from "./storage.js";
 
 export type GoogleCloudStorageConfig = {
@@ -127,7 +128,11 @@ export class GoogleCloudStorage extends Storage {
 			throw new Error(`Failed to fetch GCS object (${response.status}): ${text}`);
 		}
 
-		return { body: response.body, contentType: response.headers.get("content-type") };
+		return {
+			body: response.body,
+			contentType: response.headers.get("content-type"),
+			...extractHttpStorageMetadata(response.headers),
+		};
 	}
 
 	async delete(key: string): Promise<void> {

@@ -16,6 +16,7 @@
  * adapters interpret it).
  */
 import type { Job } from "../jobs/job.js";
+import { validateJobPayload } from "../jobs/job.js";
 import type { EnqueueOptions } from "../jobs/job_queue.js";
 import { assertValidEnqueueOptions, JobQueue } from "../jobs/job_queue.js";
 
@@ -38,8 +39,9 @@ export class CloudflareJobQueue extends JobQueue {
 		options?: EnqueueOptions,
 	): Promise<void> {
 		assertValidEnqueueOptions(options);
+		const validated = await validateJobPayload(job, payload);
 
-		const message = { name: job.name, payload };
+		const message = { name: job.name, payload: validated };
 		if (options?.delaySeconds === undefined) {
 			await this.queue.send(message);
 		} else {

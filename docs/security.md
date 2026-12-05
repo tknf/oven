@@ -32,9 +32,17 @@ concern and is wired in individually:
   stays valid until it expires, however many times it is used; for password
   reset or login links use `PasswordReset`/`PasswordlessLogin` (see
   [Auth](./auth.md)).
+- **`WebhookVerifier`** — verifies incoming webhook requests using HMAC-SHA256
+  signatures over `<timestamp>.<rawBody>` across rotating `secrets`, checks
+  `toleranceSeconds`, and optionally rejects replays via a `KeyValueStore`.
 - **`MaintenanceMode`** — a `KeyValueStore`-backed toggle that serves a 503
   response to every path except the `allowPaths` prefixes (default `["/up"]`;
   a plain string prefix, so `/up` also matches `/upload`).
+- **`IdempotencyKeys`** — middleware that caches cacheable responses
+  (`2xx`, `3xx`, and `4xx` excluding `401`, `403`, `404`, `408`, and `429`) for
+  mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`) keyed by `(scope, method,
+  path, Idempotency-Key)` and `(queryString, bodyHash)`, returning `422` on
+  query/payload mismatches and `409 Conflict` when a matching request is in flight.
 
 ## Minimal example
 
@@ -249,6 +257,29 @@ export const downloadsRoutes = new Hono<AppEnv>().get("/report", async (c) => {
 });
 ```
 
+**Verifying incoming webhooks with HMAC and replay protection:**
+
+```ts
+import { WebhookVerifier } from "@tknf/oven/security";
+import { InMemoryKeyValueStore } from "@tknf/oven/kv";
+
+const webhookVerifier = new WebhookVerifier({
+  secrets: [env.WEBHOOK_SECRET, env.PREVIOUS_WEBHOOK_SECRET], // rotate secrets without downtime
+  header: "X-Webhook-Signature",
+  toleranceSeconds: 300,
+  replayStore: new InMemoryKeyValueStore(),
+  idHeader: "X-Webhook-Id", // optional delivery ID header for replay keys
+});
+
+export const webhooksRoutes = new Hono().post("/webhooks/provider", async (c) => {
+  const verified = await webhookVerifier.verify(c);
+  if (!verified.ok) return c.text("Invalid webhook", 400);
+  const event = JSON.parse(verified.rawBody);
+  // ... process event
+  return c.body(null, 200);
+});
+```
+
 **Restricting access by client IP.** oven has no IP allow list; use Hono's
 `hono/ip-restriction`. `TrustedHost` validates the `Host` header, not the
 connecting address.
@@ -288,14 +319,47 @@ await maintenanceMode.enable();
 await maintenanceMode.disable();
 ```
 
+**Making mutating API endpoints idempotent with `IdempotencyKeys`:**
+
+```ts
+import { IdempotencyKeys } from "@tknf/oven/security";
+import { InMemoryKeyValueStore } from "@tknf/oven/kv";
+
+const idempotency = new IdempotencyKeys(new InMemoryKeyValueStore(), {
+  ttlSeconds: 86_400, // keep completed responses for 24 hours
+  scope: (c) => currentAccountId(c), // isolate keys per caller/tenant
+});
+
+export const ordersRoutes = new Hono()
+  .use("/orders/*", idempotency.use)
+  .post("/orders", async (c) => {
+    const body = await c.req.json(); // request body remains readable downstream
+    const order = await createOrder(body);
+    return c.json(order, 201);
+  });
+```
+
 ## Gotchas / Security notes
 
-- **`secrets` (for `CookieSessionStorage`, `Encrypter`, `UrlSigner`, and the
+- **`secrets` (for `CookieSessionStorage`, `Encrypter`, `UrlSigner`, `WebhookVerifier`, and the
   `DataToken`-based flows such as `PasswordReset`) must be high-entropy random values
   equivalent to ~32 bytes.** Human-chosen passphrases are vulnerable to
   brute force and are not acceptable substitutes. Weak secrets only log a
   `console.warn` at construction time — they are not rejected at runtime,
   so don't rely on this check catching misconfiguration in CI.
+- **`WebhookVerifier#verify` reads and caches the raw request body** (capped at
+  `maxBodyBytes`, default `1_048_576` / 1 MiB) and populates Hono's `c.req`
+  body cache so downstream handlers can still call `c.req.json()`/`c.req.text()`
+  (calling `verify(rawRequest)` twice on the same consumed `Request` throws a
+  `TypeError`). HMAC-SHA256 is computed directly over raw bytes (`<timestamp>.<rawBody>`),
+  preserving UTF-8 BOMs and binary payloads. Exclude webhook routes from
+  session-based `Csrf` verification if providers post cross-site requests.
+  When `replayStore` is configured, replay entries are written only after HMAC
+  and timestamp checks succeed: it always deduplicates on the HMAC-authenticated
+  `(timestamp, rawBody)` digest first, and additionally deduplicates on `idHeader`
+  when present (`idHeader` itself is not signed in the HMAC). `KeyValueStore`
+  checks remain read-then-write — back critical delivery deduplication with a
+  unique database constraint if concurrent duplicate deliveries require atomic guarantees.
 - **`secure` is not on by default** on any cookie in oven (session cookies,
   remember tokens). Set it explicitly in production; prefer a `__Host-`
   cookie name (`__Host-session`) over HTTPS so sibling subdomains cannot
@@ -339,6 +403,22 @@ await maintenanceMode.disable();
   against one `RateLimiter`. When `keys` reads a request body, run `rateLimit`
   downstream of `hono/body-limit` and `csrf.verify` (after body-size and CSRF
   checks have passed).
+- **`IdempotencyKeys` is non-atomic on eventually consistent `KeyValueStore`
+  backends.** While synchronous same-isolate races are blocked in memory and
+  in-flight lock release/completion writes are fenced by `lockId`, `IdempotencyKeys`
+  still performs `get` then `set` against `KeyValueStore`, so simultaneous retries
+  across workers or stale KV reads can still race. Always configure `scope(c)` on
+  authenticated or multi-tenant routes, note that request query strings are
+  included in the payload fingerprint (so query mismatches return `422`), `Set-Cookie` /
+  `Set-Cookie2` / `Clear-Site-Data` / `WWW-Authenticate` / `Connection`-nominated
+  hop-by-hop headers are stripped on replay (while `Content-Encoding` is preserved
+  with the compressed bytes), transient responses (`<200`, `401`, `403`, `404`,
+  `408`, `429`, `>=500`), `text/event-stream` responses, and responses exceeding
+  `maxResponseBodyBytes` bypass caching without cloning and release the lock,
+  upstream Hono `c.req` `bodyCache` (including deterministic `FormData` hashing)
+  and `c.header(...)` are supported cleanly, request bodies above
+  `maxRequestBodyBytes` (1 MiB default) return `413`, and back critical financial
+  writes with a unique database constraint inside a transaction.
 - **Keep user input from forging another key prefix.** Prefer
   `rateLimit` / `normalizeRateLimitKey` when keys include user-supplied strings;
   raw `RateLimiter` calls preserve short keys verbatim for compatibility and hash

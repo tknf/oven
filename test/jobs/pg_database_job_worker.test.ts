@@ -6,14 +6,17 @@
  * WASM Postgres) plus the `jobs` table from `test/test_support/fixtures/
  * pg_schema.ts` and `pg_migrations`.
  */
+import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { eq } from "drizzle-orm";
+import { bigint, integer, pgTable, text } from "drizzle-orm/pg-core";
 import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
-import { Job } from "../../src/jobs/job.js";
+import { Job, JobPayloadValidationError } from "../../src/jobs/job.js";
 import { JobRegistry } from "../../src/jobs/job_registry.js";
+import { PgDatabaseJobQueue } from "../../src/jobs/pg_database_job_queue.js";
 import { PgDatabaseJobWorker } from "../../src/jobs/pg_database_job_worker.js";
 import * as schema from "../test_support/fixtures/pg_schema.js";
 
@@ -44,6 +47,7 @@ describe("PgDatabaseJobWorker", () => {
 		await ctx.db.insert(schema.jobs).values({
 			id,
 			name: overrides.name,
+			uniqueKey: overrides.uniqueKey ?? null,
 			payload: overrides.payload,
 			runAt: overrides.runAt ?? now,
 			priority: overrides.priority ?? 0,
@@ -453,5 +457,304 @@ describe("PgDatabaseJobWorker", () => {
 		expect(afterFailure?.attempts).toBe(2);
 		expect(afterFailure?.lockedAt).not.toBeNull();
 		expect(afterFailure?.failedAt).toBeNull();
+	});
+
+	test("when a persisted payload fails Job#schema, worker fires onJobError with JobPayloadValidationError, sets failedAt without retrying, and clears uniqueKey", async () => {
+		const validatedSchema: StandardSchemaV1<unknown, GreetJobPayload> = {
+			"~standard": {
+				version: 1,
+				vendor: "oven-test",
+				validate: (value) => {
+					if (
+						typeof value === "object" &&
+						value !== null &&
+						"name" in value &&
+						typeof value.name === "string" &&
+						value.name.trim().length > 0
+					) {
+						return { value: { name: value.name.trim() } };
+					}
+					return { issues: [{ message: "name must be non-empty", path: ["name"] }] };
+				},
+			},
+		};
+		const calls: GreetJobPayload[] = [];
+		class ValidatedGreetJob extends Job<GreetJobPayload> {
+			readonly name = "validated-greet";
+			readonly schema = validatedSchema;
+
+			async perform(payload: GreetJobPayload): Promise<void> {
+				calls.push(payload);
+			}
+		}
+
+		const job = new ValidatedGreetJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+		const onJobError = vi.fn();
+
+		const badId = await insertJob({
+			name: "validated-greet",
+			uniqueKey: "schema-key",
+			payload: JSON.stringify({ name: "   " }),
+		});
+
+		const worker = new PgDatabaseJobWorker(
+			ctx.db,
+			schema.jobs,
+			registry,
+			{ maxAttempts: 5 },
+			{ onJobError },
+		);
+		expect(await worker.runOnce()).toBe(1);
+
+		expect(calls).toEqual([]);
+		expect(onJobError).toHaveBeenCalledTimes(1);
+		expect(onJobError.mock.calls[0]?.[0]).toBe("validated-greet");
+		expect(onJobError.mock.calls[0]?.[1]).toBeInstanceOf(JobPayloadValidationError);
+
+		const failedRow = await retrieveJob(badId);
+		expect(failedRow?.attempts).toBe(1);
+		expect(failedRow?.failedAt).toBe(Date.now());
+		expect(failedRow?.uniqueKey).toBeNull();
+
+		expect(await worker.runOnce()).toBe(0);
+
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs);
+		await queue.enqueue(job, { name: "Taro" }, { uniqueKey: "schema-key" });
+		expect(await worker.runOnce()).toBe(1);
+		expect(calls).toEqual([{ name: "Taro" }]);
+	});
+
+	test("permanently failing a job at maxAttempts clears uniqueKey so the key can be re-enqueued", async () => {
+		class FailingJob extends Job<GreetJobPayload> {
+			readonly name = "fail";
+
+			async perform(): Promise<void> {
+				throw new Error("permanent failure");
+			}
+		}
+
+		const job = new FailingJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+
+		const id = await insertJob({
+			name: "fail",
+			uniqueKey: "fail-key",
+			payload: JSON.stringify({ name: "Taro" }),
+			attempts: 1,
+		});
+
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {
+			maxAttempts: 2,
+		});
+		expect(await worker.runOnce()).toBe(1);
+
+		const failedRow = await retrieveJob(id);
+		expect(failedRow?.attempts).toBe(2);
+		expect(failedRow?.failedAt).toBe(Date.now());
+		expect(failedRow?.uniqueKey).toBeNull();
+
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs);
+		await queue.enqueue(job, { name: "Retried" }, { uniqueKey: "fail-key" });
+		const rows = await ctx.db
+			.select()
+			.from(schema.jobs)
+			.where(eq(schema.jobs.uniqueKey, "fail-key"));
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.payload).toBe(JSON.stringify({ name: "Retried" }));
+	});
+
+	test("parent job throwing JobPayloadValidationError when enqueuing a child job retries rather than dead-lettering", async () => {
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs);
+		class ChildJob extends Job<GreetJobPayload> {
+			readonly name = "child";
+			readonly schema: StandardSchemaV1<unknown, GreetJobPayload> = {
+				"~standard": {
+					version: 1,
+					vendor: "oven-test",
+					validate: (value) =>
+						typeof value === "object" &&
+						value !== null &&
+						"name" in value &&
+						typeof value.name === "string" &&
+						value.name.length > 0
+							? { value: { name: value.name } }
+							: { issues: [{ message: "empty", path: ["name"] }] },
+				},
+			};
+			readonly calls: GreetJobPayload[] = [];
+			async perform(payload: GreetJobPayload): Promise<void> {
+				this.calls.push(payload);
+			}
+		}
+
+		const childJob = new ChildJob();
+		let childReady = false;
+		class ParentJob extends Job<GreetJobPayload> {
+			readonly name = "parent";
+			async perform(payload: GreetJobPayload): Promise<void> {
+				await queue.enqueue(childJob, { name: childReady ? payload.name : "" });
+			}
+		}
+
+		const registry = new JobRegistry();
+		const parentJob = new ParentJob();
+		registry.register(parentJob);
+		registry.register(childJob);
+
+		await queue.enqueue(parentJob, { name: "Taro" }, { uniqueKey: "parent-1" });
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {
+			maxAttempts: 3,
+			backoffSeconds: () => 10,
+		});
+
+		expect(await worker.runOnce()).toBe(1);
+		const [pendingRetry] = await ctx.db
+			.select()
+			.from(schema.jobs)
+			.where(eq(schema.jobs.name, "parent"));
+		expect(pendingRetry?.attempts).toBe(1);
+		expect(pendingRetry?.failedAt).toBeNull();
+		expect(pendingRetry?.lockedAt).toBeNull();
+		expect(pendingRetry?.uniqueKey).toBe("parent-1");
+
+		childReady = true;
+		vi.advanceTimersByTime(10_000);
+		expect(await worker.runOnce()).toBe(1);
+		expect(await worker.runOnce()).toBe(1);
+		expect(childJob.calls).toEqual([{ name: "Taro" }]);
+		expect(await ctx.db.select().from(schema.jobs)).toEqual([]);
+	});
+
+	test("uniqueKey deduplicates while in-flight and during retry backoff, and clears on completion, poison abort, and unknown job abort", async () => {
+		const queue = new PgDatabaseJobQueue(ctx.db, schema.jobs);
+		let shouldFail = true;
+		const calls: GreetJobPayload[] = [];
+		class LifecycleJob extends Job<GreetJobPayload> {
+			readonly name = "lifecycle";
+			async perform(payload: GreetJobPayload): Promise<void> {
+				if (payload.name === "in-flight") {
+					await queue.enqueue(this, { name: "dup-during-flight" }, { uniqueKey: "k-life" });
+				}
+				calls.push(payload);
+				if (shouldFail) throw new Error("transient");
+			}
+		}
+
+		const job = new LifecycleJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+		const worker = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, {
+			maxAttempts: 3,
+			backoffSeconds: () => 5,
+		});
+
+		await queue.enqueue(job, { name: "in-flight" }, { uniqueKey: "k-life" });
+		expect(await worker.runOnce()).toBe(1);
+		await queue.enqueue(job, { name: "dup-during-backoff" }, { uniqueKey: "k-life" });
+		let rows = await ctx.db.select().from(schema.jobs);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.payload).toBe(JSON.stringify({ name: "in-flight" }));
+
+		shouldFail = false;
+		vi.advanceTimersByTime(5_000);
+		expect(await worker.runOnce()).toBe(1);
+		expect(calls).toEqual([{ name: "in-flight" }, { name: "in-flight" }]);
+		await queue.enqueue(job, { name: "after-complete" }, { uniqueKey: "k-life" });
+		rows = await ctx.db.select().from(schema.jobs);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.payload).toBe(JSON.stringify({ name: "after-complete" }));
+
+		const unknownId = await insertJob({
+			name: "removed-job",
+			uniqueKey: "k-abort",
+			payload: JSON.stringify({}),
+		});
+		expect(await worker.runOnce()).toBe(2);
+		expect((await retrieveJob(unknownId))?.uniqueKey).toBeNull();
+
+		const poisonId = await insertJob({
+			name: "lifecycle",
+			uniqueKey: "k-poison",
+			payload: JSON.stringify({ name: "poison" }),
+			attempts: 3,
+		});
+		expect(await worker.runOnce()).toBe(1);
+		expect((await retrieveJob(poisonId))?.uniqueKey).toBeNull();
+	});
+
+	test("supports async Job#schema validation and legacy tables without uniqueKey column end-to-end", async () => {
+		const legacyJobs = pgTable("legacy_jobs", {
+			id: text("id").primaryKey(),
+			name: text("name").notNull(),
+			payload: text("payload").notNull(),
+			runAt: bigint("run_at", { mode: "number" }).notNull(),
+			priority: integer("priority").notNull(),
+			attempts: integer("attempts").notNull(),
+			lockedAt: bigint("locked_at", { mode: "number" }),
+			failedAt: bigint("failed_at", { mode: "number" }),
+			lastError: text("last_error"),
+			createdAt: bigint("created_at", { mode: "number" }).notNull(),
+		});
+		await ctx.client.exec(
+			"CREATE TABLE legacy_jobs (id text PRIMARY KEY NOT NULL, name text NOT NULL, payload text NOT NULL, run_at bigint NOT NULL, priority integer NOT NULL, attempts integer NOT NULL, locked_at bigint, failed_at bigint, last_error text, created_at bigint NOT NULL)",
+		);
+
+		const calls: GreetJobPayload[] = [];
+		class AsyncJob extends Job<GreetJobPayload> {
+			readonly name = "async-greet";
+			readonly schema: StandardSchemaV1<unknown, GreetJobPayload> = {
+				"~standard": {
+					version: 1,
+					vendor: "oven-test",
+					validate: async (value) => {
+						await Promise.resolve();
+						if (
+							typeof value === "object" &&
+							value !== null &&
+							"name" in value &&
+							typeof value.name === "string" &&
+							value.name.trim().length > 0
+						) {
+							return { value: { name: value.name.trim().toUpperCase() } };
+						}
+						return { issues: [{ message: "empty", path: ["name"] }] };
+					},
+				},
+			};
+			async perform(payload: GreetJobPayload): Promise<void> {
+				calls.push(payload);
+				if (payload.name === "FAIL") throw new Error("perm");
+			}
+		}
+
+		const job = new AsyncJob();
+		const registry = new JobRegistry();
+		registry.register(job);
+		const queue = new PgDatabaseJobQueue(ctx.db, legacyJobs);
+		const worker = new PgDatabaseJobWorker(ctx.db, legacyJobs, registry, { maxAttempts: 1 });
+
+		await queue.enqueue(job, { name: "  alice  " }, { priority: 5 });
+		await queue.enqueue(job, { name: "  fail  " }, { priority: 10 });
+		await ctx.db.insert(legacyJobs).values({
+			id: "unknown-legacy",
+			name: "missing",
+			payload: "{}",
+			runAt: Date.now(),
+			priority: 0,
+			attempts: 0,
+			lockedAt: null,
+			failedAt: null,
+			lastError: null,
+			createdAt: Date.now(),
+		});
+
+		expect(await worker.runOnce()).toBe(3);
+		expect(calls).toEqual([{ name: "ALICE" }, { name: "FAIL" }]);
+		const remaining = await ctx.db.select().from(legacyJobs);
+		expect(remaining).toHaveLength(2);
+		expect(remaining.every((r) => r.failedAt !== null)).toBe(true);
 	});
 });
