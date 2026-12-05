@@ -359,17 +359,23 @@ code)` (verifies against the pending secret, only then sets
   that since the adapter retries on its own.
 - **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..` or path
   separators) at the application boundary.
-- **The remote adapters below auto-switch `put` to a multi-request upload
-  above 100 MiB, but the protocol and streaming story differ per backend.**
+- **The remote adapters below auto-switch `put` to a multi-request upload,
+  but the threshold, protocol, and streaming story differ per backend.**
   `S3Storage` buffers a `ReadableStream` fully first (SigV4 needs the whole
   body); configure `maxBytes` to reject and cancel a stream as soon as its
   running byte count crosses the cap, before signing or sending. This limits
-  accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above the threshold.
-  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above the threshold to
+  accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above 100 MiB.
+  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above 100 MiB to
   a resumable upload, but a `ReadableStream` always stays on the simple
-  upload regardless of size. `R2Storage` (`@tknf/oven/cloudflare`)
-  multiparts all three body types above the threshold, including a
-  `ReadableStream` (chunked on the fly, no full buffering).
+  upload regardless of size. `R2Storage` (`@tknf/oven/cloudflare`) passes
+  `Blob`/`File`/`ArrayBuffer` directly to `bucket.put` up to 100 MiB and slices
+  into 100 MiB multipart parts above 100 MiB — pass `File`/`Blob` directly
+  rather than calling `.stream()`. Known-length `ReadableStream`s
+  (`Request`/`Response` bodies with `Content-Length`, `FixedLengthStream`) pass
+  straight to `bucket.put` without buffering (up to ~5 GiB single-put limit; use
+  `MultipartUploader` above that); unknown-length streams fall back to O(n)
+  5 MiB chunking (holding at most one full part in memory at a time) and switch
+  to Multipart Upload above 5 MiB (up to ~48.8 GiB across 10,000 parts).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
   (HTTP other than 404, or transport errors) warn without sensitive request
   details, preserving the original upload error. Monitor warnings and configure
