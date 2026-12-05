@@ -71,17 +71,26 @@ await broadcaster.publish("rooms/1", { data: renderedHtml, event: "message" });
 
 **Exposing an SSE endpoint.** `broadcastSse` subscribes to every channel in
 the array you pass, converts each `BroadcastMessage` into an SSE event, and
-unsubscribes from all of them on disconnect (detected via
-`SSEStreamingApi.onAbort`), so there's nothing to clean up manually:
+writes frames sequentially through a bounded per-connection queue (default
+`maxQueueSize: 100`). It unsubscribes from all channels on disconnect (detected
+via `SSEStreamingApi.onAbort`), so there's nothing to clean up manually:
 
 ```ts
 export const notificationsRoutes = new Hono().get("/events", (c) =>
-  broadcastSse(c, broadcaster, ["users/1/notifications"], { keepAliveSeconds: 30 }),
+  broadcastSse(c, broadcaster, ["users/1/notifications"], {
+    keepAliveSeconds: 30,
+    maxQueueSize: 100,
+    onError: (error) => console.error("sse stream error", error),
+  }),
 );
 ```
 
 `keepAliveSeconds`, when set, writes an SSE comment line (`: keep-alive`) on
-that interval so proxies don't close an otherwise-idle connection.
+that interval so proxies don't close an otherwise-idle connection. Invalid
+`event` names containing CR or LF characters are reported to `onError` and
+skipped without closing the stream; if unread buffered frames reach
+`maxQueueSize` (or a stream write throws), `onError` is notified, channel
+subscriptions are removed, and the stream closes.
 
 **Accepting a WebSocket connection with per-channel authorization.**
 `BroadcastWebSocket` is a `WebSocketHandler` that wires `onOpen`/`onClose`/
@@ -148,6 +157,10 @@ export const broadcaster = new PgDatabaseBroadcaster(db, broadcasts);
 The `Broadcaster` contract (`publish`/`subscribe`) is identical across all
 implementations, so switching backends never touches `broadcastSse` or
 `BroadcastWebSocket` call sites — only the constructor in one wiring module.
+On PostgreSQL and MySQL, pass `commitLagMs` (default `5000` ms; `0` to
+disable) to control how long skipped auto-increment ID ranges are re-checked
+so concurrent transactions committing out of order are delivered without
+blocking newer messages or duplicating higher IDs.
 
 **Switching from `InMemoryBroadcaster` to `DurableObjectBroadcaster` on
 Cloudflare Workers.** `DurableObjectBroadcaster` (`@tknf/oven/cloudflare`)
@@ -226,7 +239,15 @@ beyond that, since the adapter already retries on its own.
   would then never reach subscribers registered on other requests.
 - **Set `keepAliveSeconds` below your proxy's idle timeout.** Each open
   `broadcastSse` connection holds one listener registration until the client
-  disconnects.
+  disconnects. Configure `maxQueueSize` (default `100`) and `onError` to bound
+  buffering for slow clients and handle invalid CR/LF `event` names or write
+  failures cleanly.
+- **Database broadcasters guard against stale polls and out-of-order commits.**
+  Each subscribe/unsubscribe cycle advances a polling generation so an in-flight
+  query cannot deliver stale messages or corrupt the new cursor after
+  re-subscribing. PostgreSQL and MySQL also track skipped auto-increment ID
+  ranges for `commitLagMs` (default `5000` ms) to catch late-committing
+  concurrent transactions without duplicating newer IDs.
 - **`ChannelAuthorizer` fails closed.** A channel name that matches no
   registered pattern is never implicitly allowed — `authorize` returns
   `false`. Wildcards (`*`) in a pattern throw at construction time instead

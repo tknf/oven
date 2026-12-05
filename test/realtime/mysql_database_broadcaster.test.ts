@@ -258,4 +258,146 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 			{ timeout: 2000, interval: 20 },
 		);
 	});
+
+	test("delivers late-committing lower-ID rows within commitLagMs once without duplicating higher IDs", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 1000,
+		});
+		const received: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (message) => received.push(message));
+		await sleep(50);
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 10,
+			channel: "room:1",
+			data: "tx-higher",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await vi.waitFor(() => expect(received).toEqual([{ data: "tx-higher", event: undefined }]), {
+			timeout: 2000,
+			interval: 20,
+		});
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 5,
+			channel: "room:1",
+			data: "tx-late-commit",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await vi.waitFor(
+			() => expect(received.map((m) => m.data)).toEqual(["tx-higher", "tx-late-commit"]),
+			{ timeout: 2000, interval: 20 },
+		);
+
+		await sleep(80);
+		expect(received).toHaveLength(2);
+		unsub();
+	});
+
+	test("expires unfulfilled ID gaps after commitLagMs without stalling forward pollLimit delivery", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 80,
+			pollLimit: 2,
+		});
+		const received: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (message) => received.push(message));
+		await sleep(50);
+
+		await ctx.db.insert(schema.broadcasts).values([
+			{ id: 5, channel: "room:1", data: "five", event: null, createdAt: Date.now() },
+			{ id: 6, channel: "room:1", data: "six", event: null, createdAt: Date.now() },
+		]);
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 7,
+			channel: "room:1",
+			data: "seven",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await vi.waitFor(() => expect(received.map((m) => m.data)).toEqual(["five", "six", "seven"]), {
+			timeout: 2000,
+			interval: 20,
+		});
+
+		await sleep(120);
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 3,
+			channel: "room:1",
+			data: "too-late-after-lag",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		await sleep(60);
+		expect(received.map((m) => m.data)).toEqual(["five", "six", "seven"]);
+		unsub();
+	});
+
+	test("ignores stale in-flight polls after unsubscribe and re-subscribe without cursor corruption", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 30,
+		});
+		const unsubFirst = broadcaster.subscribe("room:1", () => {});
+		await sleep(60);
+
+		const originalQuery = ctx.connection.query.bind(ctx.connection);
+		let intercepted = false;
+		let resolveGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		let markInFlight: (() => void) | undefined;
+		const inFlight = new Promise<void>((resolve) => {
+			markInFlight = resolve;
+		});
+
+		const querySpy = vi.spyOn(ctx.connection, "query").mockImplementation((async (
+			...args: Parameters<typeof originalQuery>
+		) => {
+			const [queryArg] = args;
+			const sqlText = (typeof queryArg === "string" ? queryArg : queryArg.sql).toLowerCase();
+			const result = await originalQuery(...args);
+			const [rows] = result;
+			if (!intercepted && sqlText.includes("where") && Array.isArray(rows) && rows.length > 0) {
+				intercepted = true;
+				markInFlight?.();
+				await gate;
+			}
+			return result;
+		}) as typeof ctx.connection.query);
+
+		let unsubSecond: (() => void) | undefined;
+		try {
+			await broadcaster.publish("room:1", { data: "stale-before-unsub" });
+			await inFlight;
+
+			unsubFirst();
+			await broadcaster.publish("room:1", { data: "between-subs" });
+
+			const receivedSecond: BroadcastMessage[] = [];
+			unsubSecond = broadcaster.subscribe("room:1", (message) => receivedSecond.push(message));
+			await sleep(60);
+
+			resolveGate?.();
+			await sleep(80);
+			expect(receivedSecond).toEqual([]);
+
+			await broadcaster.publish("room:1", { data: "after-resub" });
+			await vi.waitFor(
+				() => expect(receivedSecond).toEqual([{ data: "after-resub", event: undefined }]),
+				{ timeout: 2000, interval: 20 },
+			);
+		} finally {
+			resolveGate?.();
+			unsubSecond?.();
+			querySpy.mockRestore();
+		}
+	});
 });

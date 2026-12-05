@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed `{SQLite,Pg,MySql}DatabaseJobWorker#run` terminating on transient `runOnce()` errors by adding `DatabaseJobWorkerHooks.onWorkerError` and exponential error backoff capped at `maxErrorBackoffMs` (default `30_000`).
 - Fixed `{SQLite,Pg,MySql}DatabaseJobWorker#runOnce` to increment `attempts` at claim time, abort poison rows that already reached `maxAttempts` after crashes without invoking `perform()`, and fence completion `DELETE` / failure `UPDATE` writes by `lockedAt` and `attempts`.
 - Fixed `Schedule#run` double-firing on early timer wakeups or skipping minutes after slow `runDue` executions by tracking processed minute epochs.
+- Fixed `{SQLite,Pg,MySql}DatabaseBroadcaster` polling lifecycle so in-flight queries from an unsubscribed generation cannot mutate cursor state, deliver messages after re-subscribing, or start duplicate poll timers.
+- Fixed `PgDatabaseBroadcaster` and `MySqlDatabaseBroadcaster` missing concurrent transactions committed out of auto-increment `id` order by tracking skipped ID intervals for `DatabaseBroadcasterOptions.commitLagMs` (default `5000`, `0` to disable).
+- Fixed `broadcastSse` unhandled stream write rejections, CR/LF `event` crashes, and unbounded buffering by writing sequentially through a bounded queue (`BroadcastSseOptions.maxQueueSize`, default `100`) and reporting validation, overflow, or write errors to `BroadcastSseOptions.onError`.
 
 ## [3.1.0] - 2026-10-03
 

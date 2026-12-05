@@ -379,6 +379,16 @@ code)` (verifies against the pending secret, only then sets
 - **`BroadcastWebSocket` needs an Origin check + connection authorization** in
   the `authorize` hook / `channels` callback (prevents Cross-Site WebSocket
   Hijacking).
+- **Database broadcasters guard against stale polls and out-of-order commits.**
+  `{SQLite,Pg,MySql}DatabaseBroadcaster` tag each subscribe/unsubscribe cycle
+  with a polling generation so an in-flight query cannot leak across
+  re-subscriptions, and PostgreSQL/MySQL track skipped auto-increment ID ranges
+  for `commitLagMs` (default `5000`, `0` to disable) to deliver late-committing
+  transactions without duplicating higher IDs.
+- **`broadcastSse` bounds per-connection buffering (`maxQueueSize`, default `100`)
+  and skips invalid CR/LF `event` names.** Both conditions (plus stream write
+  failures) report via `options.onError`; queue overflow and write failures tear
+  down subscriptions and close the stream.
 - **`DurableObjectBroadcaster` reconnects automatically with exponential
   backoff** (`reconnectInitialDelayMs`/`reconnectMaxDelayMs`, `reconnect: false`
   to opt out) — still at-most-once: a `publish` while the socket is down (or
