@@ -163,8 +163,8 @@ Do not put authentication subjects in an application-wide cache.
 
 Choose exactly one option shape:
 
-- Session: `session`, `identityKey`, `provider`, and optional `remember`.
-- Request: `authenticate`, with none of the four session-mode properties.
+- Session: `session`, `identityKey`, `provider`, and optional `remember`, `stamp`, `stampKey`.
+- Request: `authenticate`, with none of the session-mode properties.
 
 Both require `onFailure` and support the same `require`/`register`/`use`, `except`,
 and `cacheControl` behavior. Types reject incomplete modes and mixing configured
@@ -288,6 +288,50 @@ export const accountsRoutes = new Hono<AppEnv>()
     return c.redirect("/login");
   });
 ```
+
+### Revoke sessions and remember tokens on credential changes
+
+Configure `stamp` on a session-mode `Guard` to bind both session logins and
+remember cookies to a credential stamp (such as `account.passwordHash` combined
+with a per-account revocation counter or `totpEnabledAt`), and establish
+logins with `guard.login`:
+
+```ts
+const accountGuard = new Guard<AppEnv, "account">("account", {
+  session: sessionAccessor.use,
+  identityKey: "accountId",
+  provider: (identity) => accounts.get(identity),
+  stamp: (account) => `${account.passwordHash}:${account.sessionVersion}`,
+  remember: rememberToken,
+  onFailure: (c) => c.redirect("/login", 303),
+});
+
+app.post("/login", async (c) => {
+  const account = await authenticateAccount(c);
+  if (!account) return c.redirect("/login?error=invalid", 303);
+  // Sets identityKey + SHA-256 hashed stampKey, regenerates session + CSRF secret,
+  // and optionally issues a stamp-bound RememberToken cookie.
+  await accountGuard.login(c, account.id, { subject: account, remember: true });
+  return c.redirect("/dashboard", 303);
+});
+
+app.post("/password", accountGuard.require, async (c) => {
+  const account = accountGuard.use(c);
+  await updateAccountPassword(account.id, newHash); // also bumps passwordHash / sessionVersion
+  // Other devices' active sessions and remember cookies now fail stamp verification.
+  // Call login() again here if the current browser should stay signed in:
+  await accountGuard.login(c, account.id, { remember: true });
+  return c.redirect("/dashboard", 303);
+});
+```
+
+Both `Guard` and `RememberToken` hash the raw stamp with SHA-256 before writing
+it to the session or key-value store and compare digests in constant time on
+every request. On mismatch (or when an existing session or remember token carries
+no stamp at all), `Guard` fails closed, unsets `identityKey` and `stampKey`,
+regenerates the session ID and CSRF secret, clears any remember cookie, and
+delegates to `onFailure`. `RememberToken#issue` and `RememberToken#consume` also
+accept `{ stamp }` and `{ expectedStamp }` directly when used standalone.
 
 ### Reset passwords atomically
 
@@ -553,6 +597,12 @@ login second step) instead of wiring the primitives above by hand.
   subjects from `authenticate`; return nullish values for invalid credentials
   and propagate service errors. Authentication does not remove the need for
   CSRF protection on browser writes; a separate CSRF session is supported.
+- **`Guard#stamp` fails closed on unstamped or mismatched sessions and remember tokens.**
+  When `stamp` is configured, establish sessions via `guard.login(c, identity, options?)`
+  (with `remember: true` to issue a stamp-bound `RememberToken` cookie) rather
+  than setting `identityKey` directly; legacy/manual sessions without `stampKey`,
+  legacy remember tokens without a persisted `stampHash`, or remember adapters
+  that ignore `expectedStamp` are rejected and cleared immediately.
 - **In session mode, `identityKey` must be set with `session.set`, never `session.flash`.**
   `Guard` reads it with a plain `session.get`, and a flashed value is
   consumed (and disappears) on the very first read — this manifests as

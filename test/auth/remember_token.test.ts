@@ -259,4 +259,81 @@ describe("RememberToken", () => {
 		expect(await replayRes.text()).toBe("");
 		expect(replayRes.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
 	});
+
+	test("issue({ stamp }) stores only a SHA-256 stampHash, preserves it across rotation, and fails closed on mismatch or missing stamp", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+			const store = new InMemoryKeyValueStore();
+			const rememberToken = new RememberToken<AppEnv>({ store, rotationGraceSeconds: 10 });
+			let currentStamp: string | null = "raw-secret-v1";
+
+			const app = new Hono<AppEnv>();
+			app.onError((err, c) => c.text(err.message, 500));
+			app.get("/issue-stamped", async (c) => {
+				await rememberToken.issue(c, "user_1", { stamp: c.req.query("stamp") ?? "raw-secret-v1" });
+				return c.text("issued");
+			});
+			app.get("/issue-legacy", async (c) => {
+				await rememberToken.issue(c, "user_1");
+				return c.text("issued");
+			});
+			app.get("/consume-stamped", async (c) => {
+				const identity = await rememberToken.consume(c, { expectedStamp: () => currentStamp });
+				return c.text(identity ?? "");
+			});
+
+			// Rejects empty stamp at issue time.
+			const badIssue = await app.request("/issue-stamped?stamp=");
+			expect(badIssue.status).toBe(500);
+
+			// Stamped token succeeds and never stores raw stamp plaintext.
+			const stampedRes = await app.request("/issue-stamped");
+			const cookie1 = toCookieHeader(stampedRes.headers.get("Set-Cookie") ?? "");
+			const [, val1] = cookie1.split("=");
+			const [sel1] = val1.split(".");
+			const stored1 = await store.get(`remember:${sel1}`);
+			expect(stored1).toContain('"stampHash":');
+			expect(stored1).not.toContain("raw-secret-v1");
+
+			// Rotation preserves stampHash on both the new selector and grace entry.
+			const rotateRes = await app.request("/consume-stamped", { headers: { Cookie: cookie1 } });
+			expect(await rotateRes.text()).toBe("user_1");
+			const cookie2 = toCookieHeader(rotateRes.headers.get("Set-Cookie") ?? "");
+			const [, val2] = cookie2.split("=");
+			const [sel2] = val2.split(".");
+			expect(await store.get(`remember:${sel2}`)).toContain('"stampHash":');
+
+			// Concurrent grace-window replay still succeeds while stamp matches.
+			vi.advanceTimersByTime(1_000);
+			const graceOk = await app.request("/consume-stamped", { headers: { Cookie: cookie1 } });
+			expect(await graceOk.text()).toBe("user_1");
+
+			// Changing stamp revokes grace entry immediately and clears cookie without rotating.
+			currentStamp = "raw-secret-v2";
+			const graceRevoked = await app.request("/consume-stamped", { headers: { Cookie: cookie1 } });
+			expect(await graceRevoked.text()).toBe("");
+			expect(graceRevoked.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+			expect(await store.get(`remember:rotated:${sel1}`)).toBeNull();
+
+			// Rotated selector also fails when stamp changed or expectedStamp returns null.
+			const rotatedRevoked = await app.request("/consume-stamped", {
+				headers: { Cookie: cookie2 },
+			});
+			expect(await rotatedRevoked.text()).toBe("");
+			expect(rotatedRevoked.headers.get("Set-Cookie") ?? "").toContain("Max-Age=0");
+			expect(await store.get(`remember:${sel2}`)).toBeNull();
+
+			// Unstamped/legacy token fails closed when expectedStamp is supplied.
+			currentStamp = "raw-secret-v1";
+			const legacyRes = await app.request("/issue-legacy");
+			const legacyCookie = toCookieHeader(legacyRes.headers.get("Set-Cookie") ?? "");
+			const legacyConsume = await app.request("/consume-stamped", {
+				headers: { Cookie: legacyCookie },
+			});
+			expect(await legacyConsume.text()).toBe("");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

@@ -9,9 +9,11 @@
   any session-bound CSRF secret automatically; custom login handlers should
   call `csrf.rotate(c)` after authentication.
 - **`RememberToken` supports per-identity revocation (`forgetAll`) and
-  credential binding (`fingerprint`).** Pair `rotationGraceSeconds` (default
-  10s) for concurrent requests with `forgetAll(identity)` or a hashed
-  `fingerprint` callback when password changes or global logouts must revoke
+  credential binding (`fingerprint` / `stamp`).** Pair `rotationGraceSeconds`
+  (default 10s) for concurrent requests with `forgetAll(identity)`, `fingerprint`,
+  or `issue(c, id, { stamp })` + `consume(c, { expectedStamp })` (which revokes
+  both active and grace-window entries without rotating on mismatch or missing
+  `stampHash`) when password changes or global logouts must invalidate
   outstanding remember cookies.
 - **`CacheControl#use` downgrades shared caching on `Set-Cookie`.** Register
   it outside `SessionAccessor#register` so responses carrying `Set-Cookie`
@@ -28,9 +30,12 @@
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
-  `session`/`identityKey`/`provider` with optional `remember`; omit the other mode's
-  properties entirely, even undefined ones. Both modes default to
-  `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
+  `session`/`identityKey`/`provider` with optional `remember`, `stamp`, and
+  `stampKey`; omit the other mode's properties entirely, even undefined ones. When
+  `stamp` is configured, use `Guard#login` to write `identityKey` and SHA-256
+  `stampKey` together (pass `{ remember: true }` to bind a remember cookie);
+  unstamped or mismatched sessions/remember tokens fail closed and clear the
+  session and remember cookie. Both modes default to `Cache-Control: no-store`. `authenticate` reads the external assertion and calls
   an application-owned verifier that checks signature, issuer, audience, expiry,
   and claim types before returning a subject; a decoded payload alone is not
   proof. See the auth guide's [request example](https://github.com/tknf/oven/blob/main/docs/auth.md#authenticate-each-request-without-a-session).

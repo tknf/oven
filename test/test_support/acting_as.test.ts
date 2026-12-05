@@ -55,4 +55,68 @@ describe("actingAs", () => {
 		expect(res.status).toBe(303);
 		expect(res.headers.get("Location")).toBe("/login");
 	});
+
+	test("stamp and stampKey authenticate a Guard configured with stamp and fail closed on mismatch/omission", async () => {
+		const buildStampedApp = (storage: InMemorySessionStorage, stampKey?: string) => {
+			const sessionAccessor = new SessionAccessor<AppEnv, "session">("session", storage);
+			const guard = new Guard<AppEnv, "account">("account", {
+				session: sessionAccessor.use,
+				identityKey: "accountId",
+				stampKey,
+				provider: (identity) => (identity === "acc_1" ? { id: "acc_1", name: "Alice" } : null),
+				stamp: () => "expected-stamp-v1",
+				onFailure: (c) => c.redirect("/login", 303),
+			});
+			const app = new Hono<AppEnv>();
+			app.use(sessionAccessor.register);
+			app.get("/protected", guard.require, (c) => c.text(guard.use(c).name));
+			return app;
+		};
+
+		const storage = new InMemorySessionStorage();
+		const defaultApp = buildStampedApp(storage);
+
+		const valid = await actingAs(storage, {
+			identityKey: "accountId",
+			identity: "acc_1",
+			stamp: "expected-stamp-v1",
+		});
+		const validRes = await defaultApp.request("/protected", {
+			headers: { Cookie: valid.cookie },
+		});
+		expect(validRes.status).toBe(200);
+		expect(await validRes.text()).toBe("Alice");
+
+		const wrong = await actingAs(storage, {
+			identityKey: "accountId",
+			identity: "acc_1",
+			stamp: "wrong-stamp",
+		});
+		expect(
+			(await defaultApp.request("/protected", { headers: { Cookie: wrong.cookie } })).status,
+		).toBe(303);
+
+		const unstamped = await actingAs(storage, {
+			identityKey: "accountId",
+			identity: "acc_1",
+		});
+		expect(
+			(await defaultApp.request("/protected", { headers: { Cookie: unstamped.cookie } })).status,
+		).toBe(303);
+
+		const customApp = buildStampedApp(storage, "customStampKey");
+		const customStamped = await actingAs(storage, {
+			identityKey: "accountId",
+			identity: "acc_1",
+			stamp: "expected-stamp-v1",
+			stampKey: "customStampKey",
+		});
+		expect(
+			(await customApp.request("/protected", { headers: { Cookie: customStamped.cookie } })).status,
+		).toBe(200);
+
+		await expect(
+			actingAs(storage, { identityKey: "accountId", identity: "acc_1", stamp: "" }),
+		).rejects.toThrow(/non-empty string/);
+	});
 });

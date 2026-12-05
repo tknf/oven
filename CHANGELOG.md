@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `Csrf#rotate(c)` (`@tknf/oven/security`) to regenerate the session-bound CSRF secret on login or privilege changes.
 - Added `RememberToken#forgetAll(identity)`, `RememberTokenOptions#fingerprint`, and `RememberTokenOptions#rotationGraceSeconds` (`@tknf/oven/auth`) for per-identity revocation and race-safe token rotation.
 - Added optional `waitUntil` / `onDeliveryError` request options to `PasswordReset#request` and `PasswordlessLogin#request` (`@tknf/oven/auth`) for uniform-timing background delivery.
+- Added credential-stamp revocation across `Guard` sessions and `RememberToken` (`Guard#stamp`, `Guard#stampKey`, `Guard#login`, `RememberToken#issue(..., { stamp })`, `RememberToken#consume(..., { expectedStamp })`, plus `stamp`/`stampKey` on `actingAs`) (`@tknf/oven/auth`, `@tknf/oven/test`).
 
 ### Changed
 

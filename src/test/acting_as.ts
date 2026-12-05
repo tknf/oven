@@ -8,6 +8,7 @@
  * extracts the part of a `Set-Cookie` value up to the first `;`), while also
  * covering the session assembly itself.
  */
+import { defaultStampKey, deriveCredentialStamp } from "../auth/credential_stamp.js";
 import type { SessionStorage } from "../session/session_storage.js";
 
 export type ActingAsOptions = {
@@ -15,6 +16,10 @@ export type ActingAsOptions = {
 	identityKey: string;
 	/** Identifier to set on the session. */
 	identity: string;
+	/** Optional raw credential stamp when hitting a `Guard` configured with `stamp`. */
+	stamp?: string;
+	/** Custom session stamp key matching `Guard`'s `stampKey` (defaults to `__oven_stamp__:<identityKey>`). */
+	stampKey?: string;
 };
 
 /**
@@ -31,6 +36,13 @@ export const actingAs = async (
 ): Promise<{ cookie: string }> => {
 	const session = await storage.get(null);
 	session.set(options.identityKey, options.identity);
+	if (options.stamp !== undefined) {
+		if (options.stamp.length === 0) {
+			throw new Error("actingAs: stamp must be a non-empty string");
+		}
+		const stampKey = options.stampKey ?? defaultStampKey(options.identityKey);
+		session.set(stampKey, await deriveCredentialStamp(options.stamp));
+	}
 	const setCookie = await storage.commit(session);
 
 	const [pair] = setCookie.split(";");

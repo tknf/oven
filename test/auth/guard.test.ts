@@ -9,7 +9,7 @@
  */
 import type { Env } from "hono";
 import { Hono } from "hono";
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, test, vi } from "vite-plus/test";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
 import { Csrf } from "../../src/security/csrf.js";
 import { Guard } from "../../src/auth/guard.js";
@@ -505,6 +505,430 @@ describe("Guard", () => {
 
 			expect(res.status).toBe(200);
 			expect(await res.text()).toBe("login page");
+		});
+	});
+
+	describe("credential stamp revocation and login", () => {
+		type StampedAccount = { id: string; name: string; stamp: string };
+		type StampedEnv = Env & { Variables: { session: Session; account: StampedAccount } };
+
+		const buildStampedApp = (options?: {
+			asyncStamp?: boolean;
+			stampKey?: string;
+			rotationGraceSeconds?: number;
+			rememberOverride?: {
+				consume: () => Promise<string | null>;
+				issue?: () => Promise<void>;
+				forget?: () => Promise<void>;
+			};
+		}) => {
+			const storage = new InMemorySessionStorage();
+			const sessionAccessor = new SessionAccessor<StampedEnv, "session">("session", storage);
+			const store = new InMemoryKeyValueStore();
+			const rememberToken = new RememberToken<StampedEnv>({
+				store,
+				rotationGraceSeconds: options?.rotationGraceSeconds,
+			});
+			const csrf = new Csrf<StampedEnv>({ session: sessionAccessor.use });
+			const accounts = new Map<string, StampedAccount>([
+				["acc_1", { id: "acc_1", name: "Alice", stamp: "secret-stamp-v1" }],
+			]);
+			let providerCalls = 0;
+
+			const guard = new Guard<StampedEnv, "account">("account", {
+				session: sessionAccessor.use,
+				identityKey: "accountId",
+				stampKey: options?.stampKey,
+				provider: (identity) => {
+					providerCalls += 1;
+					return accounts.get(identity);
+				},
+				stamp: (account) => (options?.asyncStamp ? Promise.resolve(account.stamp) : account.stamp),
+				remember: options?.rememberOverride ?? rememberToken,
+				onFailure: (c) => c.redirect("/login", 303),
+			});
+
+			const app = new Hono<StampedEnv>();
+			app.use(sessionAccessor.register);
+			app.use(csrf.verify);
+			app.get("/csrf-token", (c) => c.text(csrf.csrfToken(c)));
+			app.post("/login", async (c) => {
+				const remember = c.req.query("remember") === "1";
+				await guard.login(c, "acc_1", {
+					subject: accounts.get("acc_1"),
+					remember,
+				});
+				return c.text(csrf.csrfToken(c));
+			});
+			app.post("/change-password", async (c) => {
+				const account = accounts.get("acc_1");
+				if (account) account.stamp = "secret-stamp-v2";
+				if (c.req.query("stay") === "1") {
+					await guard.login(c, "acc_1", { remember: true });
+				}
+				return c.text("updated");
+			});
+			app.post("/manual-session", (c) => {
+				sessionAccessor.use(c).set("accountId", "acc_1");
+				return c.text("manual");
+			});
+			app.get("/protected", guard.require, (c) => c.text(guard.use(c).name));
+			app.post("/protected-action", guard.require, (c) => c.text("ok"));
+
+			return {
+				app,
+				storage,
+				store,
+				rememberToken,
+				guard,
+				accounts,
+				getProviderCalls: () => providerCalls,
+				resetProviderCalls: () => {
+					providerCalls = 0;
+				},
+			};
+		};
+
+		const extractCookies = (res: Response): Record<string, string> => {
+			const result: Record<string, string> = {};
+			for (const header of res.headers.getSetCookie()) {
+				const pair = toCookieHeader(header);
+				const eqIndex = pair.indexOf("=");
+				if (eqIndex !== -1) {
+					result[pair.slice(0, eqIndex)] = pair.slice(eqIndex + 1);
+				}
+			}
+			return result;
+		};
+
+		test.each([false, true])(
+			"Guard#login stores hashed stamp (never plaintext), rotates session and CSRF, and passes requests (async=%s)",
+			async (asyncStamp) => {
+				const { app, store, guard } = buildStampedApp({ asyncStamp });
+
+				const preCsrfRes = await app.request("/csrf-token");
+				const preCsrfToken = await preCsrfRes.text();
+				const preCookies = extractCookies(preCsrfRes);
+
+				const loginRes = await app.request("/login?remember=1", {
+					method: "POST",
+					headers: {
+						Cookie: `session=${preCookies.session}`,
+						"X-CSRF-Token": preCsrfToken,
+					},
+				});
+				expect(loginRes.status).toBe(200);
+				const postCsrfToken = await loginRes.text();
+				expect(postCsrfToken).not.toBe(preCsrfToken);
+
+				const cookies = extractCookies(loginRes);
+				expect(cookies.session).toBeTruthy();
+				expect(cookies.session).not.toBe(preCookies.session);
+				expect(cookies.remember_token).toBeTruthy();
+
+				const [selector] = (cookies.remember_token ?? "").split(".");
+				const storedRemember = await store.get(`remember:${selector}`);
+				expect(storedRemember).not.toBeNull();
+				expect(storedRemember).toContain('"stampHash":');
+				expect(storedRemember).not.toContain("secret-stamp-v1");
+
+				expect(guard.stampKey).toBe("__oven_stamp__:accountId");
+
+				const protectedRes = await app.request("/protected", {
+					headers: { Cookie: `session=${cookies.session}` },
+				});
+				expect(protectedRes.status).toBe(200);
+				expect(await protectedRes.text()).toBe("Alice");
+			},
+		);
+
+		test("changing credentials immediately invalidates active session, rotates session/CSRF, and clears remember cookie", async () => {
+			const { app, storage, accounts } = buildStampedApp();
+
+			const csrfRes = await app.request("/csrf-token");
+			const preCsrf = await csrfRes.text();
+			const preCookie = extractCookies(csrfRes);
+
+			const loginRes = await app.request("/login?remember=1", {
+				method: "POST",
+				headers: { Cookie: `session=${preCookie.session}`, "X-CSRF-Token": preCsrf },
+			});
+			const postCsrf = await loginRes.text();
+			const cookies = extractCookies(loginRes);
+
+			const sessionBefore = await storage.get(`session=${cookies.session}`);
+			expect(sessionBefore.get("accountId")).toBe("acc_1");
+			expect(typeof sessionBefore.get("__oven_stamp__:accountId")).toBe("string");
+			expect(sessionBefore.get("__oven_stamp__:accountId")).not.toBe("secret-stamp-v1");
+
+			const account = accounts.get("acc_1");
+			if (account) account.stamp = "secret-stamp-v2";
+
+			const staleRes = await app.request("/protected", {
+				headers: {
+					Cookie: `session=${cookies.session}; remember_token=${cookies.remember_token}`,
+				},
+			});
+			expect(staleRes.status).toBe(303);
+			expect(staleRes.headers.get("Location")).toBe("/login");
+
+			const setCookies = staleRes.headers.getSetCookie();
+			expect(
+				setCookies.some((c) => c.startsWith("remember_token=") && c.includes("Max-Age=0")),
+			).toBe(true);
+			const nextCookies = extractCookies(staleRes);
+			expect(nextCookies.session).toBeTruthy();
+			expect(nextCookies.session).not.toBe(cookies.session);
+
+			const sessionAfter = await storage.get(`session=${nextCookies.session}`);
+			expect(sessionAfter.get("accountId")).toBeUndefined();
+			expect(sessionAfter.get("__oven_stamp__:accountId")).toBeUndefined();
+
+			// Old CSRF token bound to the revoked session cannot replay.
+			const csrfReplay = await app.request("/protected-action", {
+				method: "POST",
+				headers: { Cookie: `session=${nextCookies.session}`, "X-CSRF-Token": postCsrf },
+			});
+			expect(csrfReplay.status).toBe(403);
+		});
+
+		test("fail-closed: manually constructed session without a credential stamp is rejected and cleared", async () => {
+			const { app } = buildStampedApp();
+			const csrfRes = await app.request("/csrf-token");
+			const csrfToken = await csrfRes.text();
+			const csrfCookies = extractCookies(csrfRes);
+
+			const manualRes = await app.request("/manual-session", {
+				method: "POST",
+				headers: { Cookie: `session=${csrfCookies.session}`, "X-CSRF-Token": csrfToken },
+			});
+			const sessionCookies = extractCookies(manualRes);
+
+			const protectedRes = await app.request("/protected", {
+				headers: { Cookie: `session=${sessionCookies.session}` },
+			});
+			expect(protectedRes.status).toBe(303);
+		});
+
+		test("remember token re-establishes stamped session once via provider, rotates stampHash, and revokes on credential change including grace window", async () => {
+			vi.useFakeTimers();
+			try {
+				vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+				const { app, store, accounts, getProviderCalls, resetProviderCalls } = buildStampedApp({
+					rotationGraceSeconds: 10,
+				});
+
+				const csrfRes = await app.request("/csrf-token");
+				const csrfToken = await csrfRes.text();
+				const csrfCookies = extractCookies(csrfRes);
+
+				const loginRes = await app.request("/login?remember=1", {
+					method: "POST",
+					headers: { Cookie: `session=${csrfCookies.session}`, "X-CSRF-Token": csrfToken },
+				});
+				const loginCookies = extractCookies(loginRes);
+				const firstRememberCookie = loginCookies.remember_token ?? "";
+
+				// Drop session cookie and re-authenticate via remember cookie.
+				resetProviderCalls();
+				const restoredRes = await app.request("/protected", {
+					headers: { Cookie: `remember_token=${firstRememberCookie}` },
+				});
+				expect(restoredRes.status).toBe(200);
+				expect(await restoredRes.text()).toBe("Alice");
+				expect(getProviderCalls()).toBe(1);
+
+				const restoredCookies = extractCookies(restoredRes);
+				expect(restoredCookies.session).toBeTruthy();
+				expect(restoredCookies.remember_token).toBeTruthy();
+				expect(restoredCookies.remember_token).not.toBe(firstRememberCookie);
+
+				const [rotatedSelector] = (restoredCookies.remember_token ?? "").split(".");
+				expect(await store.get(`remember:${rotatedSelector}`)).toContain('"stampHash":');
+
+				// Restored session now authenticates on subsequent requests without remember.
+				const subsequentRes = await app.request("/protected", {
+					headers: { Cookie: `session=${restoredCookies.session}` },
+				});
+				expect(subsequentRes.status).toBe(200);
+
+				// Rotate credentials: BOTH the newly rotated token and the grace-window selector fail.
+				const account = accounts.get("acc_1");
+				if (account) account.stamp = "secret-stamp-v2";
+
+				const revokedRotated = await app.request("/protected", {
+					headers: { Cookie: `remember_token=${restoredCookies.remember_token}` },
+				});
+				expect(revokedRotated.status).toBe(303);
+				expect(
+					revokedRotated.headers
+						.getSetCookie()
+						.some((c) => c.startsWith("remember_token=") && c.includes("Max-Age=0")),
+				).toBe(true);
+				expect(await store.get(`remember:${rotatedSelector}`)).toBeNull();
+
+				const [graceSelector] = firstRememberCookie.split(".");
+				const revokedGrace = await app.request("/protected", {
+					headers: { Cookie: `remember_token=${firstRememberCookie}` },
+				});
+				expect(revokedGrace.status).toBe(303);
+				expect(await store.get(`remember:rotated:${graceSelector}`)).toBeNull();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		test("fail-closed for legacy unstamped RememberToken and custom remember adapter ignoring expectedStamp", async () => {
+			const { app, rememberToken } = buildStampedApp();
+			let legacyCookie = "";
+			const issueApp = new Hono<StampedEnv>();
+			issueApp.get("/issue-legacy", async (c) => {
+				await rememberToken.issue(c, "acc_1");
+				return c.text("ok");
+			});
+			const legacyRes = await issueApp.request("/issue-legacy");
+			legacyCookie = extractCookies(legacyRes).remember_token ?? "";
+
+			const res = await app.request("/protected", {
+				headers: { Cookie: `remember_token=${legacyCookie}` },
+			});
+			expect(res.status).toBe(303);
+
+			const forgetSpy = vi.fn(async () => {});
+			const customBypass = buildStampedApp({
+				rememberOverride: {
+					consume: async () => "acc_1",
+					forget: forgetSpy,
+				},
+			});
+			const bypassRes = await customBypass.app.request("/protected");
+			expect(bypassRes.status).toBe(303);
+			expect(forgetSpy).toHaveBeenCalledOnce();
+		});
+
+		test("re-calling guard.login on current device keeps it logged in while revoking other devices", async () => {
+			const { app } = buildStampedApp();
+
+			const csrfA = await app.request("/csrf-token");
+			const tokenA = await csrfA.text();
+			const cA = extractCookies(csrfA);
+			const loginA = await app.request("/login?remember=1", {
+				method: "POST",
+				headers: { Cookie: `session=${cA.session}`, "X-CSRF-Token": tokenA },
+			});
+			const nextTokenA = await loginA.text();
+			const cookiesA = extractCookies(loginA);
+
+			const csrfB = await app.request("/csrf-token");
+			const tokenB = await csrfB.text();
+			const cB = extractCookies(csrfB);
+			const loginB = await app.request("/login?remember=1", {
+				method: "POST",
+				headers: { Cookie: `session=${cB.session}`, "X-CSRF-Token": tokenB },
+			});
+			const cookiesB = extractCookies(loginB);
+
+			// Device A changes password and re-logs in.
+			const changeRes = await app.request("/change-password?stay=1", {
+				method: "POST",
+				headers: { Cookie: `session=${cookiesA.session}`, "X-CSRF-Token": nextTokenA },
+			});
+			expect(changeRes.status).toBe(200);
+			const newCookiesA = extractCookies(changeRes);
+
+			expect(
+				(await app.request("/protected", { headers: { Cookie: `session=${newCookiesA.session}` } }))
+					.status,
+			).toBe(200);
+			expect(
+				(await app.request("/protected", { headers: { Cookie: `session=${cookiesB.session}` } }))
+					.status,
+			).toBe(303);
+			expect(
+				(
+					await app.request("/protected", {
+						headers: { Cookie: `remember_token=${cookiesB.remember_token}` },
+					})
+				).status,
+			).toBe(303);
+		});
+
+		test("supports custom stampKey and rejects invalid stamp / stampKey / login configurations", async () => {
+			const custom = buildStampedApp({ stampKey: "customStamp" });
+			expect(custom.guard.stampKey).toBe("customStamp");
+
+			const csrfRes = await custom.app.request("/csrf-token");
+			const csrfToken = await csrfRes.text();
+			const csrfCookie = extractCookies(csrfRes);
+			const loginRes = await custom.app.request("/login", {
+				method: "POST",
+				headers: { Cookie: `session=${csrfCookie.session}`, "X-CSRF-Token": csrfToken },
+			});
+			const loginCookie = extractCookies(loginRes);
+			const stored = await custom.storage.get(`session=${loginCookie.session}`);
+			expect(typeof stored.get("customStamp")).toBe("string");
+			expect(stored.get("__oven_stamp__:accountId")).toBeUndefined();
+
+			const session = () => {
+				throw new Error("unused");
+			};
+			const provider = (id: string) => ({ id, name: id });
+			const onFailure = (c: { text: (body: string, status: 401) => Response }) => c.text("no", 401);
+
+			expect(() =>
+				Reflect.construct(Guard, [
+					"account",
+					{ session, identityKey: "accountId", provider, onFailure, stamp: "bad" },
+				]),
+			).toThrow("Guard: stamp must be a function");
+			for (const badKey of ["", "accountId", 123]) {
+				expect(() =>
+					Reflect.construct(Guard, [
+						"account",
+						{ session, identityKey: "accountId", provider, onFailure, stampKey: badKey },
+					]),
+				).toThrow("Guard: stampKey");
+			}
+
+			const emptyLoginApp = new Hono<StampedEnv>();
+			const sessionAcc = new SessionAccessor<StampedEnv, "session">(
+				"session",
+				new InMemorySessionStorage(),
+			);
+			const noRememberGuard = new Guard<StampedEnv, "account">("account", {
+				session: sessionAcc.use,
+				identityKey: "accountId",
+				provider: (id) => (id === "missing" ? null : { id, name: id, stamp: "" }),
+				stamp: (a) => a.stamp,
+				onFailure: (c) => c.text("denied", 401),
+			});
+			emptyLoginApp.use(sessionAcc.register);
+			emptyLoginApp.onError((err, c) => c.text(err.message, 500));
+			emptyLoginApp.post("/missing", async (c) => {
+				await noRememberGuard.login(c, "missing");
+				return c.text("ok");
+			});
+			emptyLoginApp.post("/empty-stamp", async (c) => {
+				await noRememberGuard.login(c, "acc_1");
+				return c.text("ok");
+			});
+			emptyLoginApp.post("/no-remember", async (c) => {
+				await noRememberGuard.login(c, "acc_1", {
+					subject: { id: "acc_1", name: "A", stamp: "valid" },
+					remember: true,
+				});
+				return c.text("ok");
+			});
+
+			expect(await (await emptyLoginApp.request("/missing", { method: "POST" })).text()).toContain(
+				"unable to resolve subject",
+			);
+			expect(
+				await (await emptyLoginApp.request("/empty-stamp", { method: "POST" })).text(),
+			).toContain("non-empty string");
+			expect(
+				await (await emptyLoginApp.request("/no-remember", { method: "POST" })).text(),
+			).toContain("remember: true requires a remember adapter");
 		});
 	});
 });
