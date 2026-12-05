@@ -760,8 +760,8 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseJobWorker", () => {
 				maxAttempts: 1,
 			});
 
-			await queue.enqueue(job, { name: "  alice  " });
-			await queue.enqueue(job, { name: "  fail  " });
+			await queue.enqueue(job, { name: "  alice  " }, { priority: 5 });
+			await queue.enqueue(job, { name: "  fail  " }, { priority: 10 });
 			await ctx.db.insert(legacyJobs).values({
 				id: "unknown-legacy",
 				name: "missing",

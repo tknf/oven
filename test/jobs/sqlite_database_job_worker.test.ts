@@ -784,8 +784,8 @@ describe("SQLiteDatabaseJobWorker", () => {
 		const queue = new SQLiteDatabaseJobQueue(ctx.db, legacyJobs);
 		const worker = new SQLiteDatabaseJobWorker(ctx.db, legacyJobs, registry, { maxAttempts: 1 });
 
-		await queue.enqueue(job, { name: "  alice  " });
-		await queue.enqueue(job, { name: "  fail  " });
+		await queue.enqueue(job, { name: "  alice  " }, { priority: 5 });
+		await queue.enqueue(job, { name: "  fail  " }, { priority: 10 });
 		await ctx.db.insert(legacyJobs).values({
 			id: "unknown-legacy",
 			name: "missing",
