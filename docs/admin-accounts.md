@@ -600,8 +600,10 @@ await accounts.disableTotp(user.id);
   same way the accounts services look it up (trim + lowercase, see
   [the username-normalization gotcha](#gotchas--security-notes) above) — so
   `Admin`/`ADMIN`/` admin ` share one budget rather than each getting their
-  own — as `` `admin-login:${normalizedUsername}` ``, so a request over the
-  limit never reaches the credential check at all:
+  own — as `` `admin-login:${normalizedUsername}` `` (or
+  `` `admin-login:sha256:<digest>` `` when oversized or percent-encoded above 128
+  characters, keeping keys bounded for KV/SQL/filesystem stores), so a request
+  over the limit never reaches the credential check at all:
 
   ```ts
   import { RateLimiter } from "@tknf/oven/security";

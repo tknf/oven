@@ -252,21 +252,23 @@ describe("sniffMimeType", () => {
 	});
 
 	/**
-	 * Documents a known gap: `sniffMimeType` has no magic-byte signature for
-	 * SVG/XML/text formats, so it cannot distinguish an SVG payload (which can
-	 * carry a `<script>` and enable stored XSS when served back to a browser)
-	 * from any other undetectable format. A caller that combines a wildcard
-	 * MIME allowlist (`image/*`) with `validateUploadedFile` alone accepts the
-	 * file purely off the spoofable declared `file.type`, unless it explicitly
-	 * rejects `null` sniff results or the `image/svg+xml` type itself.
+	 * Wildcard MIME allowlists (`image/*`) exclude `image/svg+xml` by default
+	 * because inline SVG payloads can execute embedded scripts on the app origin.
+	 * Callers that genuinely accept SVGs must list `image/svg+xml` explicitly.
 	 */
-	test("cannot detect SVG magic bytes, so a spoofed image/svg+xml file passes a wildcard MIME allowlist unchecked", async () => {
+	test("rejects image/svg+xml under a wildcard image/* allowlist unless explicitly opted in", async () => {
 		const svgFile = new File(["<svg><script>alert(1)</script></svg>"], "payload.svg", {
 			type: "image/svg+xml",
 		});
 
 		expect(await sniffMimeType(svgFile)).toBeNull();
 		expect(validateUploadedFile(svgFile, { allowedMimeTypes: ["image/*"] })).toEqual({
+			ok: false,
+			reason: "unsupported-type",
+			type: "image/svg+xml",
+			message: "Unsupported file type (image/svg+xml).",
+		});
+		expect(validateUploadedFile(svgFile, { allowedMimeTypes: ["image/svg+xml"] })).toEqual({
 			ok: true,
 			file: svgFile,
 		});

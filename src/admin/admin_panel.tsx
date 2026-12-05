@@ -79,7 +79,7 @@ import {
 	resourcePermission,
 	resourcePermissions,
 } from "./admin_permissions.js";
-import type { AdminInline, AdminResource } from "./admin_resource.js";
+import type { AdminInline, AdminResource, AdminResourceColumn } from "./admin_resource.js";
 import { normalizeAdminUsername } from "./normalize_username.js";
 import { AdminAccountsGroupsDeleteView } from "./admin_accounts_groups_delete_view.js";
 import { AdminAccountsGroupsFormView } from "./admin_accounts_groups_form_view.js";
@@ -249,6 +249,16 @@ const derivePasswordStamp = async (passwordHash: string, totpMarker: string): Pr
 const passwordStampsMatch = (a: string, b: string): boolean =>
 	constantTimeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
 
+/** Classification of a `POST /resources/<key>` submission shared by the gate and handler. */
+type ResourceIndexPostKind = "create" | "bulk-delete" | "bulk-noop" | "invalid";
+
+/** Classifies a `POST /resources/<key>` body parsed with `{ all: true }`. */
+const classifyResourceIndexPost = (body: FormInput): ResourceIndexPostKind => {
+	if (body.action === undefined) return "create";
+	if (typeof body.action !== "string") return "invalid";
+	return body.action === "delete" ? "bulk-delete" : "bulk-noop";
+};
+
 /**
  * Sentinel `requiredPermission` returns for a route that only a superuser may
  * reach (the `accounts` section: operator-account management), bypassing the
@@ -267,6 +277,24 @@ const SUPERUSER_ONLY = Symbol("AdminPanel superuser-only route");
  */
 const LOGIN_RATE_LIMIT = 5;
 const LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300;
+const MAX_RAW_RATE_LIMIT_USERNAME_LENGTH = 128;
+
+/**
+ * Derives the `RateLimiter` key for `POST /login` from the normalized username.
+ * Keeps the readable `admin-login:<normalized>` form for normal usernames and
+ * hashes oversized inputs with SHA-256 so keys fit KV, SQL, and filesystem bounds.
+ */
+const buildLoginRateLimitKey = async (username: string): Promise<string> => {
+	const normalized = normalizeAdminUsername(username);
+	if (
+		normalized.length <= MAX_RAW_RATE_LIMIT_USERNAME_LENGTH &&
+		encodeURIComponent(normalized).length <= MAX_RAW_RATE_LIMIT_USERNAME_LENGTH
+	) {
+		return `admin-login:${normalized}`;
+	}
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
+	return `admin-login:sha256:${encodeBase64Url(new Uint8Array(digest))}`;
+};
 
 /**
  * Default `Content-Security-Policy` header value for every response this panel
@@ -692,33 +720,49 @@ type InlineRowPlan = {
 	result: FormResult<unknown> | null;
 };
 
+/** Upper bound on `${key}-__total` accepted from submitted inline forms. */
+const MAX_INLINE_ROWS = 1_000;
+
 /**
- * Whether `body` has at least one non-empty field value under the row prefix
- * `${prefix}-` (excluding the `__pk`/`__delete` markers). Used by
- * `planInlineRows` to distinguish an untouched extra blank row (which must not
- * be validated or created) from a row the operator actually filled in.
+ * Pre-indexes every row index under `${inlineKey}-<index>-<field>` that carries at
+ * least one non-empty field value (excluding `__pk`/`__delete` markers) in a single
+ * pass over `body`, avoiding O(total * bodyKeys) scanning in `planInlineRows`.
  */
-const hasNonEmptyRowValue = (body: FormInput, prefix: string): boolean => {
-	const marker = `${prefix}-`;
+const nonEmptyInlineRowIndices = (inlineKey: string, body: FormInput): Set<number> => {
+	const prefix = `${inlineKey}-`;
+	const indices = new Set<number>();
+
 	for (const [fieldKey, value] of Object.entries(body)) {
-		if (!fieldKey.startsWith(marker)) continue;
-		if (fieldKey === `${marker}__pk` || fieldKey === `${marker}__delete`) continue;
-		if (typeof value === "string" && value !== "") return true;
-		if (Array.isArray(value) && value.some((item) => typeof item === "string" && item !== "")) {
-			return true;
-		}
+		if (!fieldKey.startsWith(prefix)) continue;
+		const rest = fieldKey.slice(prefix.length);
+		const sep = rest.indexOf("-");
+		if (sep <= 0) continue;
+
+		const indexStr = rest.slice(0, sep);
+		const index = Number.parseInt(indexStr, 10);
+		if (!Number.isInteger(index) || index < 0 || String(index) !== indexStr) continue;
+
+		const suffix = rest.slice(sep + 1);
+		if (suffix === "__pk" || suffix === "__delete") continue;
+
+		const hasValue =
+			(typeof value === "string" && value !== "") ||
+			(Array.isArray(value) && value.some((item) => typeof item === "string" && item !== ""));
+		if (hasValue) indices.add(index);
 	}
-	return false;
+
+	return indices;
 };
 
-/** Parses an inline group's `${key}-__total` hidden field. Clamps anything missing, non-numeric, or negative to `0`. */
+/** Parses an inline group's `${key}-__total` hidden field, clamped to `[0, MAX_INLINE_ROWS]`. */
 const parseInlineTotal = (raw: FormInputValue): number => {
 	const total = Number.parseInt(stringify(raw), 10);
-	return Number.isInteger(total) && total > 0 ? total : 0;
+	if (!Number.isInteger(total) || total <= 0) return 0;
+	return Math.min(total, MAX_INLINE_ROWS);
 };
 
 /**
- * Plans every row of one submitted `AdminInline`, up to its `${key}-__total`
+ * Plans every row of one submitted `AdminInline`, up to its clamped `${key}-__total`
  * count, following the fixed decision order documented on `InlineRowPlan`:
  * a wholly blank row is skipped before anything else is checked, then a
  * checked delete on an existing row is marked without validating, and every
@@ -727,6 +771,7 @@ const parseInlineTotal = (raw: FormInputValue): number => {
  */
 const planInlineRows = async (inline: AdminInline, body: FormInput): Promise<InlineRowPlan[]> => {
 	const total = parseInlineTotal(body[`${inline.key}-__total`]);
+	const nonEmptyIndices = nonEmptyInlineRowIndices(inline.key, body);
 	const rows: InlineRowPlan[] = [];
 
 	for (let index = 0; index < total; index++) {
@@ -734,7 +779,7 @@ const planInlineRows = async (inline: AdminInline, body: FormInput): Promise<Inl
 		const pk = stringify(body[`${prefix}-__pk`] ?? "");
 		const del = body[`${prefix}-__delete`] !== undefined;
 
-		if (pk === "" && !hasNonEmptyRowValue(body, prefix)) {
+		if (pk === "" && !nonEmptyIndices.has(index)) {
 			rows.push({ index, pk, del, skip: true, result: null });
 			continue;
 		}
@@ -1458,15 +1503,17 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 *
 	 * `POST /resources/<key>` serves both the create form and the list screen's
 	 * bulk-action form (see `wireResources`), so the body is peeked via
-	 * `c.req.parseBody()` to tell them apart the same way the route handler
-	 * does: a string `action` field (present, even empty, only on the
-	 * bulk-action form's `<select name="action">`) means bulk action, its
-	 * absence means a create submission. Within the bulk-action form,
-	 * `action=delete` requires the delete permission; any other value is a
-	 * no-op redirect (`handleBulkAction`) that requires no permission at all.
-	 * Hono caches the parsed body on the request (`HonoRequest#bodyCache`), so
-	 * `Csrf#verify` and the route handler can safely `parseBody` again
-	 * afterwards.
+	 * `c.req.parseBody({ all: true })` and classified by `classifyResourceIndexPost`
+	 * to tell them apart the exact same way the route handler does: a single string
+	 * `action` field means bulk action (`"delete"` requires delete permission; any
+	 * other string is a no-op redirect requiring no permission), while absent or
+	 * non-string/repeated `action` values require create permission (fail-closed)
+	 * before the handler rejects malformed `action` values with 400.
+	 * Hono caches the parsed form data on the request (`HonoRequest#bodyCache`), so
+	 * `Csrf#verify` and the route handler can safely read it again afterwards.
+	 *
+	 * `HEAD` requests are normalized to `GET` since Hono dispatches `HEAD` to `GET`
+	 * route handlers.
 	 *
 	 * The `accounts` section (operator-account management) resolves to the
 	 * `SUPERUSER_ONLY` sentinel for every path under it, regardless of method or
@@ -1480,7 +1527,8 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		if (!path.startsWith(`${basePath}/`)) return null;
 
 		const segments = path.slice(basePath.length + 1).split("/");
-		const method = c.req.method.toUpperCase();
+		const rawMethod = c.req.method.toUpperCase();
+		const method = rawMethod === "HEAD" ? "GET" : rawMethod;
 
 		if (segments[0] === "jobs") {
 			if (method === "GET" && segments.length === 1) return "jobs.view";
@@ -1529,10 +1577,10 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			}
 			if (method === "POST") {
 				if (segments.length === 2) {
-					const body = await c.req.parseBody();
-					if (typeof body.action === "string") {
-						return body.action === "delete" ? resourcePermission(key, "delete") : null;
-					}
+					const body = await c.req.parseBody({ all: true });
+					const kind = classifyResourceIndexPost(body);
+					if (kind === "bulk-delete") return resourcePermission(key, "delete");
+					if (kind === "bulk-noop") return null;
 					return resourcePermission(key, "create");
 				}
 				/** `POST /resources/<key>/<id>` is the edit form's submission (see `wireResources`). */
@@ -1809,6 +1857,30 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		return pkColumn ? [{ column: pkColumn, direction: "desc" }] : [];
 	}
 
+	/**
+	 * Resolves the `orderBy` clauses for list and CSV export queries. When a single
+	 * display column is selected via `?o=`, appends the primary key descending as a
+	 * deterministic tiebreaker (unless the sort column already is the primary key)
+	 * so offset pagination never duplicates or skips rows across ties.
+	 */
+	private resolveOrderBy(
+		target: AdminResource,
+		displayColumns: readonly AdminResourceColumn[],
+		sort: AdminResourceSort,
+	): { column: Column; direction: "asc" | "desc" }[] {
+		if (!sort) return this.defaultOrderBy(target);
+
+		const primary = displayColumns[sort.index].column;
+		const pkColumn = getTableColumns(target.table)[target.primaryKey];
+		if (pkColumn && pkColumn !== primary) {
+			return [
+				{ column: primary, direction: sort.direction },
+				{ column: pkColumn, direction: "desc" },
+			];
+		}
+		return [{ column: primary, direction: sort.direction }];
+	}
+
 	/** Issues a token string only when `panelOptions.csrf` is injected. `null` when not injected (no hidden input in forms). */
 	private csrfToken(c: Context<E>): string | null {
 		return this.panelOptions?.csrf?.csrfToken(c) ?? null;
@@ -2015,6 +2087,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		if (action !== "delete" || selected.length === 0) {
 			return c.redirect(listUrl, 303);
 		}
+		if (!this.permissionFilter(c)(resourcePermission(key, "delete"))) {
+			return c.text("Forbidden", this.panelOptions?.denyStatus ?? 403);
+		}
 
 		if (body.post !== "yes") {
 			const t = bindAdminT(c);
@@ -2151,7 +2226,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			 * back into the login form) since only the rate-limit key needs this.
 			 */
 			const rateLimiter = options.rateLimiter;
-			const rateLimitKey = `admin-login:${normalizeAdminUsername(username)}`;
+			const rateLimitKey = await buildLoginRateLimitKey(username);
 			if (
 				rateLimiter &&
 				!(await rateLimiter.consume(
@@ -3427,9 +3502,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 				const displayColumns = target.columns();
 				const sort = parseSort(c.req.query("o") ?? undefined, displayColumns.length);
-				const orderBy: { column: Column; direction: "asc" | "desc" }[] = sort
-					? [{ column: displayColumns[sort.index].column, direction: sort.direction }]
-					: this.defaultOrderBy(target);
+				const orderBy = this.resolveOrderBy(target, displayColumns, sort);
 
 				const page = parsePage(c.req.query("p") ?? undefined);
 				const offset = page * PAGE_SIZE;
@@ -3597,9 +3670,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 				const displayColumns = target.columns();
 				const sort = parseSort(c.req.query("o") ?? undefined, displayColumns.length);
-				const orderBy: { column: Column; direction: "asc" | "desc" }[] = sort
-					? [{ column: displayColumns[sort.index].column, direction: sort.direction }]
-					: this.defaultOrderBy(target);
+				const orderBy = this.resolveOrderBy(target, displayColumns, sort);
 
 				const rows = await target.model.listPage({
 					where,
@@ -3682,7 +3753,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					if (!form) return c.notFound();
 
 					const body = await c.req.parseBody({ all: true });
-					if (typeof body.action === "string") return this.handleBulkAction(c, target, key, body);
+					const postKind = classifyResourceIndexPost(body);
+					if (postKind === "invalid") return c.text("Bad Request", 400);
+					if (postKind !== "create") return this.handleBulkAction(c, target, key, body);
+					if (!this.permissionFilter(c)(resourcePermission(key, "create"))) {
+						return c.text("Forbidden", options.denyStatus ?? 403);
+					}
 
 					/**
 					 * Parent and every inline row are validated up front, before any write

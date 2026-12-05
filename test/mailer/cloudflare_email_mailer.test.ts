@@ -109,7 +109,7 @@ describe("CloudflareEmailMailer", () => {
 		expect(builder.bcc).toBeUndefined();
 	});
 
-	test("an attachment with default (utf8) encoding is base64-encoded, with type and disposition set", async () => {
+	test("an attachment with default (utf8) encoding is passed as Uint8Array bytes with type and disposition set", async () => {
 		const { binding, send } = buildSendEmailStub();
 		const mailer = new CloudflareEmailMailer(binding);
 
@@ -119,18 +119,44 @@ describe("CloudflareEmailMailer", () => {
 		});
 
 		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
+		const content = builder.attachments?.[0]?.content;
+		expect(content).toBeInstanceOf(Uint8Array);
 		expect(builder.attachments).toEqual([
 			{
 				disposition: "attachment",
 				filename: "note.txt",
 				type: "text/plain",
-				// "hello" base64-encoded
-				content: "aGVsbG8=",
+				content: new TextEncoder().encode("hello"),
 			},
 		]);
 	});
 
-	test("an attachment with encoding: base64 is passed through without re-encoding", async () => {
+	test("an attachment with explicit encoding: utf8 is passed as Uint8Array bytes", async () => {
+		const { binding, send } = buildSendEmailStub();
+		const mailer = new CloudflareEmailMailer(binding);
+
+		await mailer.send({
+			...buildMessage(),
+			attachments: [
+				{
+					filename: "note.txt",
+					content: "hello",
+					encoding: "utf8",
+					contentType: "text/plain",
+				},
+			],
+		});
+
+		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
+		const content = builder.attachments?.[0]?.content;
+		expect(content).toBeInstanceOf(Uint8Array);
+		if (!(content instanceof Uint8Array)) {
+			throw new Error("expected Uint8Array attachment content");
+		}
+		expect(content).toEqual(new TextEncoder().encode("hello"));
+	});
+
+	test("an attachment with encoding: base64 is decoded into Uint8Array bytes rather than passed as a string", async () => {
 		const { binding, send } = buildSendEmailStub();
 		const mailer = new CloudflareEmailMailer(binding);
 
@@ -147,10 +173,46 @@ describe("CloudflareEmailMailer", () => {
 		});
 
 		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
-		expect(builder.attachments?.[0]?.content).toBe("aGVsbG8=");
+		const content = builder.attachments?.[0]?.content;
+		expect(content).toBeInstanceOf(Uint8Array);
+		expect(content).not.toBe("aGVsbG8=");
+		if (!(content instanceof Uint8Array)) {
+			throw new Error("expected Uint8Array attachment content");
+		}
+		expect(content).toEqual(new TextEncoder().encode("hello"));
 	});
 
-	test("non-ASCII utf8 attachment content round-trips through base64 without throwing", async () => {
+	test("an attachment with encoding: base64 preserves arbitrary binary bytes including NUL and high bytes", async () => {
+		const { binding, send } = buildSendEmailStub();
+		const mailer = new CloudflareEmailMailer(binding);
+		const rawBytes = new Uint8Array([
+			0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x00, 0x80, 0xff,
+		]);
+		let binary = "";
+		for (const byte of rawBytes) binary += String.fromCharCode(byte);
+
+		await mailer.send({
+			...buildMessage(),
+			attachments: [
+				{
+					filename: "invoice.pdf",
+					content: btoa(binary),
+					encoding: "base64",
+					contentType: "application/pdf",
+				},
+			],
+		});
+
+		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
+		const content = builder.attachments?.[0]?.content;
+		expect(content).toBeInstanceOf(Uint8Array);
+		if (!(content instanceof Uint8Array)) {
+			throw new Error("expected Uint8Array attachment content");
+		}
+		expect(content).toEqual(rawBytes);
+	});
+
+	test("non-ASCII utf8 attachment content encodes to UTF-8 Uint8Array bytes without throwing", async () => {
 		const { binding, send } = buildSendEmailStub();
 		const mailer = new CloudflareEmailMailer(binding);
 
@@ -160,11 +222,61 @@ describe("CloudflareEmailMailer", () => {
 		});
 
 		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
-		const encoded = builder.attachments?.[0]?.content as string;
-		const decoded = new TextDecoder().decode(
-			Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0)),
-		);
-		expect(decoded).toBe("こんにちは");
+		const content = builder.attachments?.[0]?.content;
+		expect(content).toBeInstanceOf(Uint8Array);
+		if (!(content instanceof Uint8Array)) {
+			throw new Error("expected Uint8Array attachment content");
+		}
+		expect(content).toEqual(new TextEncoder().encode("こんにちは"));
+		expect(new TextDecoder().decode(content)).toBe("こんにちは");
+	});
+
+	test("empty attachment content produces an empty Uint8Array for both default and base64 encodings", async () => {
+		const { binding, send } = buildSendEmailStub();
+		const mailer = new CloudflareEmailMailer(binding);
+
+		await mailer.send({
+			...buildMessage(),
+			attachments: [
+				{ filename: "empty-utf8.txt", content: "", contentType: "text/plain" },
+				{
+					filename: "empty-base64.bin",
+					content: "",
+					encoding: "base64",
+					contentType: "application/octet-stream",
+				},
+			],
+		});
+
+		const builder = send.mock.calls[0]?.[0] as EmailMessageBuilder;
+		expect(builder.attachments).toHaveLength(2);
+		for (const attachment of builder.attachments ?? []) {
+			expect(attachment.content).toBeInstanceOf(Uint8Array);
+			if (!(attachment.content instanceof Uint8Array)) {
+				throw new Error("expected Uint8Array attachment content");
+			}
+			expect(attachment.content).toEqual(new Uint8Array(0));
+		}
+	});
+
+	test("invalid base64 attachment content rejects without calling binding.send", async () => {
+		const { binding, send } = buildSendEmailStub();
+		const mailer = new CloudflareEmailMailer(binding);
+
+		await expect(
+			mailer.send({
+				...buildMessage(),
+				attachments: [
+					{
+						filename: "broken.bin",
+						content: "not-valid-base64!",
+						encoding: "base64",
+						contentType: "application/octet-stream",
+					},
+				],
+			}),
+		).rejects.toThrow(/invalid base64 content.*"broken\.bin"/);
+		expect(send).not.toHaveBeenCalled();
 	});
 
 	test("a CRLF in from throws without calling binding.send", async () => {
