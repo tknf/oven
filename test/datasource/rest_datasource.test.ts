@@ -195,4 +195,18 @@ describe("RestDatasource", () => {
 			expect(init?.method).toBe("DELETE");
 		});
 	});
+
+	describe("dot-segment id rejection", () => {
+		test("rejects '.' and '..' in retrieve, update, and delete without calling fetch", async () => {
+			const fetchFn = vi.fn<typeof fetch>(async () => new Response("{}", { status: 200 }));
+			const ds = buildDatasource(fetchFn);
+
+			for (const badId of [".", ".."]) {
+				await expect(ds.retrieve(badId)).rejects.toThrow(/must not be "\." or "\.\."/);
+				await expect(ds.update(badId, { name: "x" })).rejects.toThrow(/must not be "\." or "\.\."/);
+				await expect(ds.delete(badId)).rejects.toThrow(/must not be "\." or "\.\."/);
+			}
+			expect(fetchFn).not.toHaveBeenCalled();
+		});
+	});
 });

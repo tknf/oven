@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Security:** `AdminPanel` inline submission planning now caps `${key}-__total` at `1,000` rows and pre-indexes submitted row keys in one pass, preventing memory/CPU exhaustion from forged row counts.
 - `AdminPanel`'s built-in `/login` rate-limit key hashes oversized usernames (`> 128` normalized or percent-encoded characters) with SHA-256 (`admin-login:sha256:<digest>`) so keys stay within KV, SQL, and filesystem store limits.
 - `AdminPanel` list pagination and CSV export now append a primary-key descending tiebreaker whenever sorting by another display column via `?o=`.
+- `GoogleCloudStorage#put` now sets `duplex: "half"` when sending a `ReadableStream` (required by Node `fetch`), and `GoogleCloudStorageConfig` adds optional `maxBytes` and `timeoutMs` controls.
+- **Security:** `RestDatasource` now rejects `"."` and `".."` entity IDs in `retrieve`/`update`/`delete` so dot-segments cannot normalize to parent upstream paths.
+- **Security:** `FileStorage` now rejects keys ending with `.oven-meta.json` (protecting metadata sidecars from overwrite), verifies symlinks via `realpath` on `get` including direct file symlinks, and safely validates parsed metadata JSON.
+- **Security:** `UpstashRedisStore` now rejects `"."` and `".."` keys before issuing REST requests.
+
+### Changed
+
+- **Security:** `validateUploadedFile` / `validateUploadedFiles` now exclude `"image/svg+xml"` from wildcard MIME patterns such as `"image/*"` by default; pass `"image/svg+xml"` explicitly in `allowedMimeTypes` to accept SVG uploads.
 
 ## [3.1.0] - 2026-10-03
 

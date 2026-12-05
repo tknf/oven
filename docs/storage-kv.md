@@ -174,8 +174,10 @@ upload shape in mind:
   the returned session URI, canceling the session on failure — mirroring
   `S3Storage`'s `AbortMultipartUpload` on failure). A `ReadableStream` always
   stays on the simple `uploadType=media` upload, passed through to `fetch`
-  unbuffered, regardless of size — this is the one adapter where a stream
-  never triggers the large-object path.
+  unbuffered with `duplex: "half"` for Node compatibility, regardless of size
+  — this is the one adapter where a stream never triggers the large-object
+  path. Configure `maxBytes` to bound upload byte size (failing streams
+  on the fly without full buffering) and `timeoutMs` for HTTP timeouts.
 - **`R2Storage`** (under `@tknf/oven/cloudflare`) handles each body type by how
   much size information is available:
   - **`Blob`/`File`/`ArrayBuffer`:** pass `File`/`Blob` directly rather than
@@ -330,11 +332,12 @@ const report = await cache.remember(
   Neither abstraction rejects `..` or path separators in a key by default.
   `S3Storage`/`S3UrlSigner`/`GcsUrlSigner` reject `..` path segments
   internally (to stop bucket-prefix traversal through their signing/URL
-  logic), `FileStorage` rejects keys that resolve outside its root, and
-  `FileKeyValueStore` encodes keys before using them as file names. These are
-  backend-specific safety nets, not a substitute for validating input at the
-  application boundary — apply the same discipline to every `KeyValueStore`
-  key.
+  logic), `UpstashRedisStore` rejects `"."` and `".."` keys, `FileStorage`
+  rejects keys that resolve outside its root (including symlinks) or end with
+  the `.oven-meta.json` sidecar suffix, and `FileKeyValueStore` encodes keys
+  before using them as file names. These are backend-specific safety nets, not
+  a substitute for validating input at the application boundary — apply the same
+  discipline to every `KeyValueStore` key.
 - **`Cache` values must be JSON-serializable, and `null`/`undefined` can't
   be cached.** `put` throws if `JSON.stringify` would produce `undefined`.
   `remember`'s `compute` returning `null`/`undefined` is not stored — the

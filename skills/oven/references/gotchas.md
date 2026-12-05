@@ -67,7 +67,9 @@
   The older `widget: "input"` + `type: "file"` spelling still works.
 - **`validateUploadedFiles` (`@tknf/oven/form`) shares one
   `UploadedFileConstraints` across every file in a `multiple: true` field** —
-  there's no per-file override. Convert a failure with
+  there's no per-file override. Wildcard MIME entries such as `"image/*"`
+  exclude `"image/svg+xml"` by default (list `"image/svg+xml"` explicitly to
+  opt in). Convert a failure with
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
@@ -357,25 +359,31 @@ code)` (verifies against the pending secret, only then sets
   reconnecting) is never redelivered. `onDisconnect`/`onReconnect` are
   observability-only hooks (logging/metrics); there's nothing to act on beyond
   that since the adapter retries on its own.
-- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..` or path
-  separators) at the application boundary.
-- **The remote adapters below auto-switch `put` to a multi-request upload,
-  but the threshold, protocol, and streaming story differ per backend.**
+- **Sanitize user-derived `Storage`/`KeyValueStore` keys** (no `..`, path
+  separators, or `FileStorage`'s reserved `.oven-meta.json` suffix) at the
+  application boundary; `UpstashRedisStore` rejects `"."`/`".."` and
+  `FileStorage` checks symlinks on `get`/`put`/`delete`.
+- **The remote adapters below auto-switch `put` to a multi-request upload
+  above 100 MiB, but the threshold, protocol, and streaming story differ per
+  backend.**
   `S3Storage` buffers a `ReadableStream` fully first (SigV4 needs the whole
   body); configure `maxBytes` to reject and cancel a stream as soon as its
   running byte count crosses the cap, before signing or sending. This limits
-  accepted bytes, not producer allocations or buffering/signing copies. It then multiparts a `Blob`/`ArrayBuffer` above 100 MiB.
-  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above 100 MiB to
-  a resumable upload, but a `ReadableStream` always stays on the simple
-  upload regardless of size. `R2Storage` (`@tknf/oven/cloudflare`) passes
-  `Blob`/`File`/`ArrayBuffer` directly to `bucket.put` up to 100 MiB and slices
-  into 100 MiB multipart parts above 100 MiB — pass `File`/`Blob` directly
-  rather than calling `.stream()`. Known-length `ReadableStream`s
-  (`Request`/`Response` bodies with `Content-Length`, `FixedLengthStream`) pass
-  straight to `bucket.put` without buffering (up to ~5 GiB single-put limit; use
-  `MultipartUploader` above that); unknown-length streams fall back to O(n)
-  5 MiB chunking (holding at most one full part in memory at a time) and switch
-  to Multipart Upload above 5 MiB (up to ~48.8 GiB across 10,000 parts).
+  accepted bytes, not producer allocations or buffering/signing copies. It then
+  multiparts a `Blob`/`ArrayBuffer` above 100 MiB.
+  `GoogleCloudStorage` switches a `Blob`/`ArrayBuffer` above 100 MiB to a
+  resumable upload, while a `ReadableStream` always stays on the simple upload
+  (with `duplex: "half"` for Node streaming, optional `maxBytes` byte capping
+  on the stream, and optional `timeoutMs`). `R2Storage`
+  (`@tknf/oven/cloudflare`) passes `Blob`/`File`/`ArrayBuffer` directly to
+  `bucket.put` up to 100 MiB and slices into 100 MiB multipart parts above
+  100 MiB — pass `File`/`Blob` directly rather than calling `.stream()`.
+  Known-length `ReadableStream`s (`Request`/`Response` bodies with
+  `Content-Length`, `FixedLengthStream`) pass straight to `bucket.put` without
+  buffering (up to ~5 GiB single-put limit; use `MultipartUploader` above that);
+  unknown-length streams fall back to O(n) 5 MiB chunking (holding at most one
+  full part in memory at a time) and switch to Multipart Upload above 5 MiB (up
+  to ~48.8 GiB across 10,000 parts).
 - **S3 automatic multipart cleanup is best-effort.** Failed abort requests
   (HTTP other than 404, or transport errors) warn without sensitive request
   details, preserving the original upload error. Monitor warnings and configure
@@ -417,7 +425,8 @@ code)` (verifies against the pending secret, only then sets
   `DatasourceValidationError` (distinct from `DatasourceError`, which covers
   non-2xx transport failures, and `DatasourceParseError`, for a 2xx response
   whose body isn't valid JSON). `RestDatasource#retrieve` returns `undefined`
-  only on `404`; other non-2xx statuses still throw. `DatasourceError#body`/
+  only on `404`; other non-2xx statuses still throw, and
+  `retrieve`/`update`/`delete` reject literal `"."` and `".."` IDs. `DatasourceError#body`/
   `DatasourceParseError#body` are truncated to 8192 characters — may still
   contain sensitive upstream data, so avoid forwarding them verbatim to logs.
 - **`Datasource` is the constraint layer, not just an escape hatch.** Beyond
