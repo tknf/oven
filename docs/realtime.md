@@ -87,7 +87,7 @@ export const notificationsRoutes = new Hono().get("/events", (c) =>
 
 `keepAliveSeconds`, when set, writes an SSE comment line (`: keep-alive`) on
 that interval so proxies don't close an otherwise-idle connection. Invalid
-`event` or `id` values containing CR or LF characters are reported to `onError` and
+`event` or `id` values containing CR, LF, or NUL characters are reported to `onError` and
 skipped without closing the stream; if unread buffered frames reach
 `maxQueueSize` (or a stream write throws), `onError` is notified, channel
 subscriptions are removed, and the stream closes.
@@ -261,7 +261,7 @@ beyond that, since the adapter already retries on its own.
 - **Set `keepAliveSeconds` below your proxy's idle timeout.** Each open
   `broadcastSse` connection holds one listener registration until the client
   disconnects. Configure `maxQueueSize` (default `100`) and `onError` to bound
-  buffering for slow clients and handle invalid CR/LF `event`/`id` values or write
+  buffering for slow clients and handle invalid CR/LF/NUL `event`/`id` values or write
   failures cleanly. `Last-Event-ID` replay requires a persistent broadcaster
   implementing `replay()` (`{SQLite,Pg,MySql}DatabaseBroadcaster`) and covers only
   events still within `retentionSeconds` (up to `pollLimit`); `InMemoryBroadcaster`

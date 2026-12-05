@@ -366,4 +366,68 @@ describe("SQLiteDatabaseBroadcaster", () => {
 		expect(await broadcaster.replay("room:1", "abc")).toEqual([]);
 		expect(await broadcaster.replay("room:1", "99999999999999999999")).toEqual([]);
 	});
+
+	test("defers cold-start cursor initialization during active replay so concurrent publishes are never skipped", async () => {
+		const broadcaster = new SQLiteDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+		});
+		await broadcaster.publish("room:1", { data: "before-sub" });
+
+		const originalExecute = ctx.client.execute.bind(ctx.client);
+		let replayIntercepted = false;
+		let resolveGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		let markReplayRead: (() => void) | undefined;
+		const replayRead = new Promise<void>((resolve) => {
+			markReplayRead = resolve;
+		});
+
+		const executeSpy = vi.spyOn(ctx.client, "execute").mockImplementation((async (
+			...args: Parameters<typeof originalExecute>
+		) => {
+			const rawStmt: unknown = args[0];
+			const sqlText = (
+				typeof rawStmt === "string"
+					? rawStmt
+					: typeof rawStmt === "object" &&
+						  rawStmt !== null &&
+						  "sql" in rawStmt &&
+						  typeof rawStmt.sql === "string"
+						? rawStmt.sql
+						: ""
+			).toLowerCase();
+			const result = await originalExecute(...args);
+			if (!replayIntercepted && sqlText.includes("created_at") && sqlText.includes("where")) {
+				replayIntercepted = true;
+				markReplayRead?.();
+				await gate;
+			}
+			return result;
+		}) as typeof ctx.client.execute);
+
+		const live: BroadcastMessage[] = [];
+		let unsub: (() => void) | undefined;
+		try {
+			unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+			const replayPromise = broadcaster.replay("room:1", "1");
+
+			await replayRead;
+			// Publish arrives after replay snapshot & rows query, while pollOnce ticks repeatedly.
+			await broadcaster.publish("room:1", { data: "concurrent-live" });
+			await sleep(50);
+			resolveGate?.();
+
+			expect(await replayPromise).toEqual([]);
+			await vi.waitFor(() => expect(live.some((m) => m.data === "concurrent-live")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+		} finally {
+			resolveGate?.();
+			unsub?.();
+			executeSpy.mockRestore();
+		}
+	});
 });

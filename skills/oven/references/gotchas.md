@@ -390,7 +390,7 @@ code)` (verifies against the pending secret, only then sets
   discovered during `replay()`.
 - **`broadcastSse` emits `id:` fields, replays on `Last-Event-ID`, bounds
   per-connection buffering (`maxQueueSize`, default `100`), and skips invalid
-  CR/LF `event`/`id` values.** Live subscriptions are registered before `replay()`
+  CR/LF/NUL `event`/`id` values.** Live subscriptions are registered before `replay()`
   runs so concurrent live events are buffered and deduplicated against replayed IDs
   (`options.lastEventId: null` disables replay). Overflow, validation errors,
   replay failures, and stream write errors report via `options.onError`; queue

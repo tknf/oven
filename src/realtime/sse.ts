@@ -11,8 +11,8 @@
  * events, missed events are replayed in order while deduplicating overlaps by
  * channel and ID, and live streaming resumes cleanly.
  *
- * Invalid `event` or `id` values containing CR or LF characters are skipped and
- * reported to `onError` instead of crashing the stream. When queued unread
+ * Invalid `event` or `id` values containing CR, LF, or NUL characters are skipped
+ * and reported to `onError` instead of crashing the stream. When queued unread
  * messages reach `maxQueueSize` (default `100`), `onError` is notified, channel
  * subscriptions are torn down, and the stream closes cleanly. On disconnection,
  * every subscribed channel and keep-alive timer is cleared via
@@ -55,15 +55,17 @@ export const broadcastSse = <E extends Env>(
 
 	const rawLastEventId =
 		options?.lastEventId !== undefined ? options.lastEventId : c.req.header("Last-Event-ID");
-	const lastEventId =
-		typeof rawLastEventId === "string" && rawLastEventId.length > 0 ? rawLastEventId : undefined;
+	const trimmedLastEventId = typeof rawLastEventId === "string" ? rawLastEventId.trim() : "";
+	const lastEventId = trimmedLastEventId.length > 0 ? trimmedLastEventId : undefined;
 	const replayFn =
 		typeof broadcaster.replay === "function" ? broadcaster.replay.bind(broadcaster) : undefined;
+	const uniqueChannels = [...new Set(channels)];
 
 	return streamSSE(c, async (stream) => {
 		const queue: QueuedFrame[] = [];
 		const liveBuffer: BufferedLiveMessage[] = [];
-		const replayedKeys = new Set<string>();
+		const replayedIdsByChannel = new Map<string, Set<string>>();
+		const maxReplayedDecimalIdByChannel = new Map<string, bigint>();
 		let replaying = lastEventId !== undefined && replayFn !== undefined;
 		let closed = false;
 		let draining = false;
@@ -73,6 +75,43 @@ export const broadcastSse = <E extends Env>(
 			resolveDone = resolve;
 		});
 		const unsubscribes: Array<() => void> = [];
+
+		const recordReplayedId = (channel: string, id: string | undefined): void => {
+			if (id === undefined || id.length === 0) return;
+			let ids = replayedIdsByChannel.get(channel);
+			if (!ids) {
+				ids = new Set();
+				replayedIdsByChannel.set(channel, ids);
+			}
+			ids.add(id);
+			if (DECIMAL_ID_RE.test(id)) {
+				const parsed = BigInt(id);
+				const prev = maxReplayedDecimalIdByChannel.get(channel);
+				if (prev === undefined || parsed > prev) {
+					maxReplayedDecimalIdByChannel.set(channel, parsed);
+				}
+			}
+		};
+
+		const consumeDuplicateLiveId = (channel: string, id: string | undefined): boolean => {
+			if (id === undefined || id.length === 0) return false;
+			const ids = replayedIdsByChannel.get(channel);
+			if (ids?.has(id)) {
+				ids.delete(id);
+				if (ids.size === 0) {
+					replayedIdsByChannel.delete(channel);
+				}
+				return true;
+			}
+			if (DECIMAL_ID_RE.test(id)) {
+				const maxReplayed = maxReplayedDecimalIdByChannel.get(channel);
+				if (maxReplayed !== undefined && BigInt(id) > maxReplayed) {
+					replayedIdsByChannel.delete(channel);
+					maxReplayedDecimalIdByChannel.delete(channel);
+				}
+			}
+			return false;
+		};
 
 		const cleanup = (): void => {
 			if (closed) return;
@@ -85,17 +124,22 @@ export const broadcastSse = <E extends Env>(
 			unsubscribes.length = 0;
 			queue.length = 0;
 			liveBuffer.length = 0;
-			replayedKeys.clear();
+			replayedIdsByChannel.clear();
+			maxReplayedDecimalIdByChannel.clear();
 			resolveDone?.();
+			stream.abort();
 		};
 
+		const hasInvalidSseHeaderChar = (value: string): boolean =>
+			value.includes("\r") || value.includes("\n") || value.includes("\0");
+
 		const writeMessage = async (message: BroadcastMessage): Promise<void> => {
-			if (message.event !== undefined && /[\r\n]/.test(message.event)) {
-				options?.onError?.(new Error("SSE event name must not contain CR or LF characters"));
+			if (message.event !== undefined && hasInvalidSseHeaderChar(message.event)) {
+				options?.onError?.(new Error("SSE event name must not contain CR, LF, or NUL characters"));
 				return;
 			}
-			if (message.id !== undefined && /[\r\n]/.test(message.id)) {
-				options?.onError?.(new Error("SSE event id must not contain CR or LF characters"));
+			if (message.id !== undefined && hasInvalidSseHeaderChar(message.id)) {
+				options?.onError?.(new Error("SSE event id must not contain CR, LF, or NUL characters"));
 				return;
 			}
 			await stream.writeSSE({ data: message.data, event: message.event, id: message.id });
@@ -126,7 +170,7 @@ export const broadcastSse = <E extends Env>(
 
 		stream.onAbort(cleanup);
 
-		for (const channel of channels) {
+		for (const channel of uniqueChannels) {
 			if (closed) break;
 			const unsubscribe = broadcaster.subscribe(channel, (message) => {
 				if (closed) return;
@@ -141,12 +185,8 @@ export const broadcastSse = <E extends Env>(
 					liveBuffer.push({ channel, message });
 					return;
 				}
-				if (message.id !== undefined) {
-					const dedupKey = `${channel}\0${message.id}`;
-					if (replayedKeys.has(dedupKey)) {
-						replayedKeys.delete(dedupKey);
-						return;
-					}
+				if (consumeDuplicateLiveId(channel, message.id)) {
+					return;
 				}
 				if (queue.length >= maxQueueSize) {
 					options?.onError?.(
@@ -168,7 +208,6 @@ export const broadcastSse = <E extends Env>(
 
 		if (replaying && lastEventId !== undefined && replayFn !== undefined) {
 			try {
-				const uniqueChannels = [...new Set(channels)];
 				const perChannel = await Promise.all(
 					uniqueChannels.map((channel) => replayFn(channel, lastEventId)),
 				);
@@ -196,9 +235,7 @@ export const broadcastSse = <E extends Env>(
 
 				for (const entry of replayedEntries) {
 					if (closed) break;
-					if (entry.message.id !== undefined) {
-						replayedKeys.add(`${entry.channel}\0${entry.message.id}`);
-					}
+					recordReplayedId(entry.channel, entry.message.id);
 					await writeMessage(entry.message);
 				}
 				if (closed) {
@@ -209,12 +246,8 @@ export const broadcastSse = <E extends Env>(
 				replaying = false;
 				for (const entry of liveBuffer) {
 					if (closed) break;
-					if (entry.message.id !== undefined) {
-						const dedupKey = `${entry.channel}\0${entry.message.id}`;
-						if (replayedKeys.has(dedupKey)) {
-							replayedKeys.delete(dedupKey);
-							continue;
-						}
+					if (consumeDuplicateLiveId(entry.channel, entry.message.id)) {
+						continue;
 					}
 					if (queue.length >= maxQueueSize) {
 						options?.onError?.(

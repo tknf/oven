@@ -86,4 +86,15 @@ describe("TestBroadcaster", () => {
 
 		expect(succeeding).toHaveBeenCalledWith({ data: "hello" });
 	});
+
+	test("preserves optional id on published records and delivered listener messages", async () => {
+		const broadcaster = new TestBroadcaster();
+		const received: Array<{ id?: string; event?: string; data: string }> = [];
+		broadcaster.subscribe("room:id", (message) => received.push(message));
+
+		await broadcaster.publish("room:id", { id: "99", event: "chat", data: "hi" });
+
+		expect(broadcaster.publishedTo("room:id")).toEqual([{ id: "99", event: "chat", data: "hi" }]);
+		expect(received).toEqual([{ id: "99", event: "chat", data: "hi" }]);
+	});
 });

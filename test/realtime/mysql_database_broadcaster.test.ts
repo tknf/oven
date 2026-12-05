@@ -522,4 +522,144 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseBroadcaster", () => {
 			unsub();
 		}
 	});
+
+	test("defers cold-start cursor initialization during active replay so concurrent publishes are never skipped", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 0,
+		});
+		await broadcaster.publish("room:1", { data: "before-sub" });
+
+		const originalQuery = ctx.connection.query.bind(ctx.connection);
+		let replayIntercepted = false;
+		let resolveGate: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		let markReplayRead: (() => void) | undefined;
+		const replayRead = new Promise<void>((resolve) => {
+			markReplayRead = resolve;
+		});
+
+		const querySpy = vi.spyOn(ctx.connection, "query").mockImplementation((async (
+			...args: Parameters<typeof originalQuery>
+		) => {
+			const [firstArg] = args;
+			const sqlText = (
+				typeof firstArg === "string"
+					? firstArg
+					: typeof firstArg === "object" &&
+						  firstArg !== null &&
+						  "sql" in firstArg &&
+						  typeof firstArg.sql === "string"
+						? firstArg.sql
+						: ""
+			).toLowerCase();
+			const result = await originalQuery(...args);
+			if (!replayIntercepted && sqlText.includes("created_at") && sqlText.includes("where")) {
+				replayIntercepted = true;
+				markReplayRead?.();
+				await gate;
+			}
+			return result;
+		}) as typeof ctx.connection.query);
+
+		const live: BroadcastMessage[] = [];
+		let unsub: (() => void) | undefined;
+		try {
+			unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+			const replayPromise = broadcaster.replay("room:1", "1");
+
+			await replayRead;
+			await broadcaster.publish("room:1", { data: "concurrent-live" });
+			await sleep(50);
+			resolveGate?.();
+
+			expect(await replayPromise).toEqual([]);
+			await vi.waitFor(() => expect(live.some((m) => m.data === "concurrent-live")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+		} finally {
+			resolveGate?.();
+			unsub?.();
+			querySpy.mockRestore();
+		}
+	});
+
+	test("replay avoids re-registering recently delivered gap IDs and never evicts live gaps", async () => {
+		const broadcaster = new MySqlDatabaseBroadcaster(ctx.db, schema.broadcasts, {
+			pollIntervalMs: 10,
+			commitLagMs: 1000,
+			pollLimit: 100,
+		});
+
+		await ctx.db.insert(schema.broadcasts).values({
+			id: 93,
+			channel: "room:1",
+			data: "base",
+			event: null,
+			createdAt: Date.now(),
+		});
+
+		const live: BroadcastMessage[] = [];
+		const unsub = broadcaster.subscribe("room:1", (m) => live.push(m));
+		try {
+			await sleep(40);
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 96,
+				channel: "room:1",
+				data: "m-96",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "96")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 95,
+				channel: "room:1",
+				data: "m-95",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "95")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			const liveRows = Array.from({ length: 64 }, (_, i) => ({
+				id: 102 + i * 2,
+				channel: "room:1",
+				data: `live-${102 + i * 2}`,
+				event: null,
+				createdAt: Date.now(),
+			}));
+			await ctx.db.insert(schema.broadcasts).values(liveRows);
+			await vi.waitFor(() => expect(live.some((m) => m.id === "228")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+
+			await broadcaster.replay("room:1", "93");
+			await ctx.db.insert(schema.broadcasts).values({
+				id: 101,
+				channel: "room:1",
+				data: "late-live-101",
+				event: null,
+				createdAt: Date.now(),
+			});
+			await vi.waitFor(() => expect(live.some((m) => m.id === "101")).toBe(true), {
+				timeout: 2000,
+				interval: 20,
+			});
+			await sleep(60);
+			expect(live.filter((m) => m.id === "95")).toHaveLength(1);
+			expect(live.filter((m) => m.id === "101")).toHaveLength(1);
+		} finally {
+			unsub();
+		}
+	});
 });

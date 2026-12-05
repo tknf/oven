@@ -165,6 +165,8 @@ export class SQLiteDatabaseBroadcaster<
 	private polling = false;
 	private pollGeneration = 0;
 	private cursor: number | undefined;
+	private activeReplays = 0;
+	private pendingReplayCursor: number | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private publishCount = 0;
 
@@ -247,28 +249,62 @@ export class SQLiteDatabaseBroadcaster<
 		if (parsedAfterId === null) return [];
 
 		const cutoff = Date.now() - this.retentionSeconds * 1000;
-		const rows = await this.db
-			.select({
-				id: this.table.id,
-				data: this.table.data,
-				event: this.table.event,
-			})
-			.from(this.table)
-			.where(
-				and(
-					eq(this.table.channel, channel),
-					gt(this.table.id, parsedAfterId),
-					gte(this.table.createdAt, cutoff),
-				),
-			)
-			.orderBy(asc(this.table.id))
-			.limit(this.pollLimit);
+		const generation = this.polling ? this.pollGeneration : null;
+		if (generation !== null) {
+			this.activeReplays += 1;
+		}
 
-		return rows.map((row) => ({
-			id: String(row.id),
-			data: row.data,
-			event: row.event ?? undefined,
-		}));
+		try {
+			const [maxRow] =
+				generation !== null
+					? await this.db.select({ maxId: max(this.table.id) }).from(this.table)
+					: [];
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				const snapshotMaxId = maxRow?.maxId ?? 0;
+				this.pendingReplayCursor =
+					this.pendingReplayCursor === undefined
+						? snapshotMaxId
+						: Math.min(this.pendingReplayCursor, snapshotMaxId);
+			}
+
+			const rows = await this.db
+				.select({
+					id: this.table.id,
+					data: this.table.data,
+					event: this.table.event,
+				})
+				.from(this.table)
+				.where(
+					and(
+						eq(this.table.channel, channel),
+						gt(this.table.id, parsedAfterId),
+						gte(this.table.createdAt, cutoff),
+					),
+				)
+				.orderBy(asc(this.table.id))
+				.limit(this.pollLimit);
+
+			return rows.map((row) => ({
+				id: String(row.id),
+				data: row.data,
+				event: row.event ?? undefined,
+			}));
+		} finally {
+			if (generation !== null && !this.isStaleGeneration(generation)) {
+				if (this.activeReplays > 0) {
+					this.activeReplays -= 1;
+				}
+				if (
+					this.activeReplays === 0 &&
+					this.cursor === undefined &&
+					this.pendingReplayCursor !== undefined
+				) {
+					this.cursor = this.pendingReplayCursor;
+					this.pendingReplayCursor = undefined;
+					this.scheduleNextPoll(0, generation);
+				}
+			}
+		}
 	}
 
 	/**
@@ -281,12 +317,16 @@ export class SQLiteDatabaseBroadcaster<
 		this.pollGeneration += 1;
 		this.polling = true;
 		this.cursor = undefined;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		this.scheduleNextPoll(0, this.pollGeneration);
 	}
 
 	private stopPolling(): void {
 		this.pollGeneration += 1;
 		this.polling = false;
+		this.activeReplays = 0;
+		this.pendingReplayCursor = undefined;
 		if (this.timer !== undefined) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
@@ -345,8 +385,9 @@ export class SQLiteDatabaseBroadcaster<
 		if (this.isStaleGeneration(generation)) return false;
 
 		if (this.cursor === undefined) {
+			if (this.activeReplays > 0) return false;
 			const [row] = await this.db.select({ maxId: max(this.table.id) }).from(this.table);
-			if (this.isStaleGeneration(generation)) return false;
+			if (this.isStaleGeneration(generation) || this.activeReplays > 0) return false;
 			this.cursor = row?.maxId ?? 0;
 			return false;
 		}
