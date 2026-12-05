@@ -6,7 +6,11 @@
  * millisecond timestamp). If an entry has expired by the time `get` is
  * called, it is deleted and `null` is returned (lazy cleanup).
  */
-import { assertValidWindowSeconds, parseFixedWindowState } from "./fixed_window_state.js";
+import {
+	assertValidWindowSeconds,
+	clampRateLimitCeiling,
+	parseFixedWindowState,
+} from "./fixed_window_state.js";
 import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
 
@@ -69,8 +73,10 @@ export class InMemoryKeyValueStore extends KeyValueStore implements AtomicFixedW
 			};
 		}
 
+		const limitCeiling = clampRateLimitCeiling(limit);
+
 		if (activeState) {
-			if (activeState.count >= limit) {
+			if (activeState.count >= limitCeiling) {
 				return {
 					allowed: false,
 					count: activeState.count,

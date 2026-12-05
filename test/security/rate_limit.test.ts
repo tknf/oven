@@ -15,6 +15,7 @@ import { bigint, pgTable, text as pgText } from "drizzle-orm/pg-core";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { MAX_WINDOW_SECONDS } from "../../src/kv/fixed_window_state.js";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
 import type { PgKeyValueRecordTable } from "../../src/kv/pg_database_key_value_store.js";
 import { PgDatabaseKeyValueStore } from "../../src/kv/pg_database_key_value_store.js";
@@ -62,7 +63,14 @@ describe("rateLimit middleware", () => {
 			);
 		}
 
-		for (const badWindow of [0, -10, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+		for (const badWindow of [
+			0,
+			-10,
+			0.5,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			MAX_WINDOW_SECONDS + 1,
+		]) {
 			expect(() => rateLimit({ limiter, keys, limit: 5, windowSeconds: badWindow })).toThrow(
 				RangeError,
 			);
@@ -312,5 +320,29 @@ describe("rateLimit middleware", () => {
 			sqliteClient.close();
 			await pgClient.close();
 		}
+	});
+
+	test("keeps quota consumed when downstream handler throws and normalizes empty string keys instead of skipping", async () => {
+		const limiter = new RateLimiter(new InMemoryKeyValueStore());
+		const app = new Hono()
+			.onError((err, c) => c.text(err.message, 500))
+			.use(
+				rateLimit({
+					limiter,
+					keys: (c) => c.req.header("X-Client") ?? "",
+					limit: 1,
+					windowSeconds: 60,
+				}),
+			)
+			.post("/action", (c) => {
+				if (c.req.query("fail") === "1") throw new Error("handler failed");
+				return c.text("ok");
+			});
+
+		const errRes = await app.request("http://localhost/action?fail=1", { method: "POST" });
+		expect(errRes.status).toBe(500);
+
+		const throttled = await app.request("http://localhost/action", { method: "POST" });
+		expect(throttled.status).toBe(429);
 	});
 });

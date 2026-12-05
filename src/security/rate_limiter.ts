@@ -24,7 +24,11 @@
  * window, `state.resetAt <= nowSeconds` still starts a fresh window on the
  * next attempt.
  */
-import { assertValidWindowSeconds, parseFixedWindowState } from "../kv/fixed_window_state.js";
+import {
+	assertValidWindowSeconds,
+	clampRateLimitCeiling,
+	parseFixedWindowState,
+} from "../kv/fixed_window_state.js";
 import type { KeyValueStore } from "../kv/key_value_store.js";
 import { isAtomicFixedWindowCounter } from "../kv/key_value_store.js";
 import { encodeBase64Url } from "../support/base64url.js";
@@ -128,16 +132,16 @@ export const normalizeRateLimitKey = async (
  * through unchanged without double-hashing.
  */
 const resolveStorageKey = async (key: string): Promise<string> => {
-	if (
-		key.length > 0 &&
-		key !== "." &&
-		key !== ".." &&
-		key.length <= MAX_DIRECT_KEY_LENGTH &&
-		encodeURIComponent(key).length <= MAX_DIRECT_KEY_LENGTH
-	) {
-		return key;
+	if (key.length > 0 && key !== "." && key !== ".." && key.length <= MAX_DIRECT_KEY_LENGTH) {
+		try {
+			if (encodeURIComponent(key).length <= MAX_DIRECT_KEY_LENGTH) {
+				return key;
+			}
+		} catch {
+			// Lone UTF-16 surrogates throw URIError in encodeURIComponent; fall through to hashing.
+		}
 	}
-	return normalizeRateLimitKey(key);
+	return normalizeRateLimitKey(key, { prefix: "ratelimit:raw" });
 };
 
 /** Manages per-key rate limiting backed by a `KeyValueStore`. */
@@ -171,6 +175,9 @@ export class RateLimiter {
 
 		const storageKey = await resolveStorageKey(key);
 		const { count } = await this.getWindowSnapshot(storageKey);
+		if (!Number.isFinite(limit) || limit <= 0) {
+			return true;
+		}
 		return count >= limit;
 	}
 
@@ -182,11 +189,11 @@ export class RateLimiter {
 	 */
 	async attempt(key: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {
 		const storageKey = await resolveStorageKey(key);
+		const safeLimit = Number.isFinite(limit) && limit > 0 ? clampRateLimitCeiling(limit) : 0;
 
 		if (isAtomicFixedWindowCounter(this.store)) {
 			const outcome = await this.store.consumeFixedWindow(storageKey, limit, windowSeconds);
 			const nowSeconds = Math.floor(Date.now() / 1000);
-			const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.ceil(limit) : 0;
 			return {
 				allowed: outcome.allowed,
 				limit: safeLimit,
@@ -199,7 +206,6 @@ export class RateLimiter {
 
 		const windowSec = assertValidWindowSeconds(windowSeconds);
 		const { nowSeconds, count, resetAt: storedResetAt } = await this.getWindowSnapshot(storageKey);
-		const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.ceil(limit) : 0;
 
 		if (!Number.isFinite(limit) || limit <= 0 || count >= limit) {
 			return {

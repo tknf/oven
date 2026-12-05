@@ -6,6 +6,7 @@
  */
 import type { Context, Env, MiddlewareHandler } from "hono";
 import { createMiddleware } from "hono/factory";
+import { assertValidWindowSeconds } from "../kv/fixed_window_state.js";
 import type { RateLimitKeyInput, RateLimiter, RateLimitResult } from "./rate_limiter.js";
 import { assertValidRateLimitPrefix, normalizeRateLimitKey } from "./rate_limiter.js";
 
@@ -51,6 +52,7 @@ export const rateLimit = <E extends Env = Env>(
 	if (!Number.isSafeInteger(options.windowSeconds) || options.windowSeconds < 1) {
 		throw new RangeError("rateLimit: windowSeconds must be a positive safe integer");
 	}
+	assertValidWindowSeconds(options.windowSeconds);
 	const prefix = assertValidRateLimitPrefix(options.prefix ?? "ratelimit");
 
 	return createMiddleware<E>(async (c, next) => {

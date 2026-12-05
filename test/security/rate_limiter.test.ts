@@ -11,6 +11,7 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle as drizzlePg } from "drizzle-orm/pglite";
 import { bigint, pgTable, text as pgText } from "drizzle-orm/pg-core";
+import { MAX_WINDOW_SECONDS } from "../../src/kv/fixed_window_state.js";
 import { KeyValueStore } from "../../src/kv/key_value_store.js";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
 import type { PgKeyValueRecordTable } from "../../src/kv/pg_database_key_value_store.js";
@@ -322,8 +323,10 @@ describe("RateLimiter#attempt and oversized/dot key safety", () => {
 		const store = new RecordingKeyValueStore();
 		const rateLimiter = new RateLimiter(store);
 
-		for (const unsafeKey of ["", ".", "..", "k".repeat(200), "é".repeat(50)]) {
-			const expectedStorageKey = await normalizeRateLimitKey(unsafeKey);
+		for (const unsafeKey of ["", ".", "..", "k".repeat(200), "é".repeat(50), "\uD800"]) {
+			const expectedStorageKey = await normalizeRateLimitKey(unsafeKey, {
+				prefix: "ratelimit:raw",
+			});
 			expect(await rateLimiter.isLimited(unsafeKey, 1, 60)).toBe(false);
 			expect(await rateLimiter.consume(unsafeKey, 1, 60)).toBe(true);
 			expect(store.peek(expectedStorageKey)).toBeDefined();
@@ -332,6 +335,46 @@ describe("RateLimiter#attempt and oversized/dot key safety", () => {
 			await rateLimiter.reset(unsafeKey);
 			expect(store.peek(expectedStorageKey)).toBeUndefined();
 		}
+
+		// Oversized raw keys do not collide with normalizeRateLimitKey's default "ratelimit" namespace.
+		const collidingPayload = "oversized-".repeat(20);
+		const normalizedMiddlewareKey = await normalizeRateLimitKey(collidingPayload);
+		expect(await rateLimiter.consume(collidingPayload, 1, 60)).toBe(true);
+		expect(await rateLimiter.consume(normalizedMiddlewareKey, 1, 60)).toBe(true);
+	});
+
+	test("handles NaN/huge limits fail-safely, oversized windowSeconds, non-integer JSON, and sub-second timestamps", async () => {
+		const store = new InMemoryKeyValueStore();
+		const rateLimiter = new RateLimiter(store);
+
+		await expect(rateLimiter.isLimited("nan-limit", Number.NaN, 60)).resolves.toBe(true);
+		await expect(rateLimiter.isLimited("inf-limit", Number.POSITIVE_INFINITY, 60)).resolves.toBe(
+			true,
+		);
+
+		const huge = await rateLimiter.attempt("huge-limit", 1e20, 60);
+		expect(huge).toMatchObject({
+			allowed: true,
+			limit: Number.MAX_SAFE_INTEGER,
+			remaining: Number.MAX_SAFE_INTEGER - 1,
+			count: 1,
+		});
+
+		await expect(rateLimiter.attempt("huge-window", 5, MAX_WINDOW_SECONDS + 1)).rejects.toThrow(
+			RangeError,
+		);
+
+		await store.set("float-corrupt", '{"count":1.5,"resetAt":9999999999}', 60);
+		await expect(rateLimiter.attempt("float-corrupt", 2, 60)).resolves.toMatchObject({
+			allowed: true,
+			count: 1,
+		});
+
+		vi.setSystemTime(new Date("2026-07-05T00:00:00.900Z"));
+		const subSecond = await rateLimiter.attempt("subsec", 2, 0.5);
+		const nowSec = Math.floor(Date.now() / 1000);
+		expect(subSecond.resetAt).toBe(nowSec + 1);
+		expect(subSecond.retryAfterSeconds).toBe(1);
 	});
 
 	test("enforces strict atomic limits under concurrent bursts with SQLite and PGlite stores", async () => {

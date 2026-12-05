@@ -220,6 +220,33 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseKeyValueStore", () => {
 			expect(allowedCounts).toEqual([1, 2, 3]);
 			expect(burst.filter((result) => !result.allowed)).toHaveLength(7);
 		});
+
+		test("works with custom table and SQL column names (live MySQL)", async () => {
+			await connection.query("DROP TABLE IF EXISTS custom_kv");
+			await connection.query(
+				"CREATE TABLE custom_kv (k VARCHAR(255) PRIMARY KEY, v VARCHAR(4096) NOT NULL, exp BIGINT)",
+			);
+			const customTable = mysqlTable("custom_kv", {
+				key: varchar("k", { length: 255 }).primaryKey(),
+				value: varchar("v", { length: 4096 }).notNull(),
+				expiresAt: bigint("exp", { mode: "number" }),
+			}) satisfies MySqlKeyValueRecordTable;
+			const db = drizzle(connection, { mode: "default" });
+			const store = new MySqlDatabaseKeyValueStore(db, customTable);
+
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: true,
+				count: 2,
+			});
+			await expect(store.consumeFixedWindow("k1", 2, 30)).resolves.toMatchObject({
+				allowed: false,
+				count: 2,
+			});
+		});
 	});
 });
 
@@ -262,6 +289,7 @@ class StubKeyValueSession extends MySqlSession<StubQueryResultHKT, StubPreparedQ
 		fields: PrepareQueryFields,
 	): PreparedQueryKind<TPrepared, T> {
 		const prepared = new StubPreparedQuery<T>(async () => {
+			await Promise.resolve();
 			this.queries.push(query);
 			const lowerSql = query.sql.toLowerCase();
 
@@ -277,45 +305,57 @@ class StubKeyValueSession extends MySqlSession<StubQueryResultHKT, StubPreparedQ
 				return [{ affectedRows: 1 }, []] as T["execute"];
 			}
 
-			if (lowerSql.startsWith("update ") && lowerSql.includes("concat(")) {
-				const [key, nowMs, nowSeconds, limit] = query.params;
+			if (lowerSql.startsWith("update ")) {
+				const isNullExpiry = lowerSql.includes(" is null");
+				const setClause = lowerSql.split(" where ")[0] ?? "";
+				const setsExpiresAt = setClause.includes("expires_at") || setClause.includes("`exp`");
+
+				if (setsExpiresAt) {
+					const value = query.params[0];
+					const newExpiresAt = query.params[1];
+					const key = query.params[2];
+					const expectedValue = query.params[3];
+					const expectedExpiresAt = isNullExpiry ? null : query.params[4];
+					if (
+						typeof value !== "string" ||
+						(newExpiresAt !== null && typeof newExpiresAt !== "number") ||
+						typeof key !== "string" ||
+						typeof expectedValue !== "string"
+					) {
+						return [{ affectedRows: 0 }, []] as T["execute"];
+					}
+					const existing = this.rows.get(key);
+					if (
+						!existing ||
+						existing.value !== expectedValue ||
+						existing.expiresAt !== expectedExpiresAt
+					) {
+						return [{ affectedRows: 0 }, []] as T["execute"];
+					}
+					this.rows.set(key, { key, value, expiresAt: newExpiresAt });
+					return [{ affectedRows: 1 }, []] as T["execute"];
+				}
+
+				const value = query.params[0];
+				const key = query.params[1];
+				const expectedValue = query.params[2];
+				const expectedExpiresAt = isNullExpiry ? null : query.params[3];
 				if (
+					typeof value !== "string" ||
 					typeof key !== "string" ||
-					typeof nowMs !== "number" ||
-					typeof nowSeconds !== "number" ||
-					typeof limit !== "number"
+					typeof expectedValue !== "string"
 				) {
 					return [{ affectedRows: 0 }, []] as T["execute"];
 				}
 				const existing = this.rows.get(key);
-				if (!existing) return [{ affectedRows: 0 }, []] as T["execute"];
-				if (existing.expiresAt !== null && existing.expiresAt <= nowMs) {
+				if (
+					!existing ||
+					existing.value !== expectedValue ||
+					existing.expiresAt !== expectedExpiresAt
+				) {
 					return [{ affectedRows: 0 }, []] as T["execute"];
 				}
-				const state = StubKeyValueSession.parseState(existing.value);
-				if (!state || state.resetAt <= nowSeconds || state.count >= limit) {
-					return [{ affectedRows: 0 }, []] as T["execute"];
-				}
-				existing.value = JSON.stringify({ count: state.count + 1, resetAt: state.resetAt });
-				return [{ affectedRows: 1 }, []] as T["execute"];
-			}
-
-			if (lowerSql.startsWith("update ")) {
-				const [value, expiresAt, key, nowMs, nowSeconds] = query.params as [
-					string,
-					number | null,
-					string,
-					number,
-					number,
-				];
-				const existing = this.rows.get(key);
-				if (!existing) return [{ affectedRows: 0 }, []] as T["execute"];
-				const unexpired = existing.expiresAt === null || existing.expiresAt > nowMs;
-				const state = StubKeyValueSession.parseState(existing.value);
-				const active = unexpired && state !== null && state.resetAt > nowSeconds;
-				if (active) return [{ affectedRows: 0 }, []] as T["execute"];
-
-				this.rows.set(key, { key, value, expiresAt });
+				this.rows.set(key, { key, value, expiresAt: existing.expiresAt });
 				return [{ affectedRows: 1 }, []] as T["execute"];
 			}
 
@@ -342,26 +382,6 @@ class StubKeyValueSession extends MySqlSession<StubQueryResultHKT, StubPreparedQ
 		throw new Error("StubKeyValueSession#transaction is not implemented");
 	}
 
-	private static parseState(raw: string): { count: number; resetAt: number } | null {
-		try {
-			const parsed: unknown = JSON.parse(raw);
-			if (
-				typeof parsed === "object" &&
-				parsed !== null &&
-				"count" in parsed &&
-				"resetAt" in parsed &&
-				typeof parsed.count === "number" &&
-				typeof parsed.resetAt === "number" &&
-				parsed.count >= 0
-			) {
-				return { count: parsed.count, resetAt: parsed.resetAt };
-			}
-			return null;
-		} catch {
-			return null;
-		}
-	}
-
 	private static projectRow(row: StubEntry, fields: PrepareQueryFields): Record<string, unknown> {
 		if (!fields) return { ...row };
 		const projected: Record<string, unknown> = {};
@@ -386,7 +406,7 @@ describe("MySqlDatabaseKeyValueStore#consumeFixedWindow (driver contract)", () =
 		vi.useRealTimers();
 	});
 
-	test("handles insert-win, increment-win, expired-reset-win, and at-limit rejection via mysql2 affectedRows", async () => {
+	test("handles insert-win, CAS increment-win, expired-reset-win, null expiresAt, custom table, and concurrent bursts via mysql2 affectedRows", async () => {
 		const session = new StubKeyValueSession();
 		const db = new MySqlDatabase<StubQueryResultHKT, StubPreparedQueryHKT>(
 			new MySqlDialect(),
@@ -403,7 +423,12 @@ describe("MySqlDatabaseKeyValueStore#consumeFixedWindow (driver contract)", () =
 
 		const second = await store.consumeFixedWindow("bucket", 2, 60);
 		expect(second).toEqual({ allowed: true, count: 2, resetAt: nowSeconds + 60 });
-		expect(session.queries.some((q) => q.sql.toLowerCase().includes("concat("))).toBe(true);
+		expect(
+			session.queries.some((q) => {
+				const s = q.sql.toLowerCase();
+				return s.startsWith("update ") && s.includes("`value` = ?");
+			}),
+		).toBe(true);
 
 		const limited = await store.consumeFixedWindow("bucket", 2, 60);
 		expect(limited).toEqual({ allowed: false, count: 2, resetAt: nowSeconds + 60 });
@@ -411,6 +436,49 @@ describe("MySqlDatabaseKeyValueStore#consumeFixedWindow (driver contract)", () =
 		vi.advanceTimersByTime(60_000);
 		const reset = await store.consumeFixedWindow("bucket", 2, 60);
 		expect(reset).toEqual({ allowed: true, count: 1, resetAt: nowSeconds + 120 });
+
+		// Rows with expiresAt = null use `expires_at is null` in CAS WHERE clauses.
+		session.rows.set("no-ttl", {
+			key: "no-ttl",
+			value: JSON.stringify({ count: 1, resetAt: Math.floor(Date.now() / 1000) + 60 }),
+			expiresAt: null,
+		});
+		const noTtlNext = await store.consumeFixedWindow("no-ttl", 2, 60);
+		expect(noTtlNext).toMatchObject({ allowed: true, count: 2 });
+		expect(session.queries.some((q) => q.sql.toLowerCase().includes(" is null"))).toBe(true);
+
+		session.rows.set("corrupt-no-ttl", { key: "corrupt-no-ttl", value: "bad", expiresAt: null });
+		await expect(store.consumeFixedWindow("corrupt-no-ttl", 2, 60)).resolves.toMatchObject({
+			allowed: true,
+			count: 1,
+		});
+
+		// Concurrent 10-way burst obeys limit=3 strictly via CAS retries without follow-up SELECT drift.
+		const burst = await Promise.all(
+			Array.from({ length: 10 }, () => store.consumeFixedWindow("burst", 3, 60)),
+		);
+		const allowedCounts = burst
+			.filter((result) => result.allowed)
+			.map((result) => result.count)
+			.sort((a, b) => a - b);
+		expect(allowedCounts).toEqual([1, 2, 3]);
+		expect(burst.filter((result) => !result.allowed)).toHaveLength(7);
+
+		// Custom table and SQL column names work identically.
+		const customTable = mysqlTable("custom_kv", {
+			key: varchar("k", { length: 255 }).primaryKey(),
+			value: varchar("v", { length: 4096 }).notNull(),
+			expiresAt: bigint("exp", { mode: "number" }),
+		}) satisfies MySqlKeyValueRecordTable;
+		const customStore = new MySqlDatabaseKeyValueStore(db, customTable);
+		await expect(customStore.consumeFixedWindow("ck", 1, 30)).resolves.toMatchObject({
+			allowed: true,
+			count: 1,
+		});
+		await expect(customStore.consumeFixedWindow("ck", 1, 30)).resolves.toMatchObject({
+			allowed: false,
+			count: 1,
+		});
 	});
 
 	test("throws when a non-mysql2 driver shape is returned without overriding rowsAffectedFrom, and works when overridden", async () => {

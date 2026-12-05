@@ -33,7 +33,11 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type { AnySQLiteColumn, SQLiteTable, TableConfig } from "drizzle-orm/sqlite-core";
 import type { FixedWindowState } from "./fixed_window_state.js";
-import { assertValidWindowSeconds, parseFixedWindowState } from "./fixed_window_state.js";
+import {
+	assertValidWindowSeconds,
+	clampRateLimitCeiling,
+	parseFixedWindowState,
+} from "./fixed_window_state.js";
 import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
 
@@ -115,7 +119,7 @@ export class SQLiteDatabaseKeyValueStore extends KeyValueStore implements Atomic
 			};
 		}
 
-		const limitCeiling = Math.ceil(limit);
+		const limitCeiling = clampRateLimitCeiling(limit);
 		const newResetAt = nowSeconds + windowSec;
 		const newExpiresAt = newResetAt * 1000;
 		const initialValue = JSON.stringify({ count: 1, resetAt: newResetAt });

@@ -246,5 +246,21 @@ describe("SQLiteDatabaseKeyValueStore", () => {
 				count: 2,
 			});
 		});
+
+		test("recovers from non-integer float JSON and clamps overly large limits", async () => {
+			const db = drizzle(client);
+			const store = new SQLiteDatabaseKeyValueStore(db, entriesTable);
+
+			await store.set("float-json", '{"count":1.5,"resetAt":9999999999}', 60);
+			await expect(store.consumeFixedWindow("float-json", 2, 60)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+
+			await expect(store.consumeFixedWindow("huge-limit", 1e20, 60)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+		});
 	});
 });

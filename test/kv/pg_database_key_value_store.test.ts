@@ -254,5 +254,21 @@ describe("PgDatabaseKeyValueStore", () => {
 				count: 2,
 			});
 		});
+
+		test("recovers from leading-zero corrupt JSON without jsonb cast errors and clamps large limits", async () => {
+			const db = drizzle(client);
+			const store = new PgDatabaseKeyValueStore(db, entriesTable);
+
+			await store.set("leading-zero", '{"count":01,"resetAt":9999999999}', 60);
+			await expect(store.consumeFixedWindow("leading-zero", 2, 60)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+
+			await expect(store.consumeFixedWindow("huge-limit", 1e20, 60)).resolves.toMatchObject({
+				allowed: true,
+				count: 1,
+			});
+		});
 	});
 });

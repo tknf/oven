@@ -26,16 +26,21 @@ import { and, eq, lte, sql } from "drizzle-orm";
 import { bigint, index, pgTable, text } from "drizzle-orm/pg-core";
 import type { AnyPgColumn, PgTable, TableConfig } from "drizzle-orm/pg-core";
 import type { FixedWindowState } from "./fixed_window_state.js";
-import { assertValidWindowSeconds, parseFixedWindowState } from "./fixed_window_state.js";
+import {
+	assertValidWindowSeconds,
+	clampRateLimitCeiling,
+	parseFixedWindowState,
+} from "./fixed_window_state.js";
 import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
 
 /**
  * Matches serialized `{ count, resetAt }` JSON before casting to `jsonb`,
- * keeping PostgreSQL from raising an error on corrupt or non-JSON values.
+ * keeping PostgreSQL from raising an error on corrupt or non-JSON values
+ * (including leading-zero tokens like `01`, which are invalid JSON).
  */
 const FIXED_WINDOW_JSON_PATTERN =
-	'^\\s*\\{\\s*("count"\\s*:\\s*[0-9]{1,15}\\s*,\\s*"resetAt"\\s*:\\s*[0-9]{1,15}|"resetAt"\\s*:\\s*[0-9]{1,15}\\s*,\\s*"count"\\s*:\\s*[0-9]{1,15})\\s*\\}\\s*$';
+	'^\\s*\\{\\s*("count"\\s*:\\s*(0|[1-9][0-9]{0,14})\\s*,\\s*"resetAt"\\s*:\\s*(0|[1-9][0-9]{0,14})|"resetAt"\\s*:\\s*(0|[1-9][0-9]{0,14})\\s*,\\s*"count"\\s*:\\s*(0|[1-9][0-9]{0,14}))\\s*\\}\\s*$';
 
 /**
  * Type of a Drizzle table holding the columns `PgDatabaseKeyValueStore`
@@ -117,7 +122,7 @@ export class PgDatabaseKeyValueStore<TQueryResult extends PgQueryResultHKT>
 			};
 		}
 
-		const limitCeiling = Math.ceil(limit);
+		const limitCeiling = clampRateLimitCeiling(limit);
 		const newResetAt = nowSeconds + windowSec;
 		const newExpiresAt = newResetAt * 1000;
 		const initialValue = JSON.stringify({ count: 1, resetAt: newResetAt });
