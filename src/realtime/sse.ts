@@ -142,7 +142,15 @@ export const broadcastSse = <E extends Env>(
 				options?.onError?.(new Error("SSE event id must not contain CR, LF, or NUL characters"));
 				return;
 			}
-			await stream.writeSSE({ data: message.data, event: message.event, id: message.id });
+			/**
+			 * Hono 5 writes `id: ` for an empty id, which resets the client's Last-Event-ID.
+			 * Omit it so every supported Hono version emits the same frame.
+			 */
+			await stream.writeSSE({
+				data: message.data,
+				event: message.event,
+				id: message.id === "" ? undefined : message.id,
+			});
 		};
 
 		const drain = async (): Promise<void> => {

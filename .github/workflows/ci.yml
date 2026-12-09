@@ -20,8 +20,15 @@ concurrency:
 
 jobs:
   ci:
-    name: Check, typecheck, test
+    name: Check, typecheck, test (hono ${{ matrix.hono }})
     runs-on: ubuntu-latest
+    # The peer range covers Hono 4 and 5. "locked" runs the lockfile version;
+    # the other entry swaps in the lowest supported Hono 4 release before the
+    # typecheck and tests.
+    strategy:
+      fail-fast: false
+      matrix:
+        hono: [locked, 4.12.27]
     # MySQL adapter tests (model / kv / session / jobs / audit / realtime) are
     # gated behind OVEN_MYSQL_TEST_URL and otherwise skipped. A service container
     # provides a real server so they run in CI; each test provisions its own
@@ -57,6 +64,10 @@ jobs:
       - name: Check (format, lint, types)
         run: vp check
 
+      - name: Install the lowest supported Hono 4
+        if: matrix.hono != 'locked'
+        run: vp add -D hono@${{ matrix.hono }}
+
       # Type-only check via tsc --noEmit (package.json scripts)
       - name: Typecheck
         run: vp run typecheck
@@ -71,4 +82,5 @@ jobs:
 
       # Build the library so a packaging break fails CI, not the release run.
       - name: Build
+        if: matrix.hono == 'locked'
         run: vp pack

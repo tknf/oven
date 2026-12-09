@@ -8,7 +8,8 @@ subpath export (`@tknf/oven/<name>`).
 
 - [Getting started](./getting-started.md) — install oven and write your
   first route module and layout; follow the
-  [application structure](./getting-started.md#application-structure) and feature-selection conventions.
+  [application structure](./getting-started.md#application-structure) and feature-selection conventions,
+  and check the [Hono 5 upgrade notes](./getting-started.md#upgrading-to-hono-5).
 - [Concepts](./concepts.md) — the design principles, the request lifecycle,
   dependency injection, and the full subpath export map.
 

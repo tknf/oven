@@ -33,7 +33,7 @@ Routes are plain Hono apps written as method chains, so Hono's `hc` client and `
 pnpm add @tknf/oven hono drizzle-orm
 ```
 
-Peer dependencies: `hono@^4.12.27` and `drizzle-orm@^0.45.2` are required. Add `@libsql/client@^0.17.4` for SQLite (Turso/libSQL) and `@cloudflare/workers-types@^5.0.0` if you deploy to Cloudflare Workers. This package is ESM-only. See [`docs/getting-started.md`](docs/getting-started.md) for a full walkthrough.
+Peer dependencies: `hono` (`^4.12.27 || ^5.0.0`) and `drizzle-orm@^0.45.2` are required. Add `@libsql/client@^0.17.4` for SQLite (Turso/libSQL) and `@cloudflare/workers-types@^5.0.0` if you deploy to Cloudflare Workers. This package is ESM-only. See [`docs/getting-started.md`](docs/getting-started.md) for a full walkthrough.
 
 ## Documentation
 

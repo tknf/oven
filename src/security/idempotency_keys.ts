@@ -469,6 +469,17 @@ export class IdempotencyKeys<E extends Env = Env> {
 		}
 
 		const bodyCache = c.req.bodyCache;
+		/**
+		 * Parsed form data comes first so the hash stays independent of the multipart
+		 * boundary. Hono 5 also caches the raw bytes as `arrayBuffer` after a form parse,
+		 * while Hono 4 caches only the first representation that was read.
+		 */
+		if (bodyCache.formData !== undefined) {
+			const formData = await Promise.resolve(bodyCache.formData);
+			const serialized = await serializeFormDataBounded(formData, this.maxRequestBodyBytes);
+			if (!serialized.ok) return { ok: false };
+			return { ok: true, hash: await sha256HexBytes(serialized.bytes) };
+		}
 		if (bodyCache.arrayBuffer !== undefined) {
 			const bytes = new Uint8Array(await Promise.resolve(bodyCache.arrayBuffer));
 			if (bytes.byteLength > this.maxRequestBodyBytes) return { ok: false };
@@ -489,13 +500,8 @@ export class IdempotencyKeys<E extends Env = Env> {
 			copy.set(encoded);
 			return { ok: true, hash: await sha256HexBytes(copy) };
 		}
-		if (bodyCache.formData !== undefined) {
-			const formData = await Promise.resolve(bodyCache.formData);
-			const serialized = await serializeFormDataBounded(formData, this.maxRequestBodyBytes);
-			if (!serialized.ok) return { ok: false };
-			return { ok: true, hash: await sha256HexBytes(serialized.bytes) };
-		}
-		if (bodyCache.json !== undefined) {
+		/** Hono 4 caches a `c.req.json()` read as `json`; Hono 5 caches its text instead. */
+		if ("json" in bodyCache && bodyCache.json !== undefined) {
 			const encoded = textEncoder.encode(JSON.stringify(await Promise.resolve(bodyCache.json)));
 			if (encoded.byteLength > this.maxRequestBodyBytes) return { ok: false };
 			const copy = new Uint8Array(encoded.byteLength);

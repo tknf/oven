@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Widened the `hono` peer dependency to `^4.12.27 || ^5.0.0`. `IdempotencyKeys` (`@tknf/oven/security`) now hashes parsed multipart form data before cached raw bytes, so Hono 5 replays stay independent of the multipart boundary, and `broadcastSse` (`@tknf/oven/realtime`) keeps omitting the `id:` line for an empty `BroadcastMessage#id` on Hono 5.
+
 ## [4.0.0] - 2026-12-06
 
 ### Added
