@@ -415,10 +415,12 @@ const combineWhere = (...conditions: (SQL | undefined)[]): SQL | undefined => {
 const buildExportHref = (
 	basePath: string,
 	resourceKey: string,
-	currentQuery: Record<string, string>,
+	currentQuery: Record<string, string | undefined>,
 ): string => {
-	const params = new URLSearchParams(currentQuery);
-	params.delete("p");
+	const params = new URLSearchParams();
+	for (const [name, value] of Object.entries(currentQuery)) {
+		if (value !== undefined && name !== "p") params.append(name, value);
+	}
 	const qs = params.toString();
 	const base = adminResourcePathFor(basePath, resourceKey, "export");
 	return qs ? `${base}?${qs}` : base;

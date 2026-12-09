@@ -239,7 +239,7 @@ importers:
         version: 0.5.4
       '@hono/vite-dev-server':
         specifier: ^0.26.0
-        version: 0.26.0(hono@4.12.27)(miniflare@4.20260701.0)(wrangler@4.107.0(@cloudflare/workers-types@5.20260705.1))
+        version: 0.26.0(hono@5.0.0)(miniflare@4.20260701.0)(wrangler@4.107.0(@cloudflare/workers-types@5.20260705.1))
       '@libsql/client':
         specifier: ^0.17.4
         version: 0.17.4
@@ -250,8 +250,8 @@ importers:
         specifier: ^0.45.2
         version: 0.45.2(@cloudflare/workers-types@5.20260705.1)(@electric-sql/pglite@0.5.4)(@libsql/client@0.17.4)(mysql2@3.22.5(@types/node@26.1.0))
       hono:
-        specifier: ^4.12.27
-        version: 4.12.27
+        specifier: ^5.0.0
+        version: 5.0.0
       mysql2:
         specifier: ^3.22.5
         version: 3.22.5(@types/node@26.1.0)
@@ -303,6 +303,7 @@ packages:
 
   '@cloudflare/vitest-pool-workers@0.17.0':
     resolution: {integrity: sha512-fNNXG11SLN+wjjYq9HWxBVtkZwAjbGJeAEz2vU55bsAizJihUXd8FYa7RS2G5PRy4u7JQpK11Qgm9Ubfp2oQ1Q==}
+    deprecated: '@cloudflare/vitest-pool-workers has been renamed to @cloudflare/vitest-plugin. This package will not receive future updates.'
     peerDependencies:
       '@vitest/runner': ^4.1.0
       '@vitest/snapshot': ^4.1.0
@@ -386,11 +387,11 @@ packages:
 
   '@esbuild-kit/core-utils@3.3.2':
     resolution: {integrity: sha512-sPRAnw9CdSsRmEtnsl2WXWdyquogVpB3yZ3dgwJfe8zrOzTsV7cJvmwrKVa+0ma5BoiGJ+BoqkMvawbayKUsqQ==}
-    deprecated: 'Merged into tsx: https://tsx.is'
+    deprecated: 'Merged into tsx: https://tsx.hirok.io'
 
   '@esbuild-kit/esm-loader@2.6.5':
     resolution: {integrity: sha512-FxEMIkJKnodyA1OaCUoEvbYRkoZlLZ4d/eXFu9Fh8CbBBgP5EmZxrfTRyN0qpXZ4vOvqnE5YdRdcrmUUXuU+dA==}
-    deprecated: 'Merged into tsx: https://tsx.is'
+    deprecated: 'Merged into tsx: https://tsx.hirok.io'
 
   '@esbuild/aix-ppc64@0.25.12':
     resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
@@ -1638,9 +1639,9 @@ packages:
   get-tsconfig@4.14.0:
     resolution: {integrity: sha512-yTb+8DXzDREzgvYmh6s9vHsSVCHeC0G3PI5bEXNBHtmshPnO+S5O7qgLEOn0I5QvMy6kpZN8K1NKGyilLb93wA==}
 
-  hono@4.12.27:
-    resolution: {integrity: sha512-1yrb/+w6HWQJrUCLkJ2IF5jNIPvvFkblV5RNOYl6bV+OA6p9GLcMpHFFGTosSvHvcAUibuUukRqhlYI4z32C7Q==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.0:
+    resolution: {integrity: sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==}
+    engines: {node: '>=22.12.0'}
 
   iconv-lite@0.7.3:
     resolution: {integrity: sha512-IKXpvIzjnC9XTAUbVBcMfGS0EPaIXtW6v+zr+RRp+hqULEpo0owZax6wyRwPOJbWbzjYspQwusTsfVr0ifh4uQ==}
@@ -2307,14 +2308,14 @@ snapshots:
   '@esbuild/win32-x64@0.28.1':
     optional: true
 
-  '@hono/node-server@1.19.14(hono@4.12.27)':
+  '@hono/node-server@1.19.14(hono@5.0.0)':
     dependencies:
-      hono: 4.12.27
+      hono: 5.0.0
 
-  '@hono/vite-dev-server@0.26.0(hono@4.12.27)(miniflare@4.20260701.0)(wrangler@4.107.0(@cloudflare/workers-types@5.20260705.1))':
+  '@hono/vite-dev-server@0.26.0(hono@5.0.0)(miniflare@4.20260701.0)(wrangler@4.107.0(@cloudflare/workers-types@5.20260705.1))':
     dependencies:
-      '@hono/node-server': 1.19.14(hono@4.12.27)
-      hono: 4.12.27
+      '@hono/node-server': 1.19.14(hono@5.0.0)
+      hono: 5.0.0
       minimatch: 9.0.9
     optionalDependencies:
       miniflare: 4.20260701.0
@@ -2925,7 +2926,7 @@ snapshots:
     dependencies:
       resolve-pkg-maps: 1.0.0
 
-  hono@4.12.27: {}
+  hono@5.0.0: {}
 
   iconv-lite@0.7.3:
     dependencies:

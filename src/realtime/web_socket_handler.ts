@@ -1,6 +1,6 @@
 /**
  * The WebSocket upgrade mechanism itself (`upgradeWebSocket` from
- * `hono/cloudflare-workers`, `@hono/node-ws`, etc.) differs per runtime, and
+ * `@hono/cloudflare-workers`, `@hono/node-ws`, etc.) differs per runtime, and
  * per the principle "do not abstract the execution platform itself for a
  * specific platform," oven does not reimplement it. What is abstracted is the
  * more general concept above it, namely "how per-connection event hooks are
@@ -41,7 +41,7 @@ export abstract class WebSocketHandler<E extends Env = Env> {
 
 	/**
 	 * Takes the runtime's `upgradeWebSocket` (injected from
-	 * `hono/cloudflare-workers`, `@hono/node-ws`, etc.) and returns a Hono
+	 * `@hono/cloudflare-workers`, `@hono/node-ws`, etc.) and returns a Hono
 	 * middleware wired up to each hook.
 	 *
 	 * ```ts

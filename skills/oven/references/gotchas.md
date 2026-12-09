@@ -1,5 +1,14 @@
 # Gotchas and security defaults
 
+- **oven supports Hono 4 and 5; Hono 5's own breaking changes still apply.**
+  Under Hono 5, import runtime adapters from `@hono/*` (for example
+  `upgradeWebSocket` from `@hono/cloudflare-workers`), expect Hono
+  `setSignedCookie()` cookies issued under Hono 4 to read as missing, type
+  `c.req.json()` (now `unknown`) and keyless `c.req.query()` values (may be
+  `undefined`), and do not pass `undefined` to `c.json()`. oven's own session,
+  remember-token, and CSRF cookies are unaffected. See
+  `docs/getting-started.md#upgrading-to-hono-5`.
+
 - **`secure` cookie attribute is OFF by default** (session cookie, remember
   token). Set `secure: true` explicitly in production via the cookie options,
   and prefer a `__Host-` prefix when untrusted subdomains share the apex

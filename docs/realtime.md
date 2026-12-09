@@ -131,7 +131,7 @@ export const channelAuthorizer = new ChannelAuthorizer<AppEnv>({
 ```ts
 // src/domains/rooms/socket_routes.ts
 import { Hono } from "hono";
-import { upgradeWebSocket } from "hono/cloudflare-workers";
+import { upgradeWebSocket } from "@hono/cloudflare-workers";
 import { BroadcastWebSocket } from "@tknf/oven/realtime";
 import type { AppEnv } from "../../env.js";
 import { broadcaster } from "../../lib/broadcaster.js";
@@ -145,6 +145,10 @@ const socket = new BroadcastWebSocket<AppEnv>({
 
 export const roomSocketRoutes = new Hono<AppEnv>().get("/ws", socket.middleware(upgradeWebSocket));
 ```
+
+Hono 5 ships the Cloudflare Workers adapter as the separate
+`@hono/cloudflare-workers` package. On Hono 4, import `upgradeWebSocket` from
+`hono/cloudflare-workers` instead.
 
 If `authorize` returns `false`, the connection is closed with close code
 `1008` (Policy Violation) and `channels` is never subscribed.

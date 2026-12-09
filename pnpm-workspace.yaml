@@ -4,6 +4,7 @@ allowBuilds:
   workerd: true
 minimumReleaseAgeExclude:
   - "@cloudflare/workers-types@5.20260705.1"
+  - hono@5.0.0
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@0.2.2
   vitest: 4.1.9

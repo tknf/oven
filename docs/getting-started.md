@@ -19,7 +19,7 @@ For the design rationale behind the APIs used here, see [Concepts](./concepts.md
 
   | Package | Version | Required? |
   | --- | --- | --- |
-  | `hono` | `^4.12.27` | always |
+  | `hono` | `^4.12.27 \|\| ^5.0.0` | always |
   | `drizzle-orm` | `^0.45.2` | always |
   | `@libsql/client` | `^0.17.4` | optional (SQLite/libSQL adapters) |
   | `@cloudflare/workers-types` | `^5.0.0` | optional (only for Cloudflare Workers projects) |
@@ -271,6 +271,36 @@ declare module "hono" {
 page-specific `<meta>`/`<link>` elements. Deeper layouts (e.g. an
 `AdminLayout` wrapping a `BaseLayout`) are function composition. A layout used
 by several domains belongs in `src/layouts/`.
+
+## Upgrading to Hono 5
+
+oven supports both Hono 4 (`^4.12.27`) and Hono 5, and no oven API changes
+when you upgrade. Hono 5 itself has breaking changes that affect application
+code. Check these before you bump `hono`:
+
+- **Runtime.** Hono 5 is ESM-only and requires Node.js 22.12 or later. Set
+  TypeScript `moduleResolution` to `bundler`, `node16`, or `nodenext`.
+- **Runtime adapters.** `hono/cloudflare-workers`, `hono/bun`, and the other
+  `hono/<runtime>` adapters moved to `@hono/*` packages. For example, import
+  `upgradeWebSocket` from `@hono/cloudflare-workers` (see
+  [Realtime](./realtime.md)).
+- **Signed cookies.** Hono's `setSignedCookie()` and `getSignedCookie()` now
+  sign the cookie name with the value, so signed cookies issued under Hono 4
+  fail verification and read as missing. oven's session, remember-token, and
+  CSRF cookies do not use these helpers and are unaffected.
+- **Errors.** A non-`Error` value thrown from a handler or middleware now
+  reaches `app.onError()` wrapped in an `Error`, with the original value in
+  `err.cause`. `c.json(undefined)` throws a `TypeError`.
+- **Request types.** `c.req.json()` returns `Promise<unknown>`, and
+  `c.req.query()` / `c.req.queries()` without a key may contain `undefined`
+  values. Pass a type argument, or validate the input with a Standard Schema
+  validator such as [`Form#validate`](./forms.md).
+- **Routing.** A `*` at the end of a path segment matches in every router and
+  may match nothing; a `*` in the middle of a segment is no longer a
+  wildcard.
+
+See the [Hono migration guide](https://github.com/honojs/hono/blob/main/docs/MIGRATION.md)
+for the full list.
 
 ## Development commands
 
