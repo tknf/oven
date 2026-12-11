@@ -254,6 +254,10 @@ bodyLimitBytes })`) ahead of every request-processing middleware, including
   timeout, and header-injection validation are inherited. See `docs/mailer.md`'s
   complete `ResendMailer` example for a copy-paste starting point (field
   mapping, Base64 attachment encoding, `ScopedValueAccessor` API-key wiring).
+- **Construct loggers with `redact: true`** (`new ConsoleLogger(fields, { redact: true })`).
+  Masking matches key names and recurses into plain objects and arrays. Omitting
+  `redact` logs fields unmasked with a one-time warning (deprecated; the next
+  major will mask by default).
 - **`@tknf/oven/admin` also ships operator accounts to back `auth`** —
   `SQLiteAdminAccounts`/`PgAdminAccounts`/`MySqlAdminAccounts` over a shipped
   users table (`sqliteAdminUsersTable()` etc., or spread
