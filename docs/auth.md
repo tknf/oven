@@ -243,8 +243,27 @@ const ok = await verifyPassword("correct horse battery staple", stored);
 ```
 
 To prevent account-enumeration via response-time differences, always call
-`verifyPassword` against a fixed dummy hash even when the account doesn't
-exist, so PBKDF2 always runs the same amount of work.
+`verifyPassword` against a dummy hash even when the account doesn't exist,
+generated with the same `iterations` as stored hashes, so PBKDF2 always runs
+the same amount of work.
+
+**Moving stored hashes to new settings as users sign in:**
+
+```ts
+import { hashPassword, needsRehash, verifyPassword } from "@tknf/oven/auth";
+
+const iterations = 600_000; // Node only; workerd caps PBKDF2 at 100,000
+if (await verifyPassword(password, account.passwordHash)) {
+  if (needsRehash(account.passwordHash, { iterations })) {
+    await accounts.updatePasswordHash(account.id, await hashPassword(password, { iterations }));
+  }
+  // ... sign in
+}
+```
+
+`needsRehash` returns `true` for a different scheme, a different iteration
+count, or a malformed string. `{SQLite,Pg,MySql}AdminAccounts#authenticate`
+already does this with its own `iterations` option.
 
 **"Remember me" login persistence, integrated with `Guard`:**
 
