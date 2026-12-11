@@ -167,9 +167,10 @@
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
-  routes are verified. Without it, a one-time `console.warn` fires on the first
-  unsafe request; the `accounts` option requires `csrf` (the constructor
-  throws).
+  routes are verified, or pass `csrf: false` when CSRF is verified upstream.
+  When omitted, a one-time `console.warn` fires on the first unsafe request
+  (omission is deprecated; the next major will require `Csrf` or `false`); the
+  `accounts` option requires a `Csrf` (the constructor throws).
 - **`AdminPanel`'s header user-tools block is opt-in** — inject
   `userTools: (c) => ({ greeting?, links? })` to render a greeting plus links
   (e.g. "View site" / "Log out") in the header. Omit it and nothing renders

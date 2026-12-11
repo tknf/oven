@@ -12,7 +12,7 @@ import type { Env } from "hono";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { testClient } from "hono/testing";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { AdminPanel } from "../../src/admin/admin_panel.js";
 import type { AdminAuditRow, AdminJobRow } from "../../src/admin/admin_types.js";
 import { SQLiteAuditLog } from "../../src/audit/sqlite_audit_log.js";
@@ -530,6 +530,24 @@ describe("AdminPanel", () => {
 			expect(warnSpy.mock.calls[0]?.[0]).toContain("csrf");
 
 			warnSpy.mockRestore();
+		});
+
+		test("csrf: false passes writes through without a warning or a hidden input", async () => {
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+			onTestFinished(() => warnSpy.mockRestore());
+			const app = new Hono();
+			const console_ = buildFakeJobsConsole();
+			app.route(
+				"/admin",
+				new AdminPanel({ authorize: () => true, csrf: false, jobs: { console: console_ } }),
+			);
+
+			const page = await app.request("/admin/jobs");
+			const res = await app.request("/admin/jobs/job-2/retry", { method: "POST" });
+
+			expect(await page.text()).not.toContain("csrf_token");
+			expect(res.status).toBe(303);
+			expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining("csrf"));
 		});
 
 		test("GET /admin/jobs form includes the csrf_token hidden input when csrf is injected", async () => {
