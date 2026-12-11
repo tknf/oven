@@ -69,9 +69,10 @@ export const hashPassword = async (
  * rather than throwing.
  *
  * Usage guide: even when an account does not exist, call this function against
- * a fixed dummy hash (pre-generated with `hashPassword`) so that PBKDF2 always
- * runs. This prevents account enumeration (guessing whether a user exists)
- * via response-time differences.
+ * a dummy hash generated with `hashPassword` and the same `iterations` as
+ * stored hashes, so that PBKDF2 always runs the same amount of work. This
+ * prevents account enumeration (guessing whether a user exists) via
+ * response-time differences.
  */
 export const verifyPassword = async (password: string, stored: string): Promise<boolean> => {
 	const parts = stored.split("$");
@@ -91,4 +92,19 @@ export const verifyPassword = async (password: string, stored: string): Promise<
 	} catch {
 		return false;
 	}
+};
+
+/**
+ * Returns `true` when `stored` was not produced by `hashPassword` with the
+ * given options: a different scheme, a different iteration count (defaults
+ * to 100,000, the same default as `hashPassword`), or a malformed string.
+ *
+ * Call it after a successful `verifyPassword`, while the plaintext password
+ * is still available, and store `hashPassword(password, options)` when it
+ * returns `true`. Existing hashes then move to new settings as users sign in.
+ */
+export const needsRehash = (stored: string, options?: { iterations?: number }): boolean => {
+	const parts = stored.split("$");
+	if (parts.length !== 4 || parts[0] !== "pbkdf2") return true;
+	return Number(parts[1]) !== (options?.iterations ?? ITERATIONS);
 };

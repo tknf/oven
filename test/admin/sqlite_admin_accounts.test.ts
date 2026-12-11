@@ -130,6 +130,21 @@ describe("SQLiteAdminAccounts", () => {
 		expect(iterations).toEqual([1_234, 1_234, 1_234]);
 	});
 
+	test("authenticate re-hashes a password stored with other iterations", async () => {
+		await new SQLiteAdminAccounts(ctx.db, schema.adminUsers, { iterations: 1_000 }).createUser({
+			username: "alice",
+			password: "password-1",
+		});
+		const users = new SQLiteAdminAccounts(ctx.db, schema.adminUsers, { iterations: 2_000 });
+
+		const row = await users.authenticate({ username: "alice", password: "password-1" });
+
+		expect(row?.passwordHash.startsWith("pbkdf2$2000$")).toBe(true);
+		const stored = await users.findByUsername("alice");
+		expect(stored?.passwordHash).toBe(row?.passwordHash);
+		expect(await users.authenticate({ username: "alice", password: "password-1" })).not.toBeNull();
+	});
+
 	test("createUser rejects a password longer than 1024 characters", async () => {
 		await expect(
 			accounts().createUser({ username: "alice", password: "a".repeat(1025) }),
