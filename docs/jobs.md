@@ -163,6 +163,20 @@ const controller = new AbortController();
 await worker.run({ signal: controller.signal, intervalMs: 1000, maxErrorBackoffMs: 30_000 });
 ```
 
+By default every worker selects the same top candidates and claims each one
+with a conditional `UPDATE`, so with many concurrent workers most claims lose
+the race and are skipped. `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker`
+accept `skipLocked: true` (`LockingDatabaseJobWorkerOptions`), which claims
+each row in its own transaction with `SELECT ... FOR UPDATE SKIP LOCKED`
+(PostgreSQL 9.5+, MySQL 8.0+) so concurrent workers take different rows. It
+needs a driver with interactive transactions and a connection pool (one
+connection shared by concurrent workers serializes or breaks their
+transactions):
+
+```ts
+const worker = new PgDatabaseJobWorker(db, pgJobsTable(), registry, { skipLocked: true });
+```
+
 Use the matching `{Pg,SQLite,MySql}JobsConsole` to inspect/operate on the
 table directly (`listPending`, `listFailed`, `retryFailed(id)`,
 `deleteJob(id)`) — it has no HTTP or HTML surface of its own; wiring it
