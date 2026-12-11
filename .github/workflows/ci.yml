@@ -20,15 +20,20 @@ concurrency:
 
 jobs:
   ci:
-    name: Check, typecheck, test (hono ${{ matrix.hono }})
+    name: Check, typecheck, test (node ${{ matrix.node }}, hono ${{ matrix.hono }})
     runs-on: ubuntu-latest
     # The peer range covers Hono 4 and 5. "locked" runs the lockfile version;
     # the other entry swaps in the lowest supported Hono 4 release before the
-    # typecheck and tests.
+    # typecheck and tests. engines.node is >=22.12.0, so Node 22 runs every
+    # Hono entry and Node 24 runs the lockfile version.
     strategy:
       fail-fast: false
       matrix:
+        node: ["22"]
         hono: [locked, 4.12.27]
+        include:
+          - node: "24"
+            hono: locked
     # MySQL adapter tests (model / kv / session / jobs / audit / realtime) are
     # gated behind OVEN_MYSQL_TEST_URL and otherwise skipped. A service container
     # provides a real server so they run in CI; each test provisions its own
@@ -54,7 +59,7 @@ jobs:
       # downloaded by vp according to the devEngines.packageManager declaration.
       - uses: voidzero-dev/setup-vp@v1
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: true
 
       - name: Install dependencies
@@ -82,5 +87,5 @@ jobs:
 
       # Build the library so a packaging break fails CI, not the release run.
       - name: Build
-        if: matrix.hono == 'locked'
+        if: matrix.hono == 'locked' && matrix.node == '22'
         run: vp pack
