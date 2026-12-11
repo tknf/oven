@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `cacheFragment` (`@tknf/oven/view`) now stores fragments in a tagged envelope and re-renders when the key holds any other value, so a string another `Cache#put` wrote under the same key is never returned as raw HTML. A fragment containing a CSRF token field is returned without being cached, with a one-time warning. Fragments cached by an earlier version are re-rendered once.
 - `KeyValueSessionStorage#get` now reads the key again before its TTL refresh write, so a session destroyed after the first read is no longer resurrected by the refresh (best-effort on a non-atomic `KeyValueStore`).
 - `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now verifies an unknown username against a dummy hash generated with the instance's `iterations` option instead of a fixed 100,000-iteration hash, so a custom iteration count no longer reveals whether a username exists through response time.
 
