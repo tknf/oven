@@ -44,6 +44,7 @@ import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 import { JobPayloadValidationError } from "./job.js";
 import type { SQLiteJobRecordTable } from "./sqlite_database_job_queue.js";
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
+import { resolveLeaseRenewalMs, startLeaseRenewal } from "./lease_renewal.js";
 
 export type DatabaseJobWorkerOptions = {
 	/** Maximum retry count (including the initial attempt). Default 5. Once reached, `failedAt` is set and the row is no longer processed. */
@@ -60,6 +61,15 @@ export type DatabaseJobWorkerOptions = {
 	 * dead), allowing another worker to re-claim it. Default 300 seconds.
 	 */
 	visibilityTimeoutSeconds?: number;
+	/**
+	 * How often, in seconds, a running job renews its claim (moves `lockedAt`
+	 * forward) so a job that runs longer than `visibilityTimeoutSeconds` is not
+	 * re-claimed by another worker. Defaults to a third of
+	 * `visibilityTimeoutSeconds`. Pass `false` to disable renewal, which
+	 * restores the earlier behavior: a job still running after the timeout may
+	 * run again on another worker.
+	 */
+	leaseRenewalSeconds?: number | false;
 	/** Maximum number of rows `runOnce` processes per call. Default 10. */
 	batchSize?: number;
 };
@@ -121,6 +131,7 @@ export class SQLiteDatabaseJobWorker<
 	private readonly backoffSeconds: (attempt: number) => number;
 	private readonly visibilityTimeoutSeconds: number;
 	private readonly batchSize: number;
+	private readonly leaseRenewalMs: number | undefined;
 	private readonly hooks: DatabaseJobWorkerHooks;
 
 	constructor(
@@ -135,6 +146,10 @@ export class SQLiteDatabaseJobWorker<
 		this.visibilityTimeoutSeconds =
 			options.visibilityTimeoutSeconds ?? DEFAULT_VISIBILITY_TIMEOUT_SECONDS;
 		this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
+		this.leaseRenewalMs = resolveLeaseRenewalMs(
+			options.leaseRenewalSeconds,
+			this.visibilityTimeoutSeconds,
+		);
 		this.hooks = hooks;
 	}
 
@@ -300,20 +315,39 @@ export class SQLiteDatabaseJobWorker<
 			return;
 		}
 
+		const renewal = startLeaseRenewal(claimedAt, this.leaseRenewalMs, async (current, next) => {
+			const renewed = await this.db
+				.update(this.table)
+				.set({ lockedAt: next })
+				.where(
+					and(
+						eq(this.table.id, candidate.id),
+						eq(this.table.lockedAt, current),
+						eq(this.table.attempts, claimedAttempts),
+					),
+				)
+				.returning({ id: this.table.id });
+			return renewed.length === 1;
+		});
+		let lease = claimedAt;
 		try {
-			await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			try {
+				await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			} finally {
+				lease = await renewal.stop();
+			}
 			await this.db
 				.delete(this.table)
 				.where(
 					and(
 						eq(this.table.id, candidate.id),
-						eq(this.table.lockedAt, claimedAt),
+						eq(this.table.lockedAt, lease),
 						eq(this.table.attempts, claimedAttempts),
 					),
 				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
-			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
+			await this.markFailure(candidate, error, lease, claimedAttempts);
 		}
 	}
 

@@ -146,6 +146,7 @@ const worker = new SQLiteDatabaseJobWorker(
     maxAttempts: 5,
     backoffSeconds: (attempt) => Math.min(3600, 30 * 2 ** (attempt - 1)), // default shown explicitly
     visibilityTimeoutSeconds: 300,
+    leaseRenewalSeconds: 100, // default: a third of visibilityTimeoutSeconds
     batchSize: 10,
   },
   {
@@ -161,6 +162,20 @@ await worker.runOnce();
 // Or a long-running poll loop (e.g. a Node worker process):
 const controller = new AbortController();
 await worker.run({ signal: controller.signal, intervalMs: 1000, maxErrorBackoffMs: 30_000 });
+```
+
+By default every worker selects the same top candidates and claims each one
+with a conditional `UPDATE`, so with many concurrent workers most claims lose
+the race and are skipped. `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker`
+accept `skipLocked: true` (`LockingDatabaseJobWorkerOptions`), which claims
+each row in its own transaction with `SELECT ... FOR UPDATE SKIP LOCKED`
+(PostgreSQL 9.5+, MySQL 8.0+) so concurrent workers take different rows. It
+needs a driver with interactive transactions and a connection pool (one
+connection shared by concurrent workers serializes or breaks their
+transactions):
+
+```ts
+const worker = new PgDatabaseJobWorker(db, pgJobsTable(), registry, { skipLocked: true });
 ```
 
 Use the matching `{Pg,SQLite,MySql}JobsConsole` to inspect/operate on the
@@ -274,6 +289,12 @@ handler.
   once `visibilityTimeoutSeconds` elapses if a worker crashed between
   finishing `perform` and deleting the row. Either path can re-run the same
   payload.
+- **A running DB job renews its claim.** While `perform` runs, the worker moves
+  the row's `lockedAt` forward every `leaseRenewalSeconds` (default: a third of
+  `visibilityTimeoutSeconds`), so a job that runs longer than the timeout is not
+  re-claimed by another worker. A worker that stops renewing (a crash, or a
+  blocked event loop for longer than the timeout) still loses the row. Pass
+  `leaseRenewalSeconds: false` to disable renewal.
 - **`InlineJobQueue` is for development and tests, not production.** It
   never actually waits `delaySeconds` (only validates it) and runs
   synchronously with no retry/backoff — every failure propagates straight

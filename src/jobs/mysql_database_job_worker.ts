@@ -7,9 +7,9 @@
  * parallel dialect implementations).
  *
  * **Claim strategy, delivery guarantee, handling of unknown job names**: identical to
- * `sqlite_database_job_worker.ts`'s module JSDoc (the same algorithm is reused across
- * all three dialects without relying on dialect-specific features such as
- * `SELECT ... FOR UPDATE SKIP LOCKED`).
+ * `sqlite_database_job_worker.ts`'s module JSDoc by default (the same optimistic
+ * algorithm is reused across all three dialects). The opt-in `skipLocked` option
+ * claims with `SELECT ... FOR UPDATE SKIP LOCKED` instead (MySQL 8.0+; see `runOnce`).
  *
  * **How rowsAffected is obtained (a MySQL-specific compromise)**: since MySQL doesn't
  * support `UPDATE ... RETURNING` (see the "handling the lack of RETURNING support" note
@@ -27,6 +27,7 @@
  * `DatabaseJobWorkerOptions`/`DatabaseJobWorkerHooks` are dialect-independent types, so
  * they are imported and reused from `sqlite_database_job_worker.ts` (not redefined here).
  */
+import type { SQL } from "drizzle-orm";
 import { and, asc, eq, isNull, lt, lte, or } from "drizzle-orm";
 import type {
 	MySqlDatabase,
@@ -40,8 +41,10 @@ import type {
 	DatabaseJobWorkerOptions,
 } from "./sqlite_database_job_worker.js";
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
+import { resolveLeaseRenewalMs, startLeaseRenewal } from "./lease_renewal.js";
+import type { LockingDatabaseJobWorkerOptions } from "./pg_database_job_worker.js";
 
-export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions };
+export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions, LockingDatabaseJobWorkerOptions };
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300;
@@ -57,6 +60,14 @@ type ClaimCandidate = {
 	name: string;
 	payload: string;
 	attempts: number;
+};
+
+/** A candidate this worker claimed, with what `processClaimedRow` needs. */
+type ClaimedRow = {
+	candidate: ClaimCandidate;
+	registered: RegisteredJob;
+	claimedAt: number;
+	claimedAttempts: number;
 };
 
 /**
@@ -109,13 +120,15 @@ export class MySqlDatabaseJobWorker<
 	private readonly backoffSeconds: (attempt: number) => number;
 	private readonly visibilityTimeoutSeconds: number;
 	private readonly batchSize: number;
+	private readonly leaseRenewalMs: number | undefined;
+	private readonly skipLocked: boolean;
 	private readonly hooks: DatabaseJobWorkerHooks;
 
 	constructor(
 		private readonly db: MySqlDatabase<TQueryResult, TPreparedQueryHKT, TSchema>,
 		private readonly table: MySqlJobRecordTable,
 		private readonly registry: JobRegistry,
-		options: DatabaseJobWorkerOptions = {},
+		options: LockingDatabaseJobWorkerOptions = {},
 		hooks: DatabaseJobWorkerHooks = {},
 	) {
 		this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
@@ -123,6 +136,11 @@ export class MySqlDatabaseJobWorker<
 		this.visibilityTimeoutSeconds =
 			options.visibilityTimeoutSeconds ?? DEFAULT_VISIBILITY_TIMEOUT_SECONDS;
 		this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
+		this.leaseRenewalMs = resolveLeaseRenewalMs(
+			options.leaseRenewalSeconds,
+			this.visibilityTimeoutSeconds,
+		);
+		this.skipLocked = options.skipLocked ?? false;
 		this.hooks = hooks;
 	}
 
@@ -147,70 +165,106 @@ export class MySqlDatabaseJobWorker<
 	 * in `priority` ascending order (lower is higher priority), with `runAt` ascending
 	 * as the tiebreaker. Returns the number of rows successfully claimed and attempted
 	 * (including unknown jobs and errors; skipped rows are not counted).
+	 *
+	 * With `skipLocked: true`, each claim runs in its own transaction that selects the
+	 * next runnable row with `FOR UPDATE SKIP LOCKED`, so concurrent workers take
+	 * different rows instead of racing for the same candidates.
 	 */
 	async runOnce(): Promise<number> {
 		const now = Date.now();
 		const staleBefore = now - this.visibilityTimeoutSeconds * 1000;
 		const unclaimed = or(isNull(this.table.lockedAt), lt(this.table.lockedAt, staleBefore));
-
-		const candidates = await this.db
-			.select({
-				id: this.table.id,
-				name: this.table.name,
-				payload: this.table.payload,
-				attempts: this.table.attempts,
-			})
-			.from(this.table)
-			.where(and(isNull(this.table.failedAt), lte(this.table.runAt, now), unclaimed))
-			.orderBy(asc(this.table.priority), asc(this.table.runAt))
-			.limit(this.batchSize);
+		const runnable = and(isNull(this.table.failedAt), lte(this.table.runAt, now), unclaimed);
+		const candidates = (executor: MySqlDatabase<TQueryResult, TPreparedQueryHKT, TSchema>) =>
+			executor
+				.select({
+					id: this.table.id,
+					name: this.table.name,
+					payload: this.table.payload,
+					attempts: this.table.attempts,
+				})
+				.from(this.table)
+				.where(runnable)
+				.orderBy(asc(this.table.priority), asc(this.table.runAt));
 
 		let processed = 0;
-		for (const candidate of candidates) {
-			const releaseUniqueKey = this.table.uniqueKey ? { uniqueKey: null } : {};
-			const registered = this.registry.resolve(candidate.name);
-			if (!registered) {
-				const abortedResult = await this.db
-					.update(this.table)
-					.set({
-						failedAt: Date.now(),
-						lastError: `Aborted: unregistered job name "${candidate.name}"`,
-						...releaseUniqueKey,
-					})
-					.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed));
-				if (this.rowsAffectedFrom(abortedResult) !== 1) continue;
-
+		if (this.skipLocked) {
+			for (let i = 0; i < this.batchSize; i += 1) {
+				const settled = await this.db.transaction(async (tx) => {
+					const [candidate] = await candidates(tx).limit(1).for("update", { skipLocked: true });
+					return candidate === undefined
+						? undefined
+						: this.settleCandidate(tx, candidate, unclaimed);
+				});
+				if (settled === undefined) break;
+				if (settled === "skipped") continue;
 				processed += 1;
-				this.hooks.onUnknownJob?.(candidate.name);
-				continue;
-			}
-
-			if (candidate.attempts >= this.maxAttempts) {
-				const abortedResult = await this.db
-					.update(this.table)
-					.set({
-						failedAt: Date.now(),
-						lockedAt: null,
-						lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
-						...releaseUniqueKey,
-					})
-					.where(
-						and(
-							eq(this.table.id, candidate.id),
-							isNull(this.table.failedAt),
-							eq(this.table.attempts, candidate.attempts),
-							unclaimed,
-						),
+				if (settled !== "aborted") {
+					await this.processClaimedRow(
+						settled.candidate,
+						settled.registered,
+						settled.claimedAt,
+						settled.claimedAttempts,
 					);
-				if (this.rowsAffectedFrom(abortedResult) === 1) processed += 1;
-				continue;
+				}
 			}
+			return processed;
+		}
 
-			const claimedAt = Date.now();
-			const claimedAttempts = candidate.attempts + 1;
-			const result = await this.db
+		for (const candidate of await candidates(this.db).limit(this.batchSize)) {
+			const settled = await this.settleCandidate(this.db, candidate, unclaimed);
+			if (settled === "skipped") continue;
+			processed += 1;
+			if (settled !== "aborted") {
+				await this.processClaimedRow(
+					settled.candidate,
+					settled.registered,
+					settled.claimedAt,
+					settled.claimedAttempts,
+				);
+			}
+		}
+
+		return processed;
+	}
+
+	/**
+	 * Decides one candidate: dead-letters an unregistered name or an exhausted row
+	 * (`"aborted"`), or claims it by setting `lockedAt` and incrementing `attempts`.
+	 * Every update is conditional on the row still being unclaimed, so a row another
+	 * worker took first yields `"skipped"` (counted via `rowsAffectedFrom`, see the
+	 * "how rowsAffected is obtained" note in the module JSDoc).
+	 */
+	private async settleCandidate(
+		executor: MySqlDatabase<TQueryResult, TPreparedQueryHKT, TSchema>,
+		candidate: ClaimCandidate,
+		unclaimed: SQL | undefined,
+	): Promise<"skipped" | "aborted" | ClaimedRow> {
+		const releaseUniqueKey = this.table.uniqueKey ? { uniqueKey: null } : {};
+		const registered = this.registry.resolve(candidate.name);
+		if (!registered) {
+			const aborted = await executor
 				.update(this.table)
-				.set({ lockedAt: claimedAt, attempts: claimedAttempts })
+				.set({
+					failedAt: Date.now(),
+					lastError: `Aborted: unregistered job name "${candidate.name}"`,
+					...releaseUniqueKey,
+				})
+				.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed));
+			if (this.rowsAffectedFrom(aborted) !== 1) return "skipped";
+			this.hooks.onUnknownJob?.(candidate.name);
+			return "aborted";
+		}
+
+		if (candidate.attempts >= this.maxAttempts) {
+			const aborted = await executor
+				.update(this.table)
+				.set({
+					failedAt: Date.now(),
+					lockedAt: null,
+					lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
+					...releaseUniqueKey,
+				})
 				.where(
 					and(
 						eq(this.table.id, candidate.id),
@@ -219,18 +273,24 @@ export class MySqlDatabaseJobWorker<
 						unclaimed,
 					),
 				);
-			/**
-			 * If another worker already claimed this row, the affected count is 0 (via
-			 * `rowsAffectedFrom`; see the "how rowsAffected is obtained" note in the
-			 * module JSDoc). In that case, skip this row and move on to the next candidate.
-			 */
-			if (this.rowsAffectedFrom(result) !== 1) continue;
-
-			processed += 1;
-			await this.processClaimedRow(candidate, registered, claimedAt, claimedAttempts);
+			return this.rowsAffectedFrom(aborted) === 1 ? "aborted" : "skipped";
 		}
 
-		return processed;
+		const claimedAt = Date.now();
+		const claimedAttempts = candidate.attempts + 1;
+		const claimed = await executor
+			.update(this.table)
+			.set({ lockedAt: claimedAt, attempts: claimedAttempts })
+			.where(
+				and(
+					eq(this.table.id, candidate.id),
+					isNull(this.table.failedAt),
+					eq(this.table.attempts, candidate.attempts),
+					unclaimed,
+				),
+			);
+		if (this.rowsAffectedFrom(claimed) !== 1) return "skipped";
+		return { candidate, registered, claimedAt, claimedAttempts };
 	}
 
 	/**
@@ -295,20 +355,38 @@ export class MySqlDatabaseJobWorker<
 			return;
 		}
 
+		const renewal = startLeaseRenewal(claimedAt, this.leaseRenewalMs, async (current, next) => {
+			const result = await this.db
+				.update(this.table)
+				.set({ lockedAt: next })
+				.where(
+					and(
+						eq(this.table.id, candidate.id),
+						eq(this.table.lockedAt, current),
+						eq(this.table.attempts, claimedAttempts),
+					),
+				);
+			return this.rowsAffectedFrom(result) === 1;
+		});
+		let lease = claimedAt;
 		try {
-			await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			try {
+				await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			} finally {
+				lease = await renewal.stop();
+			}
 			await this.db
 				.delete(this.table)
 				.where(
 					and(
 						eq(this.table.id, candidate.id),
-						eq(this.table.lockedAt, claimedAt),
+						eq(this.table.lockedAt, lease),
 						eq(this.table.attempts, claimedAttempts),
 					),
 				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
-			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
+			await this.markFailure(candidate, error, lease, claimedAttempts);
 		}
 	}
 

@@ -757,4 +757,127 @@ describe("PgDatabaseJobWorker", () => {
 		expect(remaining).toHaveLength(2);
 		expect(remaining.every((r) => r.failedAt !== null)).toBe(true);
 	});
+
+	describe("lease renewal", () => {
+		/** Waits (on real timers) until `condition` holds. */
+		const until = (condition: () => Promise<boolean>): Promise<void> =>
+			vi.waitFor(async () => {
+				if (!(await condition())) throw new Error("condition was not met");
+			});
+
+		const buildSlowJob = () => {
+			const releases: Array<() => void> = [];
+			let runs = 0;
+			class SlowJob extends Job<GreetJobPayload> {
+				readonly name = "slow";
+				async perform(): Promise<void> {
+					runs += 1;
+					await new Promise<void>((resolve) => releases.push(resolve));
+				}
+			}
+			const registry = new JobRegistry();
+			registry.register(new SlowJob());
+			return { registry, releases, runs: () => runs };
+		};
+
+		test("renews the claim while perform runs, so another worker does not re-claim it", async () => {
+			const { registry, releases, runs } = buildSlowJob();
+			const id = await insertJob({ name: "slow", payload: JSON.stringify({ name: "Taro" }) });
+			const options = { visibilityTimeoutSeconds: 30 };
+			const first = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 1);
+
+			for (let step = 0; step < 4; step += 1) {
+				const before = (await retrieveJob(id))?.lockedAt ?? 0;
+				await vi.advanceTimersByTimeAsync(10_000);
+				await until(async () => ((await retrieveJob(id))?.lockedAt ?? 0) > before);
+			}
+			const other = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options);
+			expect(await other.runOnce()).toBe(0);
+
+			releases[0]?.();
+			expect(await first).toBe(1);
+			expect(await retrieveJob(id)).toBeUndefined();
+			expect(runs()).toBe(1);
+		});
+
+		test("leaseRenewalSeconds: false lets another worker re-claim a job past the timeout", async () => {
+			const { registry, releases, runs } = buildSlowJob();
+			await insertJob({ name: "slow", payload: JSON.stringify({ name: "Taro" }) });
+			const options = { visibilityTimeoutSeconds: 30, leaseRenewalSeconds: false } as const;
+			const first = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 1);
+
+			await vi.advanceTimersByTimeAsync(31_000);
+			const second = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 2);
+
+			expect(runs()).toBe(2);
+			for (const release of releases) release();
+			await Promise.all([first, second]);
+		});
+
+		test("rejects a non-positive leaseRenewalSeconds", () => {
+			expect(
+				() =>
+					new PgDatabaseJobWorker(ctx.db, schema.jobs, new JobRegistry(), {
+						leaseRenewalSeconds: 0,
+					}),
+			).toThrow("leaseRenewalSeconds must be a positive number or false");
+		});
+	});
+
+	describe("skipLocked", () => {
+		const buildRegistry = (calls: string[]) => {
+			class GreetJob extends Job<GreetJobPayload> {
+				readonly name = "greet";
+				async perform(payload: GreetJobPayload): Promise<void> {
+					calls.push(payload.name);
+				}
+			}
+			const registry = new JobRegistry();
+			registry.register(new GreetJob());
+			return registry;
+		};
+
+		test("claims rows in priority order, dead-letters unknown names, and stops when none remain", async () => {
+			const calls: string[] = [];
+			const registry = buildRegistry(calls);
+			await insertJob({ name: "greet", payload: JSON.stringify({ name: "second" }), priority: 5 });
+			await insertJob({ name: "greet", payload: JSON.stringify({ name: "first" }), priority: 0 });
+			const unknown = await insertJob({ name: "missing", payload: "{}", priority: 10 });
+			const onUnknownJob = vi.fn();
+
+			const worker = new PgDatabaseJobWorker(
+				ctx.db,
+				schema.jobs,
+				registry,
+				{ skipLocked: true },
+				{ onUnknownJob },
+			);
+
+			expect(await worker.runOnce()).toBe(3);
+			expect(calls).toEqual(["first", "second"]);
+			expect(onUnknownJob).toHaveBeenCalledWith("missing");
+			expect(await retrieveJob(unknown)).toMatchObject({ failedAt: expect.any(Number) });
+			expect(await worker.runOnce()).toBe(0);
+		});
+
+		test("concurrent workers never run the same row twice", async () => {
+			const calls: string[] = [];
+			const registry = buildRegistry(calls);
+			for (let i = 0; i < 6; i += 1) {
+				await insertJob({ name: "greet", payload: JSON.stringify({ name: `job-${i}` }) });
+			}
+			const options = { skipLocked: true, batchSize: 4 };
+
+			const counts = await Promise.all([
+				new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce(),
+				new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce(),
+			]);
+
+			expect(counts[0] + counts[1]).toBe(6);
+			expect([...calls].sort()).toEqual(["job-0", "job-1", "job-2", "job-3", "job-4", "job-5"]);
+		});
+	});
 });

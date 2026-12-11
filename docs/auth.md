@@ -681,6 +681,8 @@ login second step) instead of wiring the primitives above by hand.
 - **`RememberToken`'s cookie `secure` attribute is not on by default**,
   same as the session cookie — pass `cookie: { secure: true }` explicitly
   in production, and consider a `__Host-` cookie name on HTTPS subdomains.
+  It warns once when it issues a cookie without `Secure` on an `https:`
+  request.
   Configure `fingerprint` or call `forgetAll(identity)` when password changes
   or "log out everywhere" actions must invalidate existing remember tokens;
   `rotationGraceSeconds` (default `10`, set `0` to disable) avoids false
