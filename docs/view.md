@@ -242,11 +242,17 @@ underlying `Cache` already offers (TTL expiry, `Cache#forget`).
   state that can't be stringified, and a fragment depending on
   `useRequestContext` (e.g. the current user) would leak one request's
   rendered HTML to a different user's response on a cache hit.
-- **`cacheFragment`'s cached HTML is trusted, unescaped, on retrieval**
-  (returned via `raw()`). This is safe only because the cached string was
-  already escaped once by JSX at write time — never write a non-HTML or
-  pre-unescaped string into the same cache key space, or it becomes an
-  XSS sink.
+- **`cacheFragment`'s cached HTML is returned unescaped** (via `raw()`). It is
+  stored in a tagged envelope, and any other value under the same key (for
+  example a plain string another `Cache#put` wrote) is treated as a miss and
+  re-rendered, so a foreign value is never returned as HTML. Still give
+  fragment keys their own prefix (such as `fragment:`) so they don't collide
+  with other cached data.
+- **A fragment containing a CSRF token field is not cached.** When the
+  rendered HTML contains `name="csrf_token"`, `cacheFragment` returns it
+  without storing it and logs a one-time `console.warn`: the token derives
+  from the session's CSRF secret and must not reach other users. Render forms
+  outside `cacheFragment`.
 
 ## See also
 

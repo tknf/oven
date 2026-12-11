@@ -112,6 +112,10 @@
   present (note `idHeader` is unsigned). `KeyValueStore` replay checks are
   read-then-write (pair with a DB unique constraint if concurrent delivery
   atomicity is required).
+- **`cacheFragment` (`@tknf/oven/view`) never caches a fragment containing a
+  CSRF token field** (it renders and warns once) and treats a non-fragment value
+  under its key as a miss. Never pass fragments using `Suspense` or
+  `useRequestContext`; render forms outside it.
 - **`Model#paginate` is keyset (cursor) pagination**, not offset — options are
   `{ limit, cursor?, direction?, where? }`; there is no `page` number. For an
   arbitrary-column-order, numbered-page listing (e.g. admin), use
