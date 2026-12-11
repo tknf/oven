@@ -43,6 +43,9 @@
   `KeyValueSessionStorage` / `{SQLite,Pg,MySql}DatabaseSessionStorage` to cap a
   session's life from creation or regeneration; the database storages then
   require a `createdAt` column (not in the `*SessionsTable` factories).
+  `CookieSessionStorage` has no server-checked expiry unless `ttlSeconds` or
+  `absoluteTimeoutSeconds` is set (they sign `iat`/`exp` into a `v1.` payload),
+  and a copied cookie survives logout until it expires.
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
@@ -545,6 +548,9 @@ code)` (verifies against the pending secret, only then sets
   integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
   `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
+  `{Pg,MySql}DatabaseJobWorker` claim optimistically by default; pass
+  `skipLocked: true` for `FOR UPDATE SKIP LOCKED` claims when many workers share
+  a table (needs interactive transactions and a connection pool).
   `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
   returns a transaction-bound queue sharing the same options and ID generator so
   domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`

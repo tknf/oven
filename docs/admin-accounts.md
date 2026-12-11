@@ -588,7 +588,9 @@ await accounts.disableTotp(user.id);
 - **`iterations` is forwarded to `hashPassword`.** See
   [Authentication](./auth.md#gotchas--security-notes) for runtime limits; a
   hash the runtime cannot verify makes `verifyPassword` return `false`, so
-  every login fails.
+  every login fails. After a successful `authenticate`, a hash stored with
+  other settings is re-hashed with the current `iterations` (`needsRehash`),
+  so changing the option migrates accounts as operators sign in.
 - **Never register the admin users table as a regular `AdminResource`.**
   The list/show/form screens render the columns you give them —
   including `passwordHash` — and form-based writes would bypass the

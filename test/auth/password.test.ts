@@ -2,7 +2,7 @@
  * Tests the format and correctness of PBKDF2 hash generation/verification (docs/testing.md L1).
  */
 import { describe, expect, test } from "vite-plus/test";
-import { hashPassword, verifyPassword } from "../../src/auth/password.js";
+import { hashPassword, needsRehash, verifyPassword } from "../../src/auth/password.js";
 
 describe("hashPassword", () => {
 	test("starts with the pbkdf2$100000$ format", async () => {
@@ -69,5 +69,27 @@ describe("verifyPassword", () => {
 		const hash = await hashPassword("");
 		await expect(verifyPassword("", hash)).resolves.toBe(true);
 		await expect(verifyPassword("x", hash)).resolves.toBe(false);
+	});
+});
+
+describe("needsRehash", () => {
+	test("is false for a hash made with the same iterations", async () => {
+		expect(
+			needsRehash(await hashPassword("pw", { iterations: 1_000 }), { iterations: 1_000 }),
+		).toBe(false);
+		expect(needsRehash(await hashPassword("pw"))).toBe(false);
+	});
+
+	test("is true when the iteration count differs", async () => {
+		const stored = await hashPassword("pw", { iterations: 1_000 });
+
+		expect(needsRehash(stored, { iterations: 2_000 })).toBe(true);
+		expect(needsRehash(stored)).toBe(true);
+	});
+
+	test("is true for another scheme or a malformed string", () => {
+		expect(needsRehash("bcrypt$10$salt$hash")).toBe(true);
+		expect(needsRehash("not-a-hash")).toBe(true);
+		expect(needsRehash("pbkdf2$abc$salt$hash")).toBe(true);
 	});
 });
