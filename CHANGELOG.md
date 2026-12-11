@@ -10,11 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Added `absoluteTimeoutSeconds` to `KeyValueSessionStorage` and `{SQLite,Pg,MySql}DatabaseSessionStorage` (`@tknf/oven/session`), which ends a session a fixed time after it was created or regenerated regardless of activity. The database storages require an optional `createdAt` column (`{SQLite,Pg,MySql}SessionCreatedAtRecordTable`).
+- Added `clientIp` and `ClientIpSource` (`@tknf/oven/security`) to read the client IP address from an explicitly trusted source (`CF-Connecting-IP`, `X-Forwarded-For` with a trusted proxy count, or the runtime's `getConnInfo`). The rate-limit examples in `docs/security.md` now use it instead of reading `CF-Connecting-IP` with an `"unknown"` fallback.
+- Added `Guard#logout(c, { everywhere? })` and `GuardLogoutOptions` (`@tknf/oven/auth`). It removes the identity and credential stamp, regenerates the session ID, rotates the session-bound CSRF secret, and clears the remember cookie; `everywhere: true` also revokes every remember token of the identity through the optional `forgetAll` of the `remember` adapter.
+- Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
 - Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
-
-### Fixed
-
-- `KeyValueSessionStorage#get` now reads the key again before its TTL refresh write, so a session destroyed after the first read is no longer resurrected by the refresh (best-effort on a non-atomic `KeyValueStore`).
 
 ### Changed
 
@@ -22,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `KeyValueSessionStorage#get` now reads the key again before its TTL refresh write, so a session destroyed after the first read is no longer resurrected by the refresh (best-effort on a non-atomic `KeyValueStore`).
 - `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now verifies an unknown username against a dummy hash generated with the instance's `iterations` option instead of a fixed 100,000-iteration hash, so a custom iteration count no longer reveals whether a username exists through response time.
 
 ## [4.1.0] - 2026-12-09

@@ -66,7 +66,8 @@
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
   `session`/`identityKey`/`provider` with optional `remember`, `stamp`, and
   `stampKey`; omit the other mode's properties entirely, even undefined ones. When
-  `stamp` is configured, use `Guard#login` to resolve and bind `remember`
+  `stamp` is configured, use `Guard#login` (and `Guard#logout(c, { everywhere? })`
+  to end the session) to resolve and bind `remember`
   before mutating `session` (`identityKey` and SHA-256 `stampKey`), clear any
   prior remember cookie when `remember: true` is omitted, and rotate the session
   - CSRF secret together; unstamped or mismatched sessions/remember tokens fail
@@ -212,6 +213,14 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   and `{SQLite,Pg,MySql}DatabaseKeyValueStore` implement
   `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
   `FileKeyValueStore` fall back to non-atomic `get` -> `set`.
+- **Read the client IP with `clientIp(c, source)`, never a raw header.**
+  `CF-Connecting-IP` / `X-Forwarded-For` are client-controlled unless a proxy
+  overwrites them. Pick `{ source: "cloudflare" }` only behind Cloudflare,
+  `{ source: "x-forwarded-for", trustedProxies: n }` behind `n` appending
+  proxies, or `{ source: "connection", getConnInfo }` when clients connect
+  directly. It returns `undefined` when no address is available; never map that
+  to a shared constant like `"unknown"` (one client could exhaust everyone's
+  bucket).
 - **Use `RateLimiter.isLimited` for failure-only verification flows** — probe
   before verification, call `consume` only after a failed verification, and do
   not reset or consume after success. The probe accepts `windowSeconds` for API

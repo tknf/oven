@@ -10,8 +10,9 @@ updates:
       interval: weekly
     open-pull-requests-limit: 0
 
-  # Actions are referenced by major version tag in the workflows, so they pick up
-  # minor/patch fixes on their own; only security updates should reach us here.
+  # The release workflow pins actions to commit SHAs (with the version in a
+  # comment); Dependabot security updates bump those pins. CI references major
+  # version tags and picks up minor/patch fixes on its own.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

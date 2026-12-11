@@ -75,6 +75,15 @@ export type GuardLoginOptions<TSubject = unknown> = {
 	remember?: boolean;
 };
 
+/** Options accepted by {@link Guard.logout}. */
+export type GuardLogoutOptions = {
+	/**
+	 * When `true`, also revokes every remember-me token issued to the signed-in
+	 * identity on any device via `remember.forgetAll`.
+	 */
+	everywhere?: boolean;
+};
+
 type GuardRemember<E extends Env> = {
 	consume: (
 		c: Context<E>,
@@ -86,6 +95,7 @@ type GuardRemember<E extends Env> = {
 	) => Promise<string | null>;
 	issue?: (c: Context<E>, identity: string, options?: { stamp?: string }) => Promise<void>;
 	forget?: (c: Context<E>) => Promise<void>;
+	forgetAll?: (identity: string) => Promise<void>;
 };
 
 type GuardSessionOptions<E extends Env, K extends keyof E["Variables"] & string> = {
@@ -289,6 +299,43 @@ export class Guard<E extends Env, K extends keyof E["Variables"] & string> exten
 		} else if (this.stampKey !== undefined) {
 			session.unset(this.stampKey);
 		}
+		session.regenerate();
+		rotateCsrfSecretIfPresent(session);
+	};
+
+	/**
+	 * Ends the authenticated session: removes the identity and credential stamp
+	 * from the session, regenerates the session ID (a KV/DB `SessionStorage`
+	 * deletes the old record on the next commit), rotates any session-bound
+	 * CSRF secret, and clears this device's remember-me cookie via
+	 * `remember.forget`. With `everywhere: true`, it first revokes every
+	 * remember-me token of the signed-in identity via `remember.forgetAll`.
+	 *
+	 * Other session values (such as a flash message set for the next page)
+	 * are kept. To drop the whole session, call `SessionStorage#destroy`
+	 * instead of, or after, this method.
+	 */
+	readonly logout = async (c: Context<E>, logoutOptions?: GuardLogoutOptions): Promise<void> => {
+		if (this.options.authenticate !== undefined) {
+			throw new Error("Guard#logout is only available in session mode");
+		}
+
+		const { session: useSession, identityKey, remember } = this.options;
+		if (logoutOptions?.everywhere === true && !remember?.forgetAll) {
+			throw new Error(
+				"Guard#logout: everywhere: true requires a remember adapter with forgetAll()",
+			);
+		}
+
+		const session = useSession(c);
+		const identity = session.get(identityKey);
+		if (logoutOptions?.everywhere === true && typeof identity === "string") {
+			await remember?.forgetAll?.(identity);
+		}
+		await remember?.forget?.(c);
+
+		session.unset(identityKey);
+		if (this.stampKey !== undefined) session.unset(this.stampKey);
 		session.regenerate();
 		rotateCsrfSecretIfPresent(session);
 	};

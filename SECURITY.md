@@ -9,6 +9,12 @@
 | 4.x     | ✅ latest only |
 | < 4.0   | ❌             |
 
+Security fixes ship only in a release of the latest major version; earlier
+major versions do not receive backports. To keep upgrades predictable, a
+removal or a change to a default (including a safer default) is first
+deprecated in a minor release, with a warning where practical, and takes
+effect in the next major release.
+
 ## Reporting a vulnerability
 
 If you find a vulnerability, please **do not open a public issue**. Report it privately instead.

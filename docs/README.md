@@ -1,7 +1,7 @@
 # oven documentation
 
-Guides for [`@tknf/oven`](../README.md) — a thin convention layer over Hono
-for SSR full-stack apps. Every guide is example-first and maps to a public
+Guides for [`@tknf/oven`](../README.md) — a full-stack framework for
+server-rendered apps, built directly on Hono. Every guide is example-first and maps to a public
 subpath export (`@tknf/oven/<name>`).
 
 ## Start here
