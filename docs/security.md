@@ -160,10 +160,36 @@ const csrf = new Csrf<AppEnv>({
 });
 ```
 
+**Reading the client IP address with `clientIp`:**
+
+A forwarding header is only trustworthy when a proxy in front of the app
+overwrites it; on a server clients reach directly, any client can send
+`CF-Connecting-IP` or `X-Forwarded-For` and pick its own rate-limit key.
+`clientIp(c, source)` makes the trusted source explicit and returns
+`undefined` when it carries no address:
+
+```ts
+import { clientIp } from "@tknf/oven/security";
+import type { ClientIpSource } from "@tknf/oven/security";
+
+// Cloudflare Workers, or an origin that only accepts Cloudflare's IP ranges.
+const ipSource: ClientIpSource = { source: "cloudflare" };
+// Behind one reverse proxy that appends to X-Forwarded-For:
+//   { source: "x-forwarded-for", trustedProxies: 1 }
+// Node server reached directly (getConnInfo from @hono/node-server/conninfo):
+//   { source: "connection", getConnInfo }
+
+const ip = clientIp(c, ipSource);
+```
+
+Do not replace a missing address with a shared constant such as `"unknown"`:
+every request without one would share a single bucket, so one client could lock
+everyone out. Reject the request or use a different key instead.
+
 **Rate-limiting requests with `rateLimit` middleware and composite keys:**
 
 ```ts
-import { rateLimit, RateLimiter, normalizeRateLimitKey } from "@tknf/oven/security";
+import { clientIp, rateLimit, RateLimiter, normalizeRateLimitKey } from "@tknf/oven/security";
 import { SQLiteDatabaseKeyValueStore, sqliteKeyValueTable } from "@tknf/oven/kv";
 
 const kvEntries = sqliteKeyValueTable();
@@ -177,7 +203,8 @@ export const loginRoutes = new Hono<AppEnv>().post(
     keys: async (c) => {
       const body = await c.req.parseBody();
       const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
-      return [c.req.header("CF-Connecting-IP") ?? "unknown", email];
+      // Without an address, fall back to the email alone rather than a shared key.
+      return [clientIp(c, ipSource) ?? "no-ip", email];
     },
     limit: 5,
     windowSeconds: 300,
@@ -191,7 +218,7 @@ export const loginRoutes = new Hono<AppEnv>().post(
     const body = await c.req.parseBody();
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
     await rateLimiter.reset(
-      await normalizeRateLimitKey([c.req.header("CF-Connecting-IP") ?? "unknown", email], {
+      await normalizeRateLimitKey([clientIp(c, ipSource) ?? "no-ip", email], {
         prefix: "login:ip-email",
       }),
     );
@@ -211,13 +238,15 @@ fixed-window increments (`AtomicFixedWindowCounter`).
 **Rate-limiting failed login attempts:**
 
 ```ts
-import { RateLimiter } from "@tknf/oven/security";
+import { clientIp, RateLimiter } from "@tknf/oven/security";
 import { InMemoryKeyValueStore } from "@tknf/oven/kv";
 
 const rateLimiter = new RateLimiter(new InMemoryKeyValueStore());
 
 export const accountsRoutes = new Hono<AppEnv>().post("/login", async (c) => {
-  const key = `login:${c.req.header("CF-Connecting-IP") ?? "unknown"}`;
+  const ip = clientIp(c, { source: "cloudflare" });
+  if (ip === undefined) return c.text("Bad request", 400);
+  const key = `login:${ip}`;
   if (await rateLimiter.isLimited(key, 5, 60)) {
     return c.text("Too many failed attempts", 429);
   }
@@ -341,6 +370,10 @@ export const ordersRoutes = new Hono()
 
 ## Gotchas / Security notes
 
+- **Forwarding headers are client-controlled unless a proxy overwrites them.**
+  Read the client IP with `clientIp` and the source your deployment actually
+  trusts; `{ source: "cloudflare" }` on a Node server reached directly lets any
+  client choose its own rate-limit key.
 - **`secrets` (for `CookieSessionStorage`, `Encrypter`, `UrlSigner`, `WebhookVerifier`, and the
   `DataToken`-based flows such as `PasswordReset`) must be high-entropy random values
   equivalent to ~32 bytes.** Human-chosen passphrases are vulnerable to
