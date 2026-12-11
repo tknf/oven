@@ -38,7 +38,7 @@ import type {
 	TableConfig,
 } from "drizzle-orm/mysql-core";
 import { isSessionData, Session } from "./session.js";
-import type { SessionCookieOptions } from "./session_storage.js";
+import type { SessionCookieOptions, SessionLifetimeOptions } from "./session_storage.js";
 import { generateSessionId, SessionStorage } from "./session_storage.js";
 
 /**
@@ -53,41 +53,81 @@ export type MySqlSessionRecordTable = MySqlTable<TableConfig> & {
 	expiresAt: AnyMySqlColumn<{ data: number; notNull: true }>;
 };
 
-export type MySqlDatabaseSessionStorageOptions = SessionCookieOptions & {
-	/** Session expiry in seconds. Defaults to 30 days. */
-	ttlSeconds?: number;
+/**
+ * A session table that also stores when each session was created or last
+ * regenerated (epoch ms). Required for `absoluteTimeoutSeconds`.
+ */
+export type MySqlSessionCreatedAtRecordTable = MySqlSessionRecordTable & {
+	createdAt: AnyMySqlColumn<{ data: number; notNull: true }>;
 };
 
+export type MySqlDatabaseSessionStorageOptions = SessionCookieOptions &
+	SessionLifetimeOptions & {
+		/** Idle expiry in seconds, extended on every `commit`. Defaults to 30 days. */
+		ttlSeconds?: number;
+	};
+
 const DEFAULT_TTL_SECONDS = 60 * 60 * 24 * 30;
+
+const hasCreatedAtColumn = (
+	table: MySqlSessionRecordTable,
+): table is MySqlSessionCreatedAtRecordTable => "createdAt" in table;
 
 export class MySqlDatabaseSessionStorage<
 	TQueryResult extends MySqlQueryResultHKT,
 	TPreparedQueryHKT extends PreparedQueryHKTBase,
 > extends SessionStorage {
 	private readonly ttlSeconds: number;
+	private readonly absoluteTimeoutMs: number | undefined;
+	/** The table narrowed to `MySqlSessionCreatedAtRecordTable` when it has the column. */
+	private readonly createdAtTable: MySqlSessionCreatedAtRecordTable | undefined;
 
 	constructor(
 		private readonly db: MySqlDatabase<TQueryResult, TPreparedQueryHKT>,
 		private readonly table: MySqlSessionRecordTable,
 		options: MySqlDatabaseSessionStorageOptions = {},
 	) {
-		const { ttlSeconds, ...cookieOptions } = options;
+		const { ttlSeconds, absoluteTimeoutSeconds, ...cookieOptions } = options;
 		super(cookieOptions);
 		this.ttlSeconds = ttlSeconds ?? DEFAULT_TTL_SECONDS;
+		this.absoluteTimeoutMs = this.resolveAbsoluteTimeoutMs(absoluteTimeoutSeconds);
+		this.createdAtTable = hasCreatedAtColumn(table) ? table : undefined;
+		if (this.absoluteTimeoutMs !== undefined && this.createdAtTable === undefined) {
+			throw new Error(
+				"MySqlDatabaseSessionStorage: absoluteTimeoutSeconds requires a createdAt column on the session table",
+			);
+		}
 	}
 
 	async get(cookieHeader: string | null): Promise<Session> {
 		const id = this.readSessionCookie(cookieHeader);
 		if (!id) return new Session("");
 
-		const rows = await this.db
-			.select({ id: this.table.id, data: this.table.data, expiresAt: this.table.expiresAt })
-			.from(this.table)
-			.where(eq(this.table.id, id));
-		const row = rows[0];
+		const t = this.createdAtTable;
+		const [row] =
+			t === undefined
+				? await this.db
+						.select({ id: this.table.id, data: this.table.data, expiresAt: this.table.expiresAt })
+						.from(this.table)
+						.where(eq(this.table.id, id))
+				: await this.db
+						.select({ id: t.id, data: t.data, expiresAt: t.expiresAt, createdAt: t.createdAt })
+						.from(t)
+						.where(eq(t.id, id));
 		if (!row) return new Session("");
 
-		if (row.expiresAt <= Date.now()) return new Session("");
+		const now = Date.now();
+		if (row.expiresAt <= now) return new Session("");
+
+		const createdAt =
+			"createdAt" in row && typeof row.createdAt === "number" ? row.createdAt : undefined;
+		if (
+			this.absoluteTimeoutMs !== undefined &&
+			createdAt !== undefined &&
+			createdAt + this.absoluteTimeoutMs <= now
+		) {
+			return new Session("");
+		}
 
 		const data = MySqlDatabaseSessionStorage.parseData(row.data);
 		return data ? new Session(id, data) : new Session("");
@@ -115,7 +155,11 @@ export class MySqlDatabaseSessionStorage<
 			if (session.needsRegeneration && oldId) {
 				await this.db.delete(this.table).where(eq(this.table.id, oldId));
 			}
-			await this.db.insert(this.table).values({ id, data, expiresAt });
+			if (this.createdAtTable === undefined) {
+				await this.db.insert(this.table).values({ id, data, expiresAt });
+			} else {
+				await this.db.insert(this.createdAtTable).values({ id, data, expiresAt, createdAt: now });
+			}
 			session.acknowledgeRegeneration();
 			return this.buildCommitCookie(id);
 		}
