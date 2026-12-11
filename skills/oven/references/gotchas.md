@@ -116,6 +116,10 @@
   present (note `idHeader` is unsigned). `KeyValueStore` replay checks are
   read-then-write (pair with a DB unique constraint if concurrent delivery
   atomicity is required).
+- **`cacheFragment` (`@tknf/oven/view`) never caches a fragment containing a
+  CSRF token field** (it renders and warns once) and treats a non-fragment value
+  under its key as a miss. Never pass fragments using `Suspense` or
+  `useRequestContext`; render forms outside it.
 - **`Model#paginate` is keyset (cursor) pagination**, not offset — options are
   `{ limit, cursor?, direction?, where? }`; there is no `page` number. For an
   arbitrary-column-order, numbered-page listing (e.g. admin), use
@@ -163,6 +167,10 @@
   `input[type=file]`'s selection, so `Form#toInput` never sets a key for it
   either; render a previously uploaded file separately if you need to show it.
   The older `widget: "input"` + `type: "file"` spelling still works.
+- **Validate uploads with `await validateUploadedFileContent(file, constraints)`**
+  (`@tknf/oven/form`): it adds a magic-byte check for PNG/JPEG/GIF/WebP/PDF, so
+  a spoofed `file.type` fails. The synchronous `validateUploadedFile` checks only
+  the client-declared type.
 - **`validateUploadedFiles` (`@tknf/oven/form`) shares one
   `UploadedFileConstraints` across every file in a `multiple: true` field** —
   there's no per-file override. Wildcard MIME entries such as `"image/*"`
@@ -171,9 +179,10 @@
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
-  routes are verified. Without it, a one-time `console.warn` fires on the first
-  unsafe request; the `accounts` option requires `csrf` (the constructor
-  throws).
+  routes are verified, or pass `csrf: false` when CSRF is verified upstream.
+  When omitted, a one-time `console.warn` fires on the first unsafe request
+  (omission is deprecated; the next major will require `Csrf` or `false`); the
+  `accounts` option requires a `Csrf` (the constructor throws).
 - **`AdminPanel`'s header user-tools block is opt-in** — inject
   `userTools: (c) => ({ greeting?, links? })` to render a greeting plus links
   (e.g. "View site" / "Log out") in the header. Omit it and nothing renders
@@ -215,10 +224,13 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   `null`/`undefined` to skip rate limiting. `rateLimit` does not include
   `c.req.path` implicitly — pass a distinct `prefix` or include `c.req.path`
   when sharing one `RateLimiter` across routes, and place body-reading `keys`
-  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`
-  and `{SQLite,Pg,MySql}DatabaseKeyValueStore` implement
-  `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
-  `FileKeyValueStore` fall back to non-atomic `get` -> `set`.
+  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`,
+  `{SQLite,Pg,MySql}DatabaseKeyValueStore`, and `DurableObjectKeyValueStore`
+  implement `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
+  `FileKeyValueStore` fall back to non-atomic `get` -> `set`, and `RateLimiter`
+  warns for them unless constructed with `{ allowNonAtomic: true }`. On Cloudflare
+  Workers use `DurableObjectKeyValueStore` (export `KeyValueDurableObject` from
+  the Worker and bind it): KV rejects more than one write per second per key.
 - **Read the client IP with `clientIp(c, source)`, never a raw header.**
   `CF-Connecting-IP` / `X-Forwarded-For` are client-controlled unless a proxy
   overwrites them. Pick `{ source: "cloudflare" }` only behind Cloudflare,
@@ -258,6 +270,14 @@ bodyLimitBytes })`) ahead of every request-processing middleware, including
   timeout, and header-injection validation are inherited. See `docs/mailer.md`'s
   complete `ResendMailer` example for a copy-paste starting point (field
   mapping, Base64 attachment encoding, `ScopedValueAccessor` API-key wiring).
+- **Gate `MailPreviewHandler` with `authorize`** (for example
+  `() => import.meta.env.DEV`); a rejected request gets `404`. Without it the
+  previews are public and a one-time `console.warn` fires (omission is
+  deprecated; the next major will require `authorize`).
+- **Construct loggers with `redact: true`** (`new ConsoleLogger(fields, { redact: true })`).
+  Masking matches key names and recurses into plain objects and arrays. Omitting
+  `redact` logs fields unmasked with a one-time warning (deprecated; the next
+  major will mask by default).
 - **`@tknf/oven/admin` also ships operator accounts to back `auth`** —
   `SQLiteAdminAccounts`/`PgAdminAccounts`/`MySqlAdminAccounts` over a shipped
   users table (`sqliteAdminUsersTable()` etc., or spread
@@ -467,9 +487,11 @@ code)` (verifies against the pending secret, only then sets
   checkbox, and `aria-current="page"` on both the active sidebar item and
   the current breadcrumb; every added string lives under the `a11y.*`
   catalog keys in `admin_catalog.ts`.
-- **`BroadcastWebSocket` needs an Origin check + connection authorization** in
-  the `authorize` hook / `channels` callback (prevents Cross-Site WebSocket
-  Hijacking).
+- **WebSocket routes need an Origin check + connection authorization**: pass
+  `middleware(upgradeWebSocket, { allowedOrigins: "same-origin" })` (or a list of
+  public origins behind a URL-rewriting proxy) and authorize in
+  `BroadcastWebSocket`'s `authorize` hook (prevents Cross-Site WebSocket
+  Hijacking). Omitting `allowedOrigins` warns once and is deprecated.
 - **Database broadcasters guard against stale polls and out-of-order commits.**
   `{SQLite,Pg,MySql}DatabaseBroadcaster` tag each subscribe/unsubscribe cycle
   with a polling generation so an in-flight query cannot leak across

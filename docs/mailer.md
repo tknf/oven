@@ -275,14 +275,16 @@ the binding Base64-encodes attachment content itself when composing MIME
 **Mounting `MailPreviewHandler` for development.** It takes a table of
 preview name → factory returning a `MailMessage`, and exposes a listing
 page plus one detail page per preview (`?part=text` shows the plain-text
-version). Guard the mount behind an environment check yourself — the
-handler has no built-in environment detection:
+version). The handler has no built-in environment detection, so pass
+`authorize`: a request it rejects gets `404 Not Found`. Preferably also skip
+the mount in production:
 
 ```ts
 if (import.meta.env.DEV) {
   app.route(
     "/dev/mails",
     new MailPreviewHandler({
+      authorize: () => import.meta.env.DEV,
       previews: {
         welcome: () => ({
           from: "no-reply@example.com",
@@ -347,8 +349,11 @@ as-is on any `JobQueue` backend, including ones that persist the payload.
 - **`MailPreviewHandler` has no production guard built in.** It only builds
   and returns a `MailMessage` (it never calls `deliver`/`Mailer#send`), but
   mounting it anywhere reachable in production still exposes internal email
-  copy and recipient addresses used in your preview factories. Gate the
-  `app.route(...)` call behind an environment check or an auth guard.
+  copy and recipient addresses used in your preview factories. Pass
+  `authorize` (an environment check or a staff check) and gate the
+  `app.route(...)` call too. Without `authorize`, the handler logs a one-time
+  `console.warn`; omitting it is deprecated, and a future major release will
+  require it.
 - **`DeliverMailJob` failures propagate like any other job failure**: a
   throw from `Mailer#send` propagates immediately from `InlineJobQueue`,
   while a `CloudflareJobQueue` + `QueueConsumer` deployment relies on the

@@ -6,7 +6,7 @@
  * `ConsoleLogger` is checked by spying on `console` and verifying the output
  * shape.
  */
-import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { ConsoleLogger } from "../../src/logging/console_logger.js";
 import { Logger, type LogFields, type LogLevel } from "../../src/logging/logger.js";
 
@@ -116,6 +116,42 @@ describe("Logger", () => {
 		child.info("event");
 
 		expect(child.writes[0]?.fields).toEqual({ token: "[REDACTED]" });
+	});
+
+	test("redact masks sensitive keys inside nested objects and arrays", () => {
+		const logger = new RecordingLogger({}, { redact: true });
+		const error = new Error("boom");
+		const cyclic: Record<string, unknown> = { name: "loop" };
+		cyclic.self = cyclic;
+
+		logger.info("event", {
+			request: { headers: { authorization: "Bearer x", accept: "text/html" } },
+			users: [{ name: "a", password: "p" }],
+			error,
+			cyclic,
+		});
+
+		expect(logger.writes[0]?.fields).toEqual({
+			request: { headers: { authorization: "[REDACTED]", accept: "text/html" } },
+			users: [{ name: "a", password: "[REDACTED]" }],
+			error,
+			cyclic: { name: "loop", self: "[Circular]" },
+		});
+	});
+
+	test("warns once when redact is not set, and not for redact: false", async () => {
+		vi.resetModules();
+		const { ConsoleLogger: FreshConsoleLogger } =
+			await import("../../src/logging/console_logger.js");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		onTestFinished(() => warn.mockRestore());
+
+		new FreshConsoleLogger({}, { redact: false });
+		expect(warn).not.toHaveBeenCalled();
+		new FreshConsoleLogger();
+		new FreshConsoleLogger();
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toContain("the redact option is not set");
 	});
 });
 

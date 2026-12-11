@@ -3,7 +3,7 @@
  * sub-app testing convention (`app.route()` + `app.request()`).
  */
 import { Hono } from "hono";
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { MailPreviewHandler } from "../../src/mailer/mail_preview_handler.js";
 import type { MailMessage } from "../../src/mailer/mailer.js";
 
@@ -182,5 +182,45 @@ describe("MailPreviewHandler", () => {
 		expect(res.status).toBe(200);
 		expect(body).toContain("<p>Async</p>");
 		expect(body).toContain("Subject: Async preview");
+	});
+
+	test("authorize returning false hides every route with 404", async () => {
+		let allowed = false;
+		const app = new Hono();
+		app.route(
+			"/mails",
+			new MailPreviewHandler({
+				authorize: async (c) => allowed && c.req.header("X-Staff") === "1",
+				previews: { welcome: () => buildMessage() },
+			}),
+		);
+
+		expect((await app.request("/mails")).status).toBe(404);
+		expect((await app.request("/mails/welcome")).status).toBe(404);
+
+		allowed = true;
+		expect((await app.request("/mails/welcome")).status).toBe(404);
+		expect((await app.request("/mails/welcome", { headers: { "X-Staff": "1" } })).status).toBe(200);
+	});
+
+	test("warns once when authorize is omitted, and not when it is set", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		onTestFinished(() => warn.mockRestore());
+		const app = new Hono();
+		app.route("/open", new MailPreviewHandler({ previews: { welcome: () => buildMessage() } }));
+		app.route(
+			"/gated",
+			new MailPreviewHandler({
+				authorize: () => true,
+				previews: { welcome: () => buildMessage() },
+			}),
+		);
+
+		await app.request("/gated/welcome");
+		expect(warn).not.toHaveBeenCalled();
+		await app.request("/open");
+		await app.request("/open/welcome");
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toContain("MailPreviewHandler has no authorize option");
 	});
 });
