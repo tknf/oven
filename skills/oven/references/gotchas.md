@@ -99,6 +99,11 @@
   rows via `retrieveMany` in input order (chunked by `maxInValues`); the
   read-back remains non-atomic without `with(tx)` because MySQL lacks
   `RETURNING`.
+- **Pass `format: "v1"` to `UrlSigner` and `DataToken`** to sign with a key
+  derived per class (HKDF), so one class's signature never verifies in another
+  with a shared secret. `verify` accepts both formats, so enable it once every
+  instance runs a version that verifies `v1`. `CookieSessionStorage` uses a
+  derived key whenever `ttlSeconds`/`absoluteTimeoutSeconds` is set.
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `WebhookVerifier`, `CookieSessionStorage`, ...). Weak/short secrets only emit
   a `console.warn`, never throw — do not rely on the runtime to catch it.

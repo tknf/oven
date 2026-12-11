@@ -34,7 +34,7 @@
  *   `PgDatabaseSessionStorage` instead.
  */
 import { decodeBase64Url, encodeBase64Url } from "../support/base64url.js";
-import { HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
+import { deriveHmacKey, HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
 import { warnWeakSecrets } from "../support/secret_strength_warning.js";
 import type { SessionData } from "./session.js";
 import { isSessionData, Session } from "./session.js";
@@ -167,13 +167,19 @@ export class CookieSessionStorage extends SessionStorage {
 	/**
 	 * Builds the cookie value as `<prefix>payload.<base64url signature>`, always
 	 * signing with the first key. The prefix is part of the signed bytes, so a
-	 * `v1.` payload cannot be replayed as a legacy one or the other way round.
+	 * `v1.` payload cannot be replayed as a legacy one or the other way round. A
+	 * `v1.` cookie is signed with a key derived from the secret for sessions only
+	 * (HKDF-SHA256), so another oven class's signature never verifies here; a
+	 * legacy cookie uses the secret directly.
 	 */
 	private async sign(value: unknown, prefix = ""): Promise<string> {
 		const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify(value)));
 		const signed = `${prefix}${payload}`;
 		// The constructor rejects `secrets.length === 0`, so the first element always exists.
-		const key = await importHmacKey(this.secrets[0]);
+		const key =
+			prefix === VERSION_PREFIX
+				? await deriveHmacKey(this.secrets[0], "session")
+				: await importHmacKey(this.secrets[0]);
 		const signature = await crypto.subtle.sign(
 			HMAC_ALGORITHM.name,
 			key,
@@ -206,7 +212,7 @@ export class CookieSessionStorage extends SessionStorage {
 		}
 
 		for (const secret of this.secrets) {
-			const key = await importHmacKey(secret);
+			const key = legacy ? await importHmacKey(secret) : await deriveHmacKey(secret, "session");
 			const valid = await crypto.subtle.verify(HMAC_ALGORITHM.name, key, signature, payloadBytes);
 			if (!valid) continue;
 

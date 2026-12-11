@@ -138,4 +138,28 @@ describe("UrlSigner with Request input", () => {
 
 		await expect(signer.verify(request)).resolves.toBe(true);
 	});
+
+	describe("format", () => {
+		test('"v1" writes a v1 signature that any UrlSigner verifies', async () => {
+			const v1 = new UrlSigner({ secrets: ["secret-1"], format: "v1" });
+			const legacy = new UrlSigner({ secrets: ["secret-1"] });
+			const signed = await v1.sign("https://example.com/verify?id=1");
+
+			expect(new URL(signed).searchParams.get("signature")?.startsWith("v1.")).toBe(true);
+			await expect(v1.verify(signed)).resolves.toBe(true);
+			await expect(legacy.verify(signed)).resolves.toBe(true);
+			await expect(v1.verify(await legacy.sign("https://example.com/verify?id=1"))).resolves.toBe(
+				true,
+			);
+		});
+
+		test("a v1 signature does not verify as a legacy one", async () => {
+			const signer = new UrlSigner({ secrets: ["secret-1"], format: "v1" });
+			const signed = new URL(await signer.sign("https://example.com/verify?id=1"));
+			const signature = signed.searchParams.get("signature") ?? "";
+			signed.searchParams.set("signature", signature.slice("v1.".length));
+
+			await expect(signer.verify(signed)).resolves.toBe(false);
+		});
+	});
 });

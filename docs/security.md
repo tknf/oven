@@ -272,7 +272,10 @@ remains authoritative; a probe never starts or extends a window.
 ```ts
 import { UrlSigner } from "@tknf/oven/security";
 
-const urlSigner = new UrlSigner({ secrets: [process.env.URL_SIGNING_SECRET ?? ""] });
+const urlSigner = new UrlSigner({
+  secrets: [process.env.URL_SIGNING_SECRET ?? ""],
+  format: "v1",
+});
 
 const link = await urlSigner.sign("https://example.com/downloads/report?id=1", {
   expiresInSeconds: 60 * 60 * 24, // 24 hours
@@ -285,6 +288,14 @@ export const downloadsRoutes = new Hono<AppEnv>().get("/report", async (c) => {
   return c.body(null, 204);
 });
 ```
+
+`format: "v1"` signs with a key derived from the secret for `UrlSigner` only
+(HKDF-SHA256) and writes `signature=v1.<signature>`, so a signature another
+oven class made with the same secret never verifies as a link. `verify`
+accepts both the `v1` and the legacy format whatever `format` says, so during
+a rolling deploy switch to `"v1"` only once every instance can verify it.
+`DataToken` takes the same `format` option. The default is `"legacy"`; a
+future major release will default to `"v1"`.
 
 **Verifying incoming webhooks with HMAC and replay protection:**
 
@@ -464,8 +475,10 @@ export const ordersRoutes = new Hono()
   matters for your deployment.
 - **None of the secret-based classes stretches the secret** (unlike
   `hashPassword`'s PBKDF2). `Encrypter` derives its AES key with one SHA-256
-  pass; `UrlSigner`, `DataToken`, and `CookieSessionStorage` use the secret
-  directly as the HMAC-SHA256 key.
+  pass. `UrlSigner` and `DataToken` (with `format: "v1"`) and
+  `CookieSessionStorage` (with `ttlSeconds` or `absoluteTimeoutSeconds`) derive
+  a key per class from the secret with HKDF-SHA256; their legacy formats use the
+  secret directly as the HMAC-SHA256 key.
   This is fine given a genuinely high-entropy secret, but it means these
   classes are not a substitute for password hashing — see
   [Auth](./auth.md).
