@@ -34,6 +34,21 @@ import type { Session } from "./session.js";
 /** Attributes of the cookie managed by `SessionStorage` itself. Defaults `name` to `"session"` if omitted. */
 export type SessionCookieOptions = CookieOptions & { name?: string };
 
+/**
+ * Session lifetime options shared by the built-in storages. Each storage accepts
+ * them next to its cookie options.
+ */
+export type SessionLifetimeOptions = {
+	/**
+	 * Absolute session lifetime in seconds, counted from when the session was
+	 * created or last regenerated (for example by `Guard#login`). Once it has
+	 * passed, `get` returns an empty session regardless of activity. When
+	 * omitted, a session stays valid for as long as the storage's own expiry
+	 * keeps extending it.
+	 */
+	absoluteTimeoutSeconds?: number;
+};
+
 const DEFAULT_COOKIE_NAME = "session";
 
 /**
@@ -61,6 +76,14 @@ export abstract class SessionStorage {
 	/** Cookie attributes excluding `name` (in the form directly passable to `generateCookie`). */
 	protected readonly cookieOptions: CookieOptions;
 
+	/**
+	 * Creation time (epoch ms) of each session this storage restored in `get`,
+	 * so `commit` keeps the original start of the absolute lifetime. A
+	 * `WeakMap` keeps the value off `Session` itself and lets it be collected
+	 * with the request.
+	 */
+	private readonly createdAtBySession = new WeakMap<Session, number>();
+
 	constructor(options: SessionCookieOptions = {}) {
 		const { name, ...cookieOptions } = options;
 		this.cookieName = name ?? DEFAULT_COOKIE_NAME;
@@ -83,6 +106,35 @@ export abstract class SessionStorage {
 	 * (`Max-Age=0`) `Set-Cookie` value.
 	 */
 	abstract destroy(session: Session): Promise<string>;
+
+	/**
+	 * Validates `absoluteTimeoutSeconds` and returns it in milliseconds, or
+	 * `undefined` when it was not set.
+	 */
+	protected resolveAbsoluteTimeoutMs(
+		absoluteTimeoutSeconds: number | undefined,
+	): number | undefined {
+		if (absoluteTimeoutSeconds === undefined) return undefined;
+		if (!Number.isFinite(absoluteTimeoutSeconds) || absoluteTimeoutSeconds <= 0) {
+			throw new Error(`${this.constructor.name}: absoluteTimeoutSeconds must be a positive number`);
+		}
+		return absoluteTimeoutSeconds * 1000;
+	}
+
+	/** Records the creation time of a session restored by `get`; see `createdAtFor`. */
+	protected rememberCreatedAt(session: Session, createdAt: number): void {
+		this.createdAtBySession.set(session, createdAt);
+	}
+
+	/**
+	 * Returns the creation time to persist on `commit`: `now` for a new or
+	 * regenerated session, otherwise the time recorded by `get` (or `now` when
+	 * none was recorded, such as a session built outside `get`).
+	 */
+	protected createdAtFor(session: Session, now: number): number {
+		if (session.needsRegeneration || !session.id) return now;
+		return this.createdAtBySession.get(session) ?? now;
+	}
 
 	/**
 	 * Extracts the raw value (the session id, or, for backends where the cookie

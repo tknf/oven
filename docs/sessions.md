@@ -209,7 +209,24 @@ data after the destroy `Set-Cookie` has already gone out.
   cannot recreate the destroyed session (`commit` detects the missing row and
   returns a `Max-Age=0` deletion cookie instead). `KeyValueSessionStorage`
   applies the same check best-effort, constrained by `KeyValueStore`'s
-  non-atomic `get`/`set` contract.
+  non-atomic `get`/`set` contract: both `commit` and the TTL refresh in `get`
+  read the key again right before writing, which narrows the window but
+  cannot close it. Use a database storage when logout must never race.
+- **Session lifetime differs by storage unless you set
+  `absoluteTimeoutSeconds`.** `ttlSeconds` is an idle expiry:
+  `KeyValueSessionStorage` extends it on `commit` and, past
+  `refreshThresholdMs`, on `get`; the database storages extend it only on
+  `commit`. Neither caps total lifetime by default, so an active session can
+  stay valid indefinitely. Pass `absoluteTimeoutSeconds` to end a session a
+  fixed time after it was created or last regenerated (for example by
+  `Guard#login`), regardless of activity. The KV storage records the creation
+  time in its stored value (records written by earlier versions count from
+  their last refresh). The database storages need an extra `createdAt`
+  column (`integer("created_at").notNull()` on SQLite,
+  `bigint("created_at", { mode: "number" }).notNull()` on PostgreSQL and
+  MySQL) and throw at construction when it is missing; the
+  `{sqlite,pg,mysql}SessionsTable` factories do not include it, so define the
+  table yourself and generate a migration.
 - **Register `CacheControl#use` upstream of `SessionAccessor#register`.**
   `CacheControl` checks `Set-Cookie` on the response after `next()` resumes
   and automatically downgrades shared `public`/`s-maxage` caching to `private`
