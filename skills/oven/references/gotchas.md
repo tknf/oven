@@ -255,6 +255,10 @@ bodyLimitBytes })`) ahead of every request-processing middleware, including
   timeout, and header-injection validation are inherited. See `docs/mailer.md`'s
   complete `ResendMailer` example for a copy-paste starting point (field
   mapping, Base64 attachment encoding, `ScopedValueAccessor` API-key wiring).
+- **Gate `MailPreviewHandler` with `authorize`** (for example
+  `() => import.meta.env.DEV`); a rejected request gets `404`. Without it the
+  previews are public and a one-time `console.warn` fires (omission is
+  deprecated; the next major will require `authorize`).
 - **Construct loggers with `redact: true`** (`new ConsoleLogger(fields, { redact: true })`).
   Masking matches key names and recurses into plain objects and arrays. Omitting
   `redact` logs fields unmasked with a one-time warning (deprecated; the next
