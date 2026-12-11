@@ -30,7 +30,7 @@ through the same `Logger` so both end up in one place — see "Bridging
 ```ts
 import { ConsoleLogger } from "@tknf/oven/logging";
 
-const logger = new ConsoleLogger({ service: "checkout" });
+const logger = new ConsoleLogger({ service: "checkout" }, { redact: true });
 
 logger.info("item created", { itemId: "123" });
 // console.info({ service: "checkout", itemId: "123", level: "info", message: "item created" })
@@ -55,7 +55,7 @@ import { Hono } from "hono";
 import { logger as honoLogger } from "hono/logger";
 import { ConsoleLogger } from "@tknf/oven/logging";
 
-const appLogger = new ConsoleLogger({ service: "checkout" });
+const appLogger = new ConsoleLogger({ service: "checkout" }, { redact: true });
 
 const app = new Hono().use(honoLogger((message) => appLogger.info(message)));
 ```
@@ -82,7 +82,7 @@ import { ScopedValueAccessor } from "@tknf/oven/routing";
 
 type AppEnv = { Variables: { logger?: ConsoleLogger; requestId?: string } };
 
-const rootLogger = new ConsoleLogger();
+const rootLogger = new ConsoleLogger({}, { redact: true });
 const accessor = new ScopedValueAccessor<AppEnv, "logger">("logger", {
   create: (c) => rootLogger.child({ requestId: c.get("requestId") }),
 });
@@ -113,14 +113,13 @@ import { NullLogger } from "@tknf/oven/logging";
 const logger = new NullLogger();
 ```
 
-**Masking sensitive fields with `redact`.** By default, `fields` are
-emitted unmodified — it's the caller's job not to pass secrets. Opt into
-masking with `LoggerOptions.redact`: `true` masks a built-in list of
-sensitive-looking keys (substring match, case-insensitive: `password`,
-`token`, `authorization`, `cookie`, `secret`, `apikey`); a string array
-masks keys containing those substrings instead (same case-insensitive
-matching). Masking is shallow — it inspects
-top-level field keys only, not nested objects:
+**Masking sensitive fields with `redact`.** `LoggerOptions.redact: true`
+masks a built-in list of sensitive-looking keys (substring match,
+case-insensitive: `password`, `token`, `authorization`, `cookie`, `secret`,
+`apikey`); a string array masks keys containing those substrings instead
+(same case-insensitive matching). Masking recurses into plain objects and
+arrays (class instances such as `Error` are kept as they are). Pass
+`redact: false` to log fields unmodified:
 
 ```ts
 const logger = new ConsoleLogger({}, { redact: true });
@@ -130,14 +129,12 @@ logger.info("login", { password: "s3cr3t", userId: "u1" });
 
 ## Gotchas / Security notes
 
-- **`redact` is opt-in, not a default.** Without it, `fields` are logged
-  exactly as passed — never pass a password, token, `Authorization`
-  header, or other secret as a field unless `redact` (or your own
-  filtering) is in place first.
-- **Redaction only inspects top-level keys.** A secret nested inside an
-  object value (e.g. `{ user: { password: "..." } }`) is not masked, by
-  design (a deliberate simplification, not an oversight) — flatten or
-  redact nested secrets yourself before logging them.
+- **Set `redact` explicitly.** Without it, `fields` are logged exactly as
+  passed and the first such logger logs a one-time `console.warn`. Omitting
+  the option is deprecated; a future major release will mask by default.
+- **Redaction matches key names only.** A secret under an innocuous key, or
+  inside a class instance such as an `Error` message, is not masked — filter
+  such values yourself before logging them.
 - **Set the log level in your logging backend, not in `Logger` itself.**
   `Logger` has no built-in level filtering (no "only log `warn` and
   above") — `debug`/`info`/`warn`/`error` all reach `write`
