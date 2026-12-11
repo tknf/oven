@@ -11,10 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Added `absoluteTimeoutSeconds` to `KeyValueSessionStorage` and `{SQLite,Pg,MySql}DatabaseSessionStorage` (`@tknf/oven/session`), which ends a session a fixed time after it was created or regenerated regardless of activity. The database storages require an optional `createdAt` column (`{SQLite,Pg,MySql}SessionCreatedAtRecordTable`).
 - Added `clientIp` and `ClientIpSource` (`@tknf/oven/security`) to read the client IP address from an explicitly trusted source (`CF-Connecting-IP`, `X-Forwarded-For` with a trusted proxy count, or the runtime's `getConnInfo`). The rate-limit examples in `docs/security.md` now use it instead of reading `CF-Connecting-IP` with an `"unknown"` fallback.
+- Added `DurableObjectKeyValueStore` and `KeyValueDurableObject` (`@tknf/oven/cloudflare`): a strongly consistent `KeyValueStore` that routes each key to its own Durable Object and implements `AtomicFixedWindowCounter`, for `RateLimiter` on Cloudflare Workers.
+- Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
 
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+
+### Deprecated
+
+- Constructing `RateLimiter` with a store that does not implement `AtomicFixedWindowCounter` (such as `CloudflareKVStore`) without `{ allowNonAtomic: true }` now logs a warning. The next major release will throw.
 
 ### Fixed
 

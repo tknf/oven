@@ -6,7 +6,8 @@
 	/**
 	 * Only define the bindings actually used by `test/workers/**` (the workerd project).
 	 * KV: `cloudflare_kv_store.test.ts` / `rate_limiter.test.ts`. R2: `r2_storage.test.ts`.
-	 * Durable Objects: `durable_object_broadcaster.test.ts` (the class is exported from
+	 * Durable Objects: `durable_object_broadcaster.test.ts` and
+	 * `durable_object_key_value_store.test.ts` (the classes are exported from
 	 * `main`, see `test/workers/test_worker.ts`). App-specific bindings such as TURSO are
 	 * not defined since this library's tests don't use them.
 	 */
@@ -28,12 +29,20 @@
 				"name": "BROADCASTER",
 				"class_name": "BroadcasterDurableObject",
 			},
+			{
+				"name": "KEY_VALUE",
+				"class_name": "KeyValueDurableObject",
+			},
 		],
 	},
 	"migrations": [
 		{
 			"tag": "v1",
 			"new_sqlite_classes": ["BroadcasterDurableObject"],
+		},
+		{
+			"tag": "v2",
+			"new_sqlite_classes": ["KeyValueDurableObject"],
 		},
 	],
 }
