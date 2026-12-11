@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+
 ## [4.1.0] - 2026-12-09
 
 ### Changed

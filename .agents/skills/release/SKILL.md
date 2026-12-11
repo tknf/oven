@@ -8,7 +8,7 @@ description: Prepare or publish an explicitly authorized Semantic Versioning rel
 The primary session owns this workflow. A request to prepare a release does not
 authorize creating or pushing a tag. Publishing requires explicit authorization
 for the exact version. A fresh `reviewer` inspects the staged release diff
-(Prepare step 5); do not delegate other release preparation.
+(Prepare step 6); do not delegate other release preparation.
 
 ## Choose the version
 
@@ -27,12 +27,16 @@ is reasonable. Verify that the version and tag are not already published.
 2. Review every `[Unreleased]` entry against the commits being released. Move the
    entries to `## [X.Y.Z] - YYYY-MM-DD` and leave a new empty `[Unreleased]`
    section at the top.
-3. Run `vp pm version X.Y.Z -- --no-git-tag-version`. Confirm `package.json` and
+3. When the major version changes, update the release line in `README.md`
+   (`## Status`) and the supported-versions table in `SECURITY.md`. When
+   supported runtimes change, update `engines.node`, the CI Node matrix, and the
+   README runtime list together.
+4. Run `vp pm version X.Y.Z -- --no-git-tag-version`. Confirm `package.json` and
    any package-manager state changed as expected.
-4. Run `vp check`, `vp run typecheck`, `vp test`, and `vp run build`. Inspect the
+5. Run `vp check`, `vp run typecheck`, `vp test`, and `vp run build`. Inspect the
    packed file list, version, exports, and package name. Record environmental
    skips.
-5. Stage explicit release paths and obtain a read-only review of the staged diff.
+6. Stage explicit release paths and obtain a read-only review of the staged diff.
 
 ## Publish
 

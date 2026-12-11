@@ -2,11 +2,12 @@
 
 ## Supported versions
 
-`@tknf/oven` is currently on the `1.x` line. Security fixes are provided only for the latest minor/patch release.
+`@tknf/oven` is currently on the `4.x` line. Security fixes are provided only for the latest minor/patch release.
 
 | Version | Supported      |
 | ------- | -------------- |
-| 1.x     | ✅ latest only |
+| 4.x     | ✅ latest only |
+| < 4.0   | ❌             |
 
 ## Reporting a vulnerability
 

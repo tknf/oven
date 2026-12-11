@@ -56,7 +56,7 @@ To keep the skill inside a project for repository-scoped discovery, place the
 
 ## Supported runtimes
 
-oven targets Web-standard `Request`/`Response` and runs anywhere Hono does, including Node.js and Cloudflare Workers. Platform-specific glue lives behind subpath exports so the core stays backend-agnostic:
+oven targets Web-standard `Request`/`Response` and runs anywhere Hono does, including Node.js (22.12 or later; CI tests Node 22 and 24) and Cloudflare Workers. Platform-specific glue lives behind subpath exports so the core stays backend-agnostic:
 
 - `@tknf/oven/node` — Node.js adapter.
 - `@tknf/oven/cloudflare` — Cloudflare Workers adapter (KV/R2-backed implementations of the abstract `KeyValueStore` / `Storage` interfaces).
@@ -70,7 +70,19 @@ oven targets Web-standard `Request`/`Response` and runs anywhere Hono does, incl
 
 ## What it provides
 
-A domain-based project layout and generator, Model (a thin base over Drizzle), Form (Standard Schema), Session (server-side + flash), CSRF, Guard (authentication), Storage (R2/S3 adapters with presigning split out), KeyValueStore, Mailer (with a template layer), RateLimiter, DI (typed context `register`/`use`), Layout, i18n catalogs, Queue/Scheduled, assorted helpers, and a test harness (`@tknf/oven/test`).
+- **Project layout and generator** — the domain-based layout (`src/domains/<name>/`) and `oven generate` scaffolding.
+- **Routing and views** — `ContextAccessor` DI (`register`/`use`), `NamedRoutes`, `ErrorPages`, health checks, `View` multi-format responses, layouts, and fragment caching.
+- **Data** — `Model` (a thin base over Drizzle for SQLite, PostgreSQL, and MySQL), `DatabaseAccessor`, `Datasource`/`RestDatasource`, pagination, and an append-only audit log.
+- **Forms** — Standard Schema validation, `FormView`, and upload validation.
+- **Sessions and authentication** — server-side sessions with flash, `Guard`, `Policy`, password hashing, remember tokens, password reset, passwordless login, email verification, TOTP, and OAuth 2.0 / OIDC login flows.
+- **Security** — token-based `Csrf`, `SecureHeaders`, `TrustedHost`, `RateLimiter`, `Encrypter`, `UrlSigner`, `WebhookVerifier`, `IdempotencyKeys`, and `MaintenanceMode`.
+- **Storage and caching** — `Storage` (R2/S3/GCS/filesystem adapters with presigning), `KeyValueStore`, `Cache`, and `FeatureFlags`.
+- **Background work and realtime** — `Job`, `JobQueue`, database job workers, `Schedule`, and `Broadcaster` with SSE and WebSocket delivery.
+- **Mail and i18n** — `Mailer` with templates, previews, and queued delivery; `Translator` catalogs.
+- **Admin panel** — `AdminPanel` CRUD, jobs, settings, and audit sections, plus operator accounts with stored permission sets.
+- **Utilities and testing** — logging with redaction, CSV and formatting helpers, Vite asset resolution, and a test harness (`@tknf/oven/test`).
+
+See the [documentation index](docs/README.md) for a guide per subpath export.
 
 ## Development
 
@@ -94,7 +106,7 @@ vp test           # two projects: node (L1/L2) + workerd (L3)
 
 ## Status
 
-- Published on npm as [`@tknf/oven`](https://www.npmjs.com/package/@tknf/oven), currently on the `2.x` line. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- Published on npm as [`@tknf/oven`](https://www.npmjs.com/package/@tknf/oven), currently on the `4.x` line. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ## License
 
