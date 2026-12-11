@@ -14,15 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `skipLocked` option (`LockingDatabaseJobWorkerOptions`) to `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker` (`@tknf/oven/jobs`). It claims each row in a transaction with `SELECT ... FOR UPDATE SKIP LOCKED`, so concurrent workers take different rows instead of racing for the same candidates.
 - Added `Guard#logout(c, { everywhere? })` and `GuardLogoutOptions` (`@tknf/oven/auth`). It removes the identity and credential stamp, regenerates the session ID, rotates the session-bound CSRF secret, and clears the remember cookie; `everywhere: true` also revokes every remember token of the identity through the optional `forgetAll` of the `remember` adapter.
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
+- Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
 - Added `DurableObjectKeyValueStore` and `KeyValueDurableObject` (`@tknf/oven/cloudflare`): a strongly consistent `KeyValueStore` that routes each key to its own Durable Object and implements `AtomicFixedWindowCounter`, for `RateLimiter` on Cloudflare Workers.
 - Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
 
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+- `SessionAccessor` (`@tknf/oven/session`) and `RememberToken` (`@tknf/oven/auth`) now log a one-time `console.warn` when they set a cookie without the `Secure` attribute on an `https:` request. Unlike the existing `NODE_ENV` check, this also fires on Cloudflare Workers.
 
 ### Deprecated
 
+- Leaving the cookie `secure` option unset on a `SessionStorage` or `RememberToken` is deprecated. The next major release will require it to be set explicitly.
 - Constructing `RateLimiter` with a store that does not implement `AtomicFixedWindowCounter` (such as `CloudflareKVStore`) without `{ allowNonAtomic: true }` now logs a warning. The next major release will throw.
 
 ### Fixed
