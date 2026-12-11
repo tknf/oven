@@ -64,7 +64,7 @@ or subpath export, update all affected surfaces in the same change:
 
 - Update the relevant guide under `docs/`, including its minimal example, common
   tasks, and gotchas. For a new subpath export, add a dedicated guide and update
-  the index and coverage map in `docs/README.md`.
+  the index and coverage map in `docs/README.md` and the package index `llms.txt`.
 - Update the affected files under `skills/oven/references/`: API-specific
   caveats and security defaults belong in `gotchas.md`, exports in `subpaths.md`,
   and test guidance in `testing.md`. Change `skills/oven/SKILL.md` only when its
@@ -75,9 +75,11 @@ or subpath export, update all affected surfaces in the same change:
   change. Internal refactors, tests, and repository-only automation do not need an
   entry unless they alter the contributor experience.
 
-Verify examples against `src/**` and `test/**`. Afterward, run `vp check`, verify
-relative documentation links and GitHub heading anchors, and search public-facing
-text for prohibited framework analogies.
+Verify examples against `src/**` and `test/**`. Afterward, run `vp check` and
+`vp test run test/docs` (which checks that every documented `@tknf/oven` import and
+every name in the `subpaths.md` table is exported), verify relative documentation
+links and GitHub heading anchors, and search public-facing text for prohibited
+framework analogies.
 
 ## Codex ownership and agents
 
@@ -128,7 +130,7 @@ specific action.
 Validation must follow the risk of the change, not a fixed phase sequence:
 
 - Documentation, skills, and agent definitions need only their relevant
-  structural or link checks.
+  structural or link checks, plus `vp test run test/docs` when they name APIs.
 - Tooling changes need `vp check` and focused tests for the changed tool.
 - Runtime changes need `vp check` and the smallest tests that exercise them.
 - Run `vp run typecheck`, unfiltered `vp test`, and `vp run build` only when the
