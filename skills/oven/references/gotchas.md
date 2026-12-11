@@ -12,7 +12,9 @@
 - **`secure` cookie attribute is OFF by default** (session cookie, remember
   token). Set `secure: true` explicitly in production via the cookie options,
   and prefer a `__Host-` prefix when untrusted subdomains share the apex
-  domain.
+  domain. oven warns once when such a cookie is set on an `https:` request
+  (including on Cloudflare Workers); leaving `secure` unset is deprecated and a
+  future major release will require it.
 - **Rotate CSRF secrets alongside `session.regenerate()` (`Csrf#rotate`).**
   `AdminPanel` logins/TOTP completion and `Guard` remember-token login rotate
   any session-bound CSRF secret automatically; custom login handlers should
@@ -550,6 +552,9 @@ code)` (verifies against the pending secret, only then sets
   integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
   `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` renews a running job's `lockedAt` every
+  `leaseRenewalSeconds` (default a third of `visibilityTimeoutSeconds`; `false`
+  disables it), so a long job is not re-claimed while its worker is alive.
   `{Pg,MySql}DatabaseJobWorker` claim optimistically by default; pass
   `skipLocked: true` for `FOR UPDATE SKIP LOCKED` claims when many workers share
   a table (needs interactive transactions and a connection pool).

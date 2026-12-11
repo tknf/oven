@@ -15,14 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `Guard#logout(c, { everywhere? })` and `GuardLogoutOptions` (`@tknf/oven/auth`). It removes the identity and credential stamp, regenerates the session ID, rotates the session-bound CSRF secret, and clears the remember cookie; `everywhere: true` also revokes every remember token of the identity through the optional `forgetAll` of the `remember` adapter.
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
 - Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
+- Added `leaseRenewalSeconds` to `{SQLite,Pg,MySql}DatabaseJobWorker` (`@tknf/oven/jobs`). While `perform` runs, the worker renews the row's claim, so a job that runs longer than `visibilityTimeoutSeconds` is no longer re-claimed and run again by another worker. Renewal is on by default (a third of the visibility timeout); `false` disables it.
 
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+- `SessionAccessor` (`@tknf/oven/session`) and `RememberToken` (`@tknf/oven/auth`) now log a one-time `console.warn` when they set a cookie without the `Secure` attribute on an `https:` request. Unlike the existing `NODE_ENV` check, this also fires on Cloudflare Workers.
 - `Logger` (`@tknf/oven/logging`) `redact` now masks sensitive keys inside nested plain objects and arrays, not only top-level fields.
 
 ### Deprecated
 
+- Leaving the cookie `secure` option unset on a `SessionStorage` or `RememberToken` is deprecated. The next major release will require it to be set explicitly.
 - Constructing a `Logger` without the `redact` option is deprecated and now logs a one-time warning (`NullLogger` defaults to `redact: false`). The next major release will mask by default; pass `redact: false` to keep fields unmodified.
 
 ### Fixed
