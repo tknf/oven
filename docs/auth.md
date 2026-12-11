@@ -296,18 +296,21 @@ export const accountsRoutes = new Hono<AppEnv>()
     return c.redirect("/dashboard");
   })
   .post("/logout", async (c) => {
-    await rememberToken.forget(c);
-    const cookie = await sessionStorage.destroy(sessionAccessor.use(c)); // see the session guide
-    c.header("Set-Cookie", cookie, { append: true });
+    // Removes the identity, regenerates the session ID, rotates the CSRF
+    // secret, and clears this device's remember cookie.
+    await accountGuard.logout(c);
     return c.redirect("/login");
   })
   .post("/logout-all", async (c) => {
-    await rememberToken.forgetAll(accountGuard.use(c).id); // revoke every device's remember token
-    const cookie = await sessionStorage.destroy(sessionAccessor.use(c));
-    c.header("Set-Cookie", cookie, { append: true });
+    // Also revokes every device's remember token (`remember.forgetAll`).
+    await accountGuard.logout(c, { everywhere: true });
     return c.redirect("/login");
   });
 ```
+
+`Guard#logout` keeps other session values, such as a flash message set after
+it. To discard the whole session, call `sessionStorage.destroy(session)` and
+append its `Set-Cookie` value (see the session guide).
 
 ### Revoke sessions and remember tokens on credential changes
 
@@ -692,6 +695,12 @@ login second step) instead of wiring the primitives above by hand.
   than setting `identityKey` directly; legacy/manual sessions without `stampKey`,
   legacy remember tokens without a persisted `stampHash`, or remember adapters
   that ignore `expectedStamp` are rejected and cleared immediately.
+- **Log out with `guard.logout(c, { everywhere? })` instead of clearing keys by
+  hand.** It removes `identityKey` and `stampKey`, regenerates the session ID,
+  rotates the CSRF secret, and calls `remember.forget`; `everywhere: true` also
+  calls `remember.forgetAll` (and throws when the adapter lacks it). Forgetting
+  one of these steps leaves, for example, a remember cookie that signs the user
+  back in. `AdminPanel` has its own login/logout routes and does not use it.
 - **In session mode, `identityKey` must be set with `session.set`, never `session.flash`.**
   `Guard` reads it with a plain `session.get`, and a flashed value is
   consumed (and disappears) on the very first read — this manifests as

@@ -14,18 +14,28 @@ canonical layout, instruction precedence, and evidence needed for deviations.
 
 ## Design principles, in depth
 
-### 1. A thin wrapper over Hono
+### 1. Build on Hono, unmodified
 
 oven does not reimplement routing, middleware composition, or the request/
-response model — it leans on Hono's own primitives (`jsx-renderer`, cookie
+response model — it uses Hono's own primitives (`jsx-renderer`, cookie
 helpers, `languageDetector`, etc.) wherever they already do the job. The one
 deliberate replacement is CSRF protection: Hono's `csrf` middleware decides
 from the browser-supplied `Origin`/`Sec-Fetch-Site` headers, which some
 environments omit; oven's `Csrf` (in `@tknf/oven/security`) verifies a
 session-bound token on every unsafe method instead. Every other
-surface — routing, rendering, middleware — is Hono, unmodified. This keeps
-the framework's surface area small and means Hono's own documentation and
-ecosystem apply directly to an oven app.
+surface — routing, rendering, middleware — is Hono, unmodified, so Hono's own
+documentation and ecosystem apply directly to an oven app.
+
+On that base, oven is a full-stack framework rather than a thin wrapper: it
+provides the parts a server-rendered app needs beyond routing — sessions and
+authentication, forms and models, jobs, mail, realtime delivery, and an admin
+panel. Each part is a subpath export of the one `@tknf/oven` package and can
+be adopted on its own. When oven offers a capability, prefer it to an ad-hoc
+implementation; when it does not, write plain Hono code.
+
+oven deliberately has no lifecycle hooks or signals: saving a model does not
+run registered callbacks, and nothing reacts to events implicitly. Call the
+code you want to run where the change happens (see principle 4).
 
 ### 2. Classes for behavior, plain Hono apps for routes
 
