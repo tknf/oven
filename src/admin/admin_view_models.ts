@@ -15,8 +15,8 @@
  * - A form is a `FormBinding` (field metadata, values, and errors), which a
  *   renderer cannot use to run validation. Its `toJSON()` returns the bound
  *   fields and the whole-form errors.
- * - The only token is the CSRF token. The translation function `t` is omitted
- *   by `JSON.stringify`, as every function is.
+ * - The only tokens are the CSRF token and the CSP nonce. The translation
+ *   function `t` is omitted by `JSON.stringify`, as every function is.
  */
 import type { FormBinding } from "../form/form.js";
 import type { AdminT } from "./admin_catalog.js";
@@ -51,6 +51,23 @@ export type AdminResourceRowView = {
 	values: Record<string, AdminCellValue>;
 };
 
+/**
+ * The stylesheet and scripts of every screen, resolved from
+ * `AdminPanelOptions.css` and `AdminPanelOptions.scripts`.
+ */
+export type AdminViewAssets = {
+	/** The stylesheet inlined into `<style>`: `ADMIN_CSS` unless replaced, plus any appended CSS. */
+	css: string;
+	/** Script URLs loaded with `nonce`. Empty when `scripts` is not configured. */
+	scripts: string[];
+	/**
+	 * This request's CSP nonce, also added to `script-src` of the default
+	 * `Content-Security-Policy`. `null` when `scripts` is not configured, in
+	 * which case no script is allowed.
+	 */
+	nonce: string | null;
+};
+
 /** Fields shared by every view model, including the login and TOTP screens. */
 export type AdminViewBase = {
 	/** Brand name shown in the screen header (`AdminPanelOptions.brand`, default `"Admin"`). */
@@ -63,6 +80,8 @@ export type AdminViewBase = {
 	csrfToken: string | null;
 	/** The admin UI translation function, bound to `lang`. */
 	t: AdminT;
+	/** Stylesheet, scripts, and CSP nonce for the document head. */
+	assets: AdminViewAssets;
 };
 
 /** Fields shared by every screen rendered inside the admin layout (all screens but login and TOTP). */

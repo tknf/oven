@@ -678,9 +678,14 @@ kind (only an inlined `<style>`), so the default closes as tightly as:
 default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
 ```
 
-Pass a string to replace it outright (e.g. if you've customized the layout
-to add your own script or an image), or `false` to omit the header
-entirely:
+To load your own scripts, set `scripts` instead of rewriting the policy (see
+[Replacing screen renderers, CSS, and scripts](#replacing-screen-renderers-css-and-scripts)):
+each request then gets a fresh nonce, and the default policy adds
+`script-src 'nonce-<nonce>'`.
+
+Pass a string to replace it outright (e.g. to allow an image host), or `false`
+to omit the header entirely. A string is sent unchanged, so it never contains
+the per-request nonce:
 
 ```ts
 new AdminPanel<AppEnv>({
@@ -740,6 +745,47 @@ A view model is safe to serialize with `JSON.stringify` as a whole:
 - A form is a `FormBinding`, which cannot run validation. Its `toJSON()`
   returns `{ fields, baseErrors }`.
 
+### Replacing screen renderers, CSS, and scripts
+
+`views` replaces the renderer of individual screens. Each renderer receives
+only that screen's view model and returns JSX or `html`-tagged output from
+`hono/html`, so interpolated values are escaped. Screens without an entry use
+`adminDefaultViews`, which you can also call to wrap the built-in output:
+
+```tsx
+import { html } from "hono/html";
+import { AdminPanel, adminDefaultViews } from "@tknf/oven/admin";
+
+new AdminPanel<AppEnv>({
+  authorize: (c) => accountGuard.use(c).role === "admin",
+  views: {
+    resourceList: (vm) =>
+      vm.resourceKey === "books"
+        ? html`<ul>${vm.rows.map((row) => html`<li>${row.values.title}</li>`)}</ul>`
+        : adminDefaultViews.resourceList(vm),
+  },
+  css: { append: "#header { background: #123; }" },
+  scripts: { src: ["/assets/admin.js"] },
+});
+```
+
+A renderer cannot change processing. Authentication, permission checks,
+CSRF, rate limiting, validation, and audit logging run before it, and the
+handler decides the status code, redirects, and headers. A denied request
+never reaches the renderer; a validation failure reaches it with the errors in
+`vm.form` and status `422`.
+
+- `css.replace` replaces the built-in stylesheet and `css.append` adds rules
+  after it. Both are inlined verbatim, so they must come from your code, never
+  from request input.
+- `scripts` enables scripts. The built-in layouts load each `src` with the
+  request's nonce (`vm.assets.nonce`), and a custom renderer can use the same
+  nonce for an inline script. Without `scripts`, no script is allowed. The
+  panel ships no script of its own; every screen works without one.
+- The public view components (`AdminLayout`, `AdminResourceListView`, ...)
+  accept an `assets` prop; pass `vm.assets` so a custom screen keeps the
+  configured stylesheet and scripts.
+
 ### Internal routing conventions
 
 The panel uses `NamedRoutes` for its links, form actions, and redirects, sharing
@@ -759,8 +805,12 @@ read-only resource rules, and bulk-action handling apply to the mounted routes.
 - **The Content-Security-Policy header is on by default and needs no
   wiring**, unlike `csrf`/`bodyLimitBytes`/`rateLimiter` above. Pass
   `contentSecurityPolicy: false` only if you've customized the layout in a
-  way the strict default can't accommodate (e.g. added a script or an
+  way the strict default can't accommodate (e.g. an
   external image); see "Content Security Policy" above.
+- **Customize screens through `views`, `css`, and `scripts`, not by
+  overriding `middleware()` or `register()` in a subclass.** Overriding those
+  methods can drop authentication, CSRF, and the other checks; it is not a
+  supported extension point and may be closed in a future major release.
 - **CSRF is not enforced unless you inject `csrf`.** This mirrors the
   general CSRF guidance in [Security](./security.md) and
   [`SECURITY.md`](../SECURITY.md): wire CSRF verification into the

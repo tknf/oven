@@ -55,6 +55,7 @@ const Page = ({ vm, children }: PropsWithChildren<{ vm: AdminPageViewBase }>) =>
 		csrfToken={vm.csrfToken}
 		currentPath={vm.currentPath}
 		t={vm.t}
+		assets={vm.assets}
 	>
 		{children}
 	</AdminLayout>
@@ -204,6 +205,7 @@ export const adminDefaultViews: AdminViews = {
 			username={vm.username}
 			lang={vm.lang}
 			t={vm.t}
+			assets={vm.assets}
 		/>
 	),
 	totp: (vm) => (
@@ -214,6 +216,7 @@ export const adminDefaultViews: AdminViews = {
 			error={vm.error}
 			lang={vm.lang}
 			t={vm.t}
+			assets={vm.assets}
 		/>
 	),
 	jobs: (vm) => (

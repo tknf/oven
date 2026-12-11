@@ -4,16 +4,16 @@
  * authenticated user has TOTP enrolled (`AdminAccountsUsers#verifyTotp`; see
  * `admin_types.ts`). Mirrors `admin_login_view.tsx` exactly: a self-contained
  * HTML document (not `AdminLayout` — there is still no logged-in identity at
- * this point), same `<style>{raw(ADMIN_CSS)}</style>` inlining convention.
+ * this point), same `AdminHeadAssets` inlining convention.
  *
  * Pure JSX that does not depend on Hono's `Context`, same convention as
  * `AdminLoginView` — the caller (`AdminPanel`) resolves everything up front.
  */
 import { adminPathFor } from "./admin_routes.js";
-import { raw } from "hono/html";
 import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
 import type { AdminT } from "./admin_catalog.js";
-import { ADMIN_CSS } from "./admin_styles.js";
+import { AdminHeadAssets } from "./admin_layout.js";
+import type { AdminViewAssets } from "./admin_view_models.js";
 
 export type AdminTotpViewProps = {
 	/** Brand name shown in the page title and card header. */
@@ -33,6 +33,8 @@ export type AdminTotpViewProps = {
 	error: false | "invalid" | "tooManyAttempts";
 	lang: string;
 	t: AdminT;
+	/** Stylesheet and scripts for the head. Omitted renders only `ADMIN_CSS`. */
+	assets?: AdminViewAssets;
 };
 
 /** Self-contained HTML document for the TOTP second-login-step screen (no `AdminLayout`; see the module JSDoc). */
@@ -43,6 +45,7 @@ export const AdminTotpView = ({
 	error,
 	lang,
 	t,
+	assets,
 }: AdminTotpViewProps) => (
 	<html lang={lang}>
 		<head>
@@ -50,9 +53,7 @@ export const AdminTotpView = ({
 			<title>
 				{brand} — {t("auth.totpTitle")}
 			</title>
-			{/* ADMIN_CSS is a developer-authored static constant (no user input flows into
-			 * it), so it is inserted verbatim via `raw()`, same as `AdminLoginView`. */}
-			<style>{raw(ADMIN_CSS)}</style>
+			<AdminHeadAssets assets={assets} />
 		</head>
 		<body class="login">
 			<form class="login-form" method="post" action={adminPathFor(basePath, "totp")}>

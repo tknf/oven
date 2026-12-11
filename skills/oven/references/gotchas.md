@@ -396,6 +396,15 @@ code)` (verifies against the pending secret, only then sets
   (`exclude()`d columns are dropped), account rows never carry `passwordHash`
   or TOTP secrets, and forms are `FormBinding` (`toJSON()` gives
   `{ fields, baseErrors }`). See `docs/admin.md`'s "Screen view models".
+- **Customize `AdminPanel` screens with `views`/`css`/`scripts`** — `views`
+  replaces one screen's renderer (`(vm) => JSX`, unlisted screens use
+  `adminDefaultViews`); a denied request never reaches it and a validation
+  failure reaches it with errors and `422`. `css: { replace?, append? }` is
+  inlined verbatim (developer input only). `scripts: { src? }` adds a
+  per-request nonce (`vm.assets.nonce`) and `script-src 'nonce-…'` to the
+  default CSP; a string `contentSecurityPolicy` is sent unchanged without it.
+  Do not override `middleware()`/`register()` in a subclass to customize: it
+  can drop auth and CSRF and is unsupported.
 - **`AdminPanel`'s dashboard (`GET /admin`) is resource-driven** — once you
   inject `resources`, the dashboard shows a module list of every resource
   (with `Add`/`Change` links) instead of the plain welcome message. Every

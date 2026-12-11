@@ -84,6 +84,8 @@ import type { AdminInline, AdminResource, AdminResourceColumn } from "./admin_re
 import { normalizeAdminUsername } from "./normalize_username.js";
 import type { AdminAccountsCheckboxOption } from "./admin_accounts_users_form_view.js";
 import { adminDefaultViews } from "./admin_default_views.js";
+import type { AdminViews } from "./admin_default_views.js";
+import { ADMIN_CSS } from "./admin_styles.js";
 import type { AdminBreadcrumb, AdminNavItem } from "./admin_layout.js";
 import { AdminResourceCsvView } from "./admin_resource_csv_view.js";
 import type { AdminInlineGroup, AdminInlineGroupRow } from "./admin_resource_form_view.js";
@@ -97,6 +99,7 @@ import type {
 	AdminPageViewBase,
 	AdminResourceRowView,
 	AdminScreen,
+	AdminViewAssets,
 	AdminViewBase,
 	AdminViewModelMap,
 } from "./admin_view_models.js";
@@ -313,6 +316,9 @@ const buildLoginRateLimitKey = async (username: string): Promise<string> => {
  */
 export const ADMIN_DEFAULT_CSP =
 	"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/** Generates a CSP nonce: 16 random bytes, base64url-encoded. */
+const generateNonce = (): string => encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 
 /** Whether `value` has the shape of a single `AdminMessage`. */
 const isAdminMessage = (value: unknown): value is AdminMessage =>
@@ -1199,6 +1205,34 @@ export type AdminPanelOptions<E extends Env = Env> = {
 	 */
 	contentSecurityPolicy?: string | false;
 	/**
+	 * Replaces the renderer of individual screens. Each renderer receives only
+	 * that screen's view model (`AdminViewModelMap`) and returns JSX (or
+	 * `html`-tagged output from `hono/html`), so interpolated values are
+	 * HTML-escaped. A screen without an entry uses `adminDefaultViews`.
+	 *
+	 * Renderers cannot change processing: the handler has already run
+	 * authentication, permission checks, CSRF, rate limiting, validation, and
+	 * audit logging, and decides the status code, redirects, and headers.
+	 */
+	views?: Partial<AdminViews>;
+	/**
+	 * Changes the stylesheet inlined into every screen (`AdminViewAssets#css`).
+	 * `replace` replaces `ADMIN_CSS`; `append` is added after it (or after
+	 * `replace`). The text is inserted verbatim, so it must come from the
+	 * developer, never from request input.
+	 */
+	css?: { replace?: string; append?: string };
+	/**
+	 * Enables scripts. When set, each request gets a fresh nonce
+	 * (`AdminViewAssets#nonce`), the built-in layouts load every `src` with
+	 * it, and the default `Content-Security-Policy` adds
+	 * `script-src 'nonce-<nonce>'`. An inline script in a custom renderer can
+	 * use the same nonce. When `contentSecurityPolicy` is a string, that string
+	 * is sent unchanged and the nonce is not added to it. Omitted, no script
+	 * is allowed and the header stays `ADMIN_DEFAULT_CSP`.
+	 */
+	scripts?: { src?: readonly string[] };
+	/**
 	 * DB-backed operator accounts (`SQLiteAdminAccounts` etc., via the structural
 	 * contracts in `admin_types.ts`). Injecting this: (a) derives the built-in
 	 * login/logout (`auth`) from the users service when `auth` is not given,
@@ -1299,6 +1333,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * both for the permission gate below and for `buildNav`'s filter, so it is
 	 * fetched once per request regardless of which route was hit.
 	 */
+	/** Per-request CSP nonce, set by the CSP middleware only when `scripts` is configured. */
+	private readonly requestNonce = new WeakMap<Request, string>();
+
 	private readonly requestOperator = new WeakMap<
 		Request,
 		{ row: AdminAccountsUserRow; granted: ReadonlySet<string> | null }
@@ -1348,10 +1385,16 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			 * `false` omits the header; a string overrides `ADMIN_DEFAULT_CSP`.
 			 */
 			async (c, next) => {
+				const nonce = this.panelOptions?.scripts ? generateNonce() : null;
+				if (nonce) this.requestNonce.set(c.req.raw, nonce);
 				await next();
 				const policy = this.panelOptions?.contentSecurityPolicy;
 				if (policy === false) return;
-				c.header("Content-Security-Policy", policy ?? ADMIN_DEFAULT_CSP);
+				c.header(
+					"Content-Security-Policy",
+					policy ??
+						(nonce ? `${ADMIN_DEFAULT_CSP}; script-src 'nonce-${nonce}'` : ADMIN_DEFAULT_CSP),
+				);
 			},
 			/**
 			 * Runs first among the request-processing middleware below (ahead of
@@ -1819,7 +1862,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		vm: AdminViewModelMap[S] & { screen: S },
 		status: ContentfulStatusCode = 200,
 	): Response | Promise<Response> {
-		const view = adminDefaultViews[vm.screen];
+		const view = this.panelOptions?.views?.[vm.screen] ?? adminDefaultViews[vm.screen];
 		return c.html(view(vm), status);
 	}
 
@@ -1831,6 +1874,20 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			basePath: this.resolveBasePath(),
 			csrfToken: this.csrfToken(c),
 			t,
+			assets: this.viewAssets(c),
+		};
+	}
+
+	/** Resolves the stylesheet, scripts, and this request's nonce (`AdminViewAssets`). */
+	private viewAssets(c: Context<E>): AdminViewAssets {
+		const options = this.panelOptions;
+		const base = options?.css?.replace ?? ADMIN_CSS;
+		const append = options?.css?.append;
+		const nonce = this.requestNonce.get(c.req.raw) ?? null;
+		return {
+			css: append ? `${base}\n${append}` : base,
+			scripts: nonce ? [...(options?.scripts?.src ?? [])] : [],
+			nonce,
 		};
 	}
 
