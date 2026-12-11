@@ -1091,4 +1091,133 @@ describe("Guard", () => {
 			).toBe(401);
 		});
 	});
+
+	describe("logout", () => {
+		/** Merges the `Set-Cookie` headers of `res` into a cookie jar (deleting `Max-Age=0` entries). */
+		const updateJar = (jar: Map<string, string>, res: Response): void => {
+			for (const header of res.headers.getSetCookie()) {
+				const pair = toCookieHeader(header);
+				const eqIndex = pair.indexOf("=");
+				const name = pair.slice(0, eqIndex);
+				if (header.includes("Max-Age=0")) jar.delete(name);
+				else jar.set(name, pair.slice(eqIndex + 1));
+			}
+		};
+		const cookieHeader = (jar: Map<string, string>): string =>
+			Array.from(jar, ([name, value]) => `${name}=${value}`).join("; ");
+
+		const buildLogoutApp = (options?: { withoutForgetAll?: boolean }) => {
+			const storage = new InMemorySessionStorage();
+			const sessionAccessor = new SessionAccessor<AppEnv, "session">("session", storage);
+			const rememberToken = new RememberToken<AppEnv>({ store: new InMemoryKeyValueStore() });
+			const accounts = new Map<string, Account>([["acc_1", { id: "acc_1", name: "Alice" }]]);
+			const guard = new Guard<AppEnv, "account">("account", {
+				session: sessionAccessor.use,
+				identityKey: "accountId",
+				provider: (identity) => accounts.get(identity),
+				remember: options?.withoutForgetAll
+					? { consume: rememberToken.consume, issue: rememberToken.issue }
+					: rememberToken,
+				onFailure: (c) => c.text("denied", 401),
+			});
+
+			const app = new Hono<AppEnv>();
+			app.use(sessionAccessor.register);
+			app.post("/login", async (c) => {
+				await guard.login(c, "acc_1", { remember: true });
+				return c.text("in");
+			});
+			app.post("/logout", async (c) => {
+				await guard.logout(c, { everywhere: c.req.query("everywhere") === "1" });
+				sessionAccessor.use(c).flash("notice", "bye");
+				return c.text("out");
+			});
+			app.get("/protected", guard.require, (c) => c.text(guard.use(c).name));
+			app.get("/notice", (c) => c.text(String(sessionAccessor.use(c).get("notice"))));
+			return app;
+		};
+
+		const signIn = async (app: Hono<AppEnv>): Promise<Map<string, string>> => {
+			const jar = new Map<string, string>();
+			updateJar(jar, await app.request("/login", { method: "POST" }));
+			return jar;
+		};
+
+		test("removes the identity, the old session, and this device's remember cookie", async () => {
+			const app = buildLogoutApp();
+			const jar = await signIn(app);
+			const loggedInCookies = cookieHeader(jar);
+
+			const res = await app.request("/logout", {
+				method: "POST",
+				headers: { Cookie: loggedInCookies },
+			});
+			updateJar(jar, res);
+
+			expect(jar.has("remember_token")).toBe(false);
+			expect(
+				(await app.request("/protected", { headers: { Cookie: cookieHeader(jar) } })).status,
+			).toBe(401);
+			expect(
+				(await app.request("/protected", { headers: { Cookie: loggedInCookies } })).status,
+			).toBe(401);
+			expect(
+				await (await app.request("/notice", { headers: { Cookie: cookieHeader(jar) } })).text(),
+			).toBe("bye");
+		});
+
+		test("everywhere: true revokes remember tokens on other devices", async () => {
+			const app = buildLogoutApp();
+			const deviceA = await signIn(app);
+			const deviceB = await signIn(app);
+			const rememberOnlyB = `remember_token=${deviceB.get("remember_token") ?? ""}`;
+
+			await app.request("/logout?everywhere=1", {
+				method: "POST",
+				headers: { Cookie: cookieHeader(deviceA) },
+			});
+
+			expect((await app.request("/protected", { headers: { Cookie: rememberOnlyB } })).status).toBe(
+				401,
+			);
+		});
+
+		test("without everywhere, other devices keep their remember tokens", async () => {
+			const app = buildLogoutApp();
+			const deviceA = await signIn(app);
+			const deviceB = await signIn(app);
+			const rememberOnlyB = `remember_token=${deviceB.get("remember_token") ?? ""}`;
+
+			await app.request("/logout", { method: "POST", headers: { Cookie: cookieHeader(deviceA) } });
+
+			expect((await app.request("/protected", { headers: { Cookie: rememberOnlyB } })).status).toBe(
+				200,
+			);
+		});
+
+		test("everywhere: true requires a remember adapter with forgetAll", async () => {
+			const app = buildLogoutApp({ withoutForgetAll: true });
+			const jar = await signIn(app);
+
+			const res = await app.request("/logout?everywhere=1", {
+				method: "POST",
+				headers: { Cookie: cookieHeader(jar) },
+			});
+
+			expect(res.status).toBe(500);
+		});
+
+		test("is unavailable in request authentication mode", async () => {
+			const guard = new Guard<AppEnv, "account">("account", {
+				authenticate: () => null,
+				onFailure: (c) => c.text("denied", 401),
+			});
+			const app = new Hono<AppEnv>().post("/logout", async (c) => {
+				await guard.logout(c);
+				return c.text("out");
+			});
+
+			expect((await app.request("/logout", { method: "POST" })).status).toBe(500);
+		});
+	});
 });

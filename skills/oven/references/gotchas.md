@@ -63,7 +63,8 @@
 - **Guard authentication modes are exclusive.** Use `authenticate(c)` alone or
   `session`/`identityKey`/`provider` with optional `remember`, `stamp`, and
   `stampKey`; omit the other mode's properties entirely, even undefined ones. When
-  `stamp` is configured, use `Guard#login` to resolve and bind `remember`
+  `stamp` is configured, use `Guard#login` (and `Guard#logout(c, { everywhere? })`
+  to end the session) to resolve and bind `remember`
   before mutating `session` (`identityKey` and SHA-256 `stampKey`), clear any
   prior remember cookie when `remember: true` is omitted, and rotate the session
   - CSRF secret together; unstamped or mismatched sessions/remember tokens fail
