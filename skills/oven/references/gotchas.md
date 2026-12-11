@@ -35,6 +35,12 @@
   re-append a reviving `Set-Cookie` after the `Max-Age=0` destroy cookie. Existing
   DB/in-memory session rows are updated conditionally rather than upserted, so a
   concurrent request cannot resurrect a destroyed session row after logout.
+  `KeyValueSessionStorage` only narrows that race (no conditional write).
+- **Session storages have no absolute lifetime by default.** `ttlSeconds` is an
+  idle expiry that activity keeps extending. Set `absoluteTimeoutSeconds` on
+  `KeyValueSessionStorage` / `{SQLite,Pg,MySql}DatabaseSessionStorage` to cap a
+  session's life from creation or regeneration; the database storages then
+  require a `createdAt` column (not in the `*SessionsTable` factories).
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).

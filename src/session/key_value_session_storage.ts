@@ -32,21 +32,22 @@
 import type { KeyValueStore } from "../kv/key_value_store.js";
 import type { SessionData } from "./session.js";
 import { isSessionData, Session } from "./session.js";
-import type { SessionCookieOptions } from "./session_storage.js";
+import type { SessionCookieOptions, SessionLifetimeOptions } from "./session_storage.js";
 import { generateSessionId, SessionStorage } from "./session_storage.js";
 
-export type KeyValueSessionStorageOptions = SessionCookieOptions & {
-	/** Session expiry in seconds. Defaults to 30 days. */
-	ttlSeconds?: number;
-	/** Re-put the TTL if this many milliseconds have passed since the last refresh. Defaults to 24 hours. */
-	refreshThresholdMs?: number;
-	/**
-	 * Prefix prepended to the store key. Defaults to `"oven_session:"`. Override this to
-	 * namespace multiple session purposes on the same store, or to match an existing key
-	 * scheme when migrating from another system.
-	 */
-	keyPrefix?: string;
-};
+export type KeyValueSessionStorageOptions = SessionCookieOptions &
+	SessionLifetimeOptions & {
+		/** Idle expiry in seconds: the store TTL, extended by `get` (see `refreshThresholdMs`) and by `commit`. Defaults to 30 days. */
+		ttlSeconds?: number;
+		/** Re-put the TTL if this many milliseconds have passed since the last refresh. Defaults to 24 hours. */
+		refreshThresholdMs?: number;
+		/**
+		 * Prefix prepended to the store key. Defaults to `"oven_session:"`. Override this to
+		 * namespace multiple session purposes on the same store, or to match an existing key
+		 * scheme when migrating from another system.
+		 */
+		keyPrefix?: string;
+	};
 
 const DEFAULT_TTL_SECONDS = 60 * 60 * 24 * 30;
 const DEFAULT_REFRESH_THRESHOLD_MS = 1000 * 60 * 60 * 24;
@@ -57,6 +58,12 @@ type StoredRecord = {
 	data: SessionData;
 	/** The time (epoch ms) the TTL was last refreshed. */
 	refreshedAt: number;
+	/**
+	 * The time (epoch ms) the session was created or last regenerated. Absent
+	 * in records written before `absoluteTimeoutSeconds` existed; those fall
+	 * back to `refreshedAt`.
+	 */
+	createdAt?: number;
 };
 
 /**
@@ -71,22 +78,26 @@ const isStoredRecord = (value: unknown): value is StoredRecord =>
 	"data" in value &&
 	"refreshedAt" in value &&
 	isSessionData(value.data) &&
-	typeof value.refreshedAt === "number";
+	typeof value.refreshedAt === "number" &&
+	(!("createdAt" in value) || typeof value.createdAt === "number");
 
 export class KeyValueSessionStorage extends SessionStorage {
 	private readonly ttlSeconds: number;
 	private readonly refreshThresholdMs: number;
 	private readonly keyPrefix: string;
+	private readonly absoluteTimeoutMs: number | undefined;
 
 	constructor(
 		private readonly store: KeyValueStore,
 		options: KeyValueSessionStorageOptions = {},
 	) {
-		const { ttlSeconds, refreshThresholdMs, keyPrefix, ...cookieOptions } = options;
+		const { ttlSeconds, refreshThresholdMs, keyPrefix, absoluteTimeoutSeconds, ...cookieOptions } =
+			options;
 		super(cookieOptions);
 		this.ttlSeconds = ttlSeconds ?? DEFAULT_TTL_SECONDS;
 		this.refreshThresholdMs = refreshThresholdMs ?? DEFAULT_REFRESH_THRESHOLD_MS;
 		this.keyPrefix = keyPrefix ?? DEFAULT_KEY_PREFIX;
+		this.absoluteTimeoutMs = this.resolveAbsoluteTimeoutMs(absoluteTimeoutSeconds);
 	}
 
 	async get(cookieHeader: string | null): Promise<Session> {
@@ -99,9 +110,17 @@ export class KeyValueSessionStorage extends SessionStorage {
 		const record = KeyValueSessionStorage.parseRecord(raw);
 		if (!record) return new Session("");
 
-		await this.refreshIfNeeded(id, record);
+		const createdAt = record.createdAt ?? record.refreshedAt;
+		if (this.absoluteTimeoutMs !== undefined && createdAt + this.absoluteTimeoutMs <= Date.now()) {
+			await this.store.delete(this.storeKey(id)).catch(() => undefined);
+			return new Session("");
+		}
 
-		return new Session(id, record.data);
+		await this.refreshIfNeeded(id, record, createdAt);
+
+		const session = new Session(id, record.data);
+		this.rememberCreatedAt(session, createdAt);
+		return session;
 	}
 
 	/**
@@ -127,7 +146,12 @@ export class KeyValueSessionStorage extends SessionStorage {
 		}
 
 		const id = isNewOrRegenerated ? generateSessionId() : oldId;
-		const record: StoredRecord = { data: session.data, refreshedAt: Date.now() };
+		const now = Date.now();
+		const record: StoredRecord = {
+			data: session.data,
+			refreshedAt: now,
+			createdAt: this.createdAtFor(session, now),
+		};
 
 		if (session.needsRegeneration && oldId) await this.store.delete(this.storeKey(oldId));
 		await this.store.set(this.storeKey(id), JSON.stringify(record), this.ttlSeconds);
@@ -152,13 +176,23 @@ export class KeyValueSessionStorage extends SessionStorage {
 	 * `refreshThresholdMs` has passed since the last refresh. Failures are swallowed
 	 * here (`get` has already succeeded at reading, so a failed extension should not
 	 * propagate to the caller).
+	 *
+	 * The key is read again right before the write, so a `destroy` that ran after
+	 * this request's first read is not undone. `KeyValueStore` has no conditional
+	 * write, so a `destroy` between that second read and the write can still be
+	 * undone; the window is only narrowed, not closed.
 	 */
-	private async refreshIfNeeded(id: string, record: StoredRecord): Promise<void> {
+	private async refreshIfNeeded(
+		id: string,
+		record: StoredRecord,
+		createdAt: number,
+	): Promise<void> {
 		const needsRefresh = Date.now() - record.refreshedAt > this.refreshThresholdMs;
 		if (!needsRefresh) return;
 
 		try {
-			const refreshed: StoredRecord = { data: record.data, refreshedAt: Date.now() };
+			if ((await this.store.get(this.storeKey(id))) === null) return;
+			const refreshed: StoredRecord = { data: record.data, refreshedAt: Date.now(), createdAt };
 			await this.store.set(this.storeKey(id), JSON.stringify(refreshed), this.ttlSeconds);
 		} catch {
 			// Swallow TTL-extension failures; reading the authenticated data has already succeeded.
