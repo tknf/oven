@@ -3,7 +3,7 @@
  * (docs/testing.md L1). Checks the encrypt/decrypt round trip, tamper
  * detection, key mismatch, key rotation, and throwing on empty secrets.
  */
-import { describe, expect, test } from "vite-plus/test";
+import { describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { Encrypter } from "../../src/security/encrypter.js";
 
 describe("Encrypter", () => {
@@ -77,5 +77,47 @@ describe("Encrypter", () => {
 
 	test("throws in the constructor when secrets is an empty array", () => {
 		expect(() => new Encrypter({ secrets: [] })).toThrow();
+	});
+
+	describe("purpose", () => {
+		const purpose = "user.api-key";
+
+		test("round-trips in the v1 format and only under the same purpose", async () => {
+			const encrypter = new Encrypter({ secrets: ["secret-1"] });
+			const encrypted = await encrypter.encrypt("hello", { purpose });
+
+			expect(encrypted.startsWith("v1.")).toBe(true);
+			await expect(encrypter.decrypt(encrypted, { purpose })).resolves.toBe("hello");
+			await expect(encrypter.decrypt(encrypted, { purpose: "other" })).resolves.toBeNull();
+			await expect(encrypter.decrypt(encrypted)).resolves.toBeNull();
+		});
+
+		test("still decrypts a legacy value when a purpose is passed", async () => {
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+			onTestFinished(() => warn.mockRestore());
+			const encrypter = new Encrypter({ secrets: ["new-secret", "old-secret"] });
+			const legacy = await new Encrypter({ secrets: ["old-secret"] }).encrypt("hello");
+
+			await expect(encrypter.decrypt(legacy, { purpose })).resolves.toBe("hello");
+		});
+
+		test("rotates keys in the v1 format and rejects an empty purpose", async () => {
+			const encrypted = await new Encrypter({ secrets: ["old-secret"] }).encrypt("hello", {
+				purpose,
+			});
+			const rotated = new Encrypter({ secrets: ["new-secret", "old-secret"] });
+
+			await expect(rotated.decrypt(encrypted, { purpose })).resolves.toBe("hello");
+			await expect(rotated.encrypt("hello", { purpose: "" })).rejects.toThrow("purpose");
+		});
+
+		test("does not decrypt a v1 value with the legacy key derivation", async () => {
+			const encrypter = new Encrypter({ secrets: ["secret-1"] });
+			const encrypted = await encrypter.encrypt("hello", { purpose });
+
+			await expect(
+				encrypter.decrypt(encrypted.slice("v1.".length), { purpose }),
+			).resolves.toBeNull();
+		});
 	});
 });

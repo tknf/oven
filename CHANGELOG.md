@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
 - Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
 - Added `leaseRenewalSeconds` to `{SQLite,Pg,MySql}DatabaseJobWorker` (`@tknf/oven/jobs`). While `perform` runs, the worker renews the row's claim, so a job that runs longer than `visibilityTimeoutSeconds` is no longer re-claimed and run again by another worker. Renewal is on by default (a third of the visibility timeout); `false` disables it.
+- Added the `purpose` option to `Encrypter#encrypt` and `#decrypt` (`@tknf/oven/security`; `EncryptOptions`). With it, values use a `v1.` format with an HKDF-SHA256 key and the purpose bound as AES-GCM additional authenticated data, so a value encrypted for one purpose does not decrypt under another. `decrypt` still reads values in the previous format.
 
 ### Changed
 
@@ -25,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Deprecated
 
 - Leaving the cookie `secure` option unset on a `SessionStorage` or `RememberToken` is deprecated. The next major release will require it to be set explicitly.
+- Calling `Encrypter#encrypt` without `purpose` is deprecated and now logs a one-time warning. The next major release will require it.
 
 ### Fixed
 
