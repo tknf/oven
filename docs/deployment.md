@@ -201,6 +201,40 @@ export const makeBroadcaster = (namespace: DurableObjectNamespace) =>
   new DurableObjectBroadcaster(namespace);
 ```
 
+**Rate limiting on Cloudflare Workers** needs a strongly consistent, atomic
+store. Cloudflare KV is eventually consistent and rejects more than one write
+per second to the same key, so a burst of requests against one rate-limit key
+makes `CloudflareKVStore` throw. Use `DurableObjectKeyValueStore`, which routes
+each key to its own `KeyValueDurableObject` and implements
+`AtomicFixedWindowCounter`. Wire it like the broadcaster:
+
+```ts
+// src/worker.ts
+export { KeyValueDurableObject } from "@tknf/oven/cloudflare";
+```
+
+```jsonc
+// wrangler.jsonc
+{
+  "durable_objects": {
+    "bindings": [{ "name": "RATE_LIMITS", "class_name": "KeyValueDurableObject" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["KeyValueDurableObject"] }],
+}
+```
+
+```ts
+// src/lib/rate_limiter.ts
+import { DurableObjectKeyValueStore } from "@tknf/oven/cloudflare";
+import { RateLimiter } from "@tknf/oven/security";
+
+export const makeRateLimiter = (namespace: DurableObjectNamespace) =>
+  new RateLimiter(new DurableObjectKeyValueStore(namespace));
+```
+
+Add a new migration tag when the Worker already has migrations (for example
+`{ "tag": "v2", "new_sqlite_classes": ["KeyValueDurableObject"] }`).
+
 ### Email Sending
 
 A Worker sends mail through a `send_email` binding, configured in

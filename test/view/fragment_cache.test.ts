@@ -5,9 +5,10 @@
  */
 import { raw } from "hono/html";
 import { jsx } from "hono/jsx";
-import { describe, expect, test, vi } from "vite-plus/test";
+import { describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { Cache } from "../../src/cache/cache.js";
 import { InMemoryKeyValueStore } from "../../src/kv/in_memory_key_value_store.js";
+import { CSRF_FORM_FIELD_NAME } from "../../src/security/csrf.js";
 import { cacheFragment } from "../../src/view/fragment_cache.js";
 
 describe("cacheFragment", () => {
@@ -65,7 +66,39 @@ describe("cacheFragment", () => {
 		);
 
 		await expect(store.get("cache:fragment:user")).resolves.toBe(
-			JSON.stringify("<div>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</div>"),
+			JSON.stringify({
+				ovenFragment: 1,
+				html: "<div>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</div>",
+			}),
 		);
+	});
+
+	test("a plain string under the same key is not trusted as HTML", async () => {
+		const cache = new Cache(new InMemoryKeyValueStore());
+		await cache.put("fragment:shared", "<script>alert(1)</script>", 60);
+		const render = vi.fn(() => raw(jsx("div", {}, "safe").toString()));
+
+		const result = await cacheFragment(cache, "fragment:shared", { ttlSeconds: 60 }, render);
+
+		expect(render).toHaveBeenCalledTimes(1);
+		expect(result.toString()).toBe("<div>safe</div>");
+	});
+
+	test("a fragment containing a CSRF token field is returned but not cached", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		onTestFinished(() => warn.mockRestore());
+		const store = new InMemoryKeyValueStore();
+		const cache = new Cache(store);
+		const render = vi.fn(() =>
+			raw(jsx("input", { type: "hidden", name: CSRF_FORM_FIELD_NAME, value: "t" }).toString()),
+		);
+
+		await cacheFragment(cache, "fragment:form", { ttlSeconds: 60 }, render);
+		const second = await cacheFragment(cache, "fragment:form", { ttlSeconds: 60 }, render);
+
+		expect(render).toHaveBeenCalledTimes(2);
+		expect(second.toString()).toContain(`name="${CSRF_FORM_FIELD_NAME}"`);
+		await expect(store.get("cache:fragment:form")).resolves.toBeNull();
+		expect(warn).toHaveBeenCalledTimes(1);
 	});
 });

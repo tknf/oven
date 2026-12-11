@@ -7,8 +7,10 @@
  * and `attempt` check and increment counters atomically inside the backend.
  * Eventually-consistent stores such as `CloudflareKVStore` fall back to
  * non-atomic `get` → `set`, where concurrent requests against the same key
- * can race and allow additional attempts past `limit` — an accepted tradeoff
- * for coarse-grained throttling such as login attempt limiting.
+ * can race and allow additional attempts past `limit`; pass
+ * `{ allowNonAtomic: true }` to accept that. On Cloudflare Workers, prefer
+ * `DurableObjectKeyValueStore` (`@tknf/oven/cloudflare`): Cloudflare KV also
+ * rejects more than one write per second to the same key.
  *
  * If a key is derived from a client IP, do not use client-spoofable headers
  * such as `X-Forwarded-For` directly — use only the real client IP attached by
@@ -144,9 +146,31 @@ const resolveStorageKey = async (key: string): Promise<string> => {
 	return normalizeRateLimitKey(key, { prefix: "ratelimit:raw" });
 };
 
+/** Options for `RateLimiter`. */
+export type RateLimiterOptions = {
+	/**
+	 * Acknowledges that `store` does not implement `AtomicFixedWindowCounter`, so
+	 * counts use a non-atomic `get` → `set` and concurrent requests can pass
+	 * `limit`. Without it, a non-atomic store logs a `console.warn`; a future
+	 * major release will throw instead. On Cloudflare Workers, use
+	 * `DurableObjectKeyValueStore` (`@tknf/oven/cloudflare`) rather than
+	 * `CloudflareKVStore`.
+	 */
+	allowNonAtomic?: boolean;
+};
+
 /** Manages per-key rate limiting backed by a `KeyValueStore`. */
 export class RateLimiter {
-	constructor(private readonly store: KeyValueStore) {}
+	constructor(
+		private readonly store: KeyValueStore,
+		options: RateLimiterOptions = {},
+	) {
+		if (options.allowNonAtomic !== true && !isAtomicFixedWindowCounter(store)) {
+			console.warn(
+				`RateLimiter: ${store.constructor.name} is not an AtomicFixedWindowCounter, so concurrent requests can exceed the limit. Use an atomic store, or pass { allowNonAtomic: true } to accept this. A future major release will throw.`,
+			);
+		}
+	}
 
 	private async getWindowSnapshot(
 		storageKey: string,
