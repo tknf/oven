@@ -12,7 +12,9 @@
 - **`secure` cookie attribute is OFF by default** (session cookie, remember
   token). Set `secure: true` explicitly in production via the cookie options,
   and prefer a `__Host-` prefix when untrusted subdomains share the apex
-  domain.
+  domain. oven warns once when such a cookie is set on an `https:` request
+  (including on Cloudflare Workers); leaving `secure` unset is deprecated and a
+  future major release will require it.
 - **Rotate CSRF secrets alongside `session.regenerate()` (`Csrf#rotate`).**
   `AdminPanel` logins/TOTP completion and `Guard` remember-token login rotate
   any session-bound CSRF secret automatically; custom login handlers should
