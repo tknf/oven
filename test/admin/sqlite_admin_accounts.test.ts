@@ -12,7 +12,7 @@
  * secret via `auth/totp.ts#generateTotpCode` under fake time.
  */
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { LastActiveSuperuserError } from "../../src/admin/admin_accounts_errors.js";
 import { SQLiteAdminAccounts } from "../../src/admin/sqlite_admin_accounts.js";
 import type {
@@ -114,6 +114,20 @@ describe("SQLiteAdminAccounts", () => {
 		await expect(users.createUser({ username: "bob", password: "abc" })).rejects.toThrow(
 			"password must be at least 4 characters",
 		);
+	});
+
+	test("authenticate verifies an unknown username against a hash with the configured iterations", async () => {
+		const users = new SQLiteAdminAccounts(ctx.db, schema.adminUsers, { iterations: 1_234 });
+		const deriveBits = vi.spyOn(crypto.subtle, "deriveBits");
+		onTestFinished(() => deriveBits.mockRestore());
+
+		expect(await users.authenticate({ username: "nobody", password: "whatever-123" })).toBeNull();
+		expect(await users.authenticate({ username: "nobody", password: "whatever-123" })).toBeNull();
+
+		const iterations = deriveBits.mock.calls.map(([algorithm]) =>
+			typeof algorithm === "object" && "iterations" in algorithm ? algorithm.iterations : undefined,
+		);
+		expect(iterations).toEqual([1_234, 1_234, 1_234]);
 	});
 
 	test("createUser rejects a password longer than 1024 characters", async () => {
