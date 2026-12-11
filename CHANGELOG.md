@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
 - Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
 - Added `leaseRenewalSeconds` to `{SQLite,Pg,MySql}DatabaseJobWorker` (`@tknf/oven/jobs`). While `perform` runs, the worker renews the row's claim, so a job that runs longer than `visibilityTimeoutSeconds` is no longer re-claimed and run again by another worker. Renewal is on by default (a third of the visibility timeout); `false` disables it.
+- The npm package now includes `docs/`, the agent skill under `skills/oven/`, `CHANGELOG.md`, `SECURITY.md`, and an `llms.txt` index, so `node_modules/@tknf/oven/` holds the guides for the installed version. README describes installing the skill for Claude Code as well as Codex.
 
 ### Changed
 

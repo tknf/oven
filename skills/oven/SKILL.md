@@ -201,6 +201,9 @@ Load only the reference relevant to the work:
 - When writing or reviewing tests, read
   [`references/testing.md`](references/testing.md).
 
-For deeper task-specific examples, consult the corresponding guide under `docs/`
-in the oven repository. Keep the installed declarations and implementation
-authoritative if a guide or this skill has drifted.
+For deeper task-specific examples, read the guide for the installed version
+first: `node_modules/@tknf/oven/llms.txt` indexes the guides bundled under
+`node_modules/@tknf/oven/docs/`. Use the oven repository's `docs/` only when the
+package predates the bundled docs, since `main` can describe a newer release.
+Keep the installed declarations and implementation authoritative if a guide or
+this skill has drifted.

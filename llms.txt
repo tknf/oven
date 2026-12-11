@@ -1,0 +1,60 @@
+# oven (`@tknf/oven`)
+
+> A full-stack framework for server-rendered apps, built directly on Hono (Hono/JSX SSR, Drizzle, Standard Schema, Turbo/Stimulus). Runs on Node and Cloudflare Workers.
+
+These guides ship inside the npm package, so the copy under `node_modules/@tknf/oven/` matches the installed version. Paths are relative to the package root. Verify API shapes against the type declarations in `dist/`.
+
+## Start here
+
+- [Getting started](docs/getting-started.md): install oven and write your first route module and layout; follow the [application structure](docs/getting-started.md#application-structure) and feature-selection conventions, and check the [Hono 5 upgrade notes](docs/getting-started.md#upgrading-to-hono-5).
+- [Concepts](docs/concepts.md): the design principles, the request lifecycle, dependency injection, and the full subpath export map.
+
+## Core layers
+
+- [Routing](docs/routing.md): typed route modules on plain Hono, `ContextAccessor`, `NamedRoutes`, `ErrorPages`, health checks (`@tknf/oven/routing`).
+- [View](docs/view.md): `View` multi-format responses, snippets for htmx/Turbo, `ViewHelpers`, fragment caching (`@tknf/oven/view`).
+- [Models](docs/models.md): the thin Drizzle base (`SQLiteModel`/`PgModel`/`MySqlModel`): CRUD, cursor pagination, optimistic locking (`@tknf/oven/model`).
+- [Forms](docs/forms.md): Standard Schema validation, `FormView`, upload validation (`@tknf/oven/form`).
+- [Sessions](docs/sessions.md): `Session` (server-side + flash) and the storage adapters (`@tknf/oven/session`).
+- [Authentication](docs/auth.md): `Guard`, `Policy`, password hashing, tokens, OAuth (`@tknf/oven/auth`).
+- [Security](docs/security.md): `Csrf`, `SecureHeaders`, `RateLimiter`, `TrustedHost`, `Encrypter`, `UrlSigner`, `MaintenanceMode` (`@tknf/oven/security`).
+
+## Data & infrastructure
+
+- [Storage, Key-Value, and Cache](docs/storage-kv.md): `Storage`, `KeyValueStore`, `Cache`, `FeatureFlags`, presigning (`@tknf/oven/storage`, `@tknf/oven/kv`, `@tknf/oven/cache`).
+- [Jobs](docs/jobs.md): `Job`, `JobQueue`, `JobRegistry`, workers, `Schedule` (`@tknf/oven/jobs`).
+- [Realtime](docs/realtime.md): `Broadcaster`, SSE, WebSocket, channel authorization (`@tknf/oven/realtime`).
+- [Mailer](docs/mailer.md): `Mailer`, templates, preview, queued delivery (`@tknf/oven/mailer`).
+- [Pagination](docs/pagination.md): query parsing, opaque cursors, `PaginationView`, `OffsetPaginationView` (`@tknf/oven/pagination`).
+- [Audit log](docs/audit.md): append-only audit recording (`@tknf/oven/audit`).
+- [Database](docs/database.md): `DatabaseAccessor` for wiring a Drizzle connection into the context (`@tknf/oven/database`).
+- [Datasource](docs/datasource.md): `Datasource`/`RestDatasource`, a thin `fetch` base for external HTTP/REST sources with Standard Schema response validation (`@tknf/oven/datasource`).
+- [Logging](docs/logging.md): `Logger`, `ConsoleLogger`, `NullLogger`, redaction (`@tknf/oven/logging`).
+
+## Features & utilities
+
+- [Internationalization](docs/i18n.md): `Translator`, catalogs, `languageDetector` wiring (`@tknf/oven/i18n`).
+- [Admin panel](docs/admin.md): `AdminPanel`, `AdminResource`, CRUD/jobs/settings/audit sections (`@tknf/oven/admin`).
+- [Admin accounts](docs/admin-accounts.md): operator accounts, password login, and stored permission sets for the admin panel (`@tknf/oven/admin`).
+- [Helpers](docs/helpers.md): CSV, currency/date-time/duration formatting, DOM ids (`@tknf/oven/helpers`).
+- [Support](docs/support.md): id generators, signed cookies, base64url, env validation, constant-time compare (`@tknf/oven/support`).
+- [Vite assets](docs/vite.md): `ViteAssets`, manifest resolution (`@tknf/oven/vite`).
+- [CLI](docs/cli.md): the `oven generate`/`oven g` scaffolding bin (not a subpath export — it ships as `@tknf/oven`'s `bin`).
+
+## Deploying & testing
+
+- [Deployment](docs/deployment.md): Node and Cloudflare Workers adapters: KV/R2/Queues/Scheduled, filesystem stores, asset serving (`@tknf/oven/node`, `@tknf/oven/cloudflare`).
+- [Testing](docs/testing.md): the test harness: `createTestDb`, `defineFactory`, `actingAs`, `TestJobQueue`/`TestMailer`, `stubBinding` (`@tknf/oven/test`).
+
+## Agent skill
+
+- [oven skill](skills/oven/SKILL.md): when to choose oven APIs, the design principles, and routing to the references below.
+- [Gotchas and security defaults](skills/oven/references/gotchas.md): API caveats and the security defaults to keep.
+- [Subpath exports](skills/oven/references/subpaths.md): what each `@tknf/oven/<name>` entry exports.
+- [Testing](skills/oven/references/testing.md): how to test an oven app.
+
+## Optional
+
+- [Documentation index](docs/README.md): the same guides with links between them.
+- [Changelog](CHANGELOG.md): changes per release, including deprecations.
+- [Security policy](SECURITY.md): supported versions and how to report a vulnerability.

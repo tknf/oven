@@ -41,18 +41,28 @@ Peer dependencies: `hono` (`^4.12.27 || ^5.0.0`) and `drizzle-orm@^0.45.2` are r
 - [Concepts](docs/concepts.md) — why routes are plain Hono chains while Model, Session, Storage, and the rest share one class-based idiom.
 - [Documentation index](docs/README.md) — a guide per subpath export: routing, view, models, forms, sessions, auth, security, storage/kv/cache, jobs, realtime, mailer, i18n, admin, pagination, audit, database, datasource, logging, helpers, support, vite, deployment, and testing.
 
-## Codex skill
+## Documentation and agent skill in the package
 
-oven ships a [Codex skill](skills/oven/SKILL.md) with the class idiom, the
-`register`/`use` wiring convention, the subpath API map, and security defaults.
-Ask Codex to install it from this repository with the built-in skill installer:
+The npm package includes `docs/`, the agent skill under `skills/oven/`, and an
+[`llms.txt`](llms.txt) index, so `node_modules/@tknf/oven/` always holds the
+guides for the installed version. Point an agent at
+`node_modules/@tknf/oven/llms.txt` rather than the GitHub `main` branch, which
+can describe a newer release.
 
-```text
-$skill-installer Install the oven skill from https://github.com/tknf/oven/tree/main/skills/oven
-```
+The [skill](skills/oven/SKILL.md) covers the class idiom, the `register`/`use`
+wiring convention, the subpath API map, and security defaults. It uses the
+`SKILL.md` format, so several agents can load it:
 
-To keep the skill inside a project for repository-scoped discovery, place the
-`oven` skill directory at `.agents/skills/oven/`.
+- **Claude Code**: copy it into the project with
+  `cp -R node_modules/@tknf/oven/skills/oven .claude/skills/oven`.
+- **Codex**: copy it to `.agents/skills/oven/` the same way, or install it
+  with the built-in skill installer:
+
+  ```text
+  $skill-installer Install the oven skill from https://github.com/tknf/oven/tree/main/skills/oven
+  ```
+
+Copy the skill again after upgrading `@tknf/oven` so it matches the new version.
 
 ## Supported runtimes
 
