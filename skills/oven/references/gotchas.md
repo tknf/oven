@@ -479,9 +479,11 @@ code)` (verifies against the pending secret, only then sets
   checkbox, and `aria-current="page"` on both the active sidebar item and
   the current breadcrumb; every added string lives under the `a11y.*`
   catalog keys in `admin_catalog.ts`.
-- **`BroadcastWebSocket` needs an Origin check + connection authorization** in
-  the `authorize` hook / `channels` callback (prevents Cross-Site WebSocket
-  Hijacking).
+- **WebSocket routes need an Origin check + connection authorization**: pass
+  `middleware(upgradeWebSocket, { allowedOrigins: "same-origin" })` (or a list of
+  public origins behind a URL-rewriting proxy) and authorize in
+  `BroadcastWebSocket`'s `authorize` hook (prevents Cross-Site WebSocket
+  Hijacking). Omitting `allowedOrigins` warns once and is deprecated.
 - **Database broadcasters guard against stale polls and out-of-order commits.**
   `{SQLite,Pg,MySql}DatabaseBroadcaster` tag each subscribe/unsubscribe cycle
   with a polling generation so an in-flight query cannot leak across

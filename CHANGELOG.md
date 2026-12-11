@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `DurableObjectKeyValueStore` and `KeyValueDurableObject` (`@tknf/oven/cloudflare`): a strongly consistent `KeyValueStore` that routes each key to its own Durable Object and implements `AtomicFixedWindowCounter`, for `RateLimiter` on Cloudflare Workers.
 - Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
 - Added `validateUploadedFileContent` (`@tknf/oven/form`), an async `validateUploadedFile` that also checks the file's magic bytes, so a file whose declared `file.type` is spoofed (for example HTML sent as `image/png`) fails `allowedMimeTypes`.
+- Added the `allowedOrigins` option to `WebSocketHandler#middleware` (`@tknf/oven/realtime`; `WebSocketMiddlewareOptions`, `WebSocketOriginPolicy`). It rejects an upgrade whose `Origin` is not allowed with `403`, which prevents Cross-Site WebSocket Hijacking.
 
 ### Changed
 
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Omitting the `csrf` option of `AdminPanel` is deprecated. The next major release will require a `Csrf` instance or `false`.
 - Constructing `MailPreviewHandler` without `authorize` is deprecated and now logs a one-time warning. The next major release will require the option.
 - Constructing `RateLimiter` with a store that does not implement `AtomicFixedWindowCounter` (such as `CloudflareKVStore`) without `{ allowNonAtomic: true }` now logs a warning. The next major release will throw.
+- Calling `WebSocketHandler#middleware` without `allowedOrigins` is deprecated and now logs a one-time warning per handler class. The next major release will default to `"same-origin"`.
 
 ### Fixed
 

@@ -418,10 +418,10 @@ export const ordersRoutes = new Hono()
   that representation rather than the original wire bytes. Header tokens,
   safe methods, and configured origin/path exceptions
   skip the form read; apply a separate request body limit to upload handlers.
-- **`BroadcastWebSocket` needs its own Origin check and connection
-  authorization**, performed in the `authorize` hook or inside the
-  `channels` callback, to prevent Cross-Site WebSocket Hijacking. This is
-  outside the scope of this page — see [Realtime](./realtime.md).
+- **WebSocket routes need an Origin check and connection authorization**
+  to prevent Cross-Site WebSocket Hijacking: pass `allowedOrigins` to
+  `WebSocketHandler#middleware` and authorize the connection in
+  `BroadcastWebSocket`'s `authorize` hook. See [Realtime](./realtime.md).
 - **`RateLimiter` atomicity depends on the injected `KeyValueStore`.**
   `InMemoryKeyValueStore`, `SQLiteDatabaseKeyValueStore`,
   `PgDatabaseKeyValueStore`, `MySqlDatabaseKeyValueStore`, and
