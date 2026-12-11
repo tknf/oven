@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
 - Added `validateUploadedFileContent` (`@tknf/oven/form`), an async `validateUploadedFile` that also checks the file's magic bytes, so a file whose declared `file.type` is spoofed (for example HTML sent as `image/png`) fails `allowedMimeTypes`.
 - Added the `allowedOrigins` option to `WebSocketHandler#middleware` (`@tknf/oven/realtime`; `WebSocketMiddlewareOptions`, `WebSocketOriginPolicy`). It rejects an upgrade whose `Origin` is not allowed with `403`, which prevents Cross-Site WebSocket Hijacking.
+- Added the `purpose` option to `Encrypter#encrypt` and `#decrypt` (`@tknf/oven/security`; `EncryptOptions`). With it, values use a `v1.` format with an HKDF-SHA256 key and the purpose bound as AES-GCM additional authenticated data, so a value encrypted for one purpose does not decrypt under another. `decrypt` still reads values in the previous format.
 
 ### Changed
 
@@ -37,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Constructing `MailPreviewHandler` without `authorize` is deprecated and now logs a one-time warning. The next major release will require the option.
 - Constructing `RateLimiter` with a store that does not implement `AtomicFixedWindowCounter` (such as `CloudflareKVStore`) without `{ allowNonAtomic: true }` now logs a warning. The next major release will throw.
 - Calling `WebSocketHandler#middleware` without `allowedOrigins` is deprecated and now logs a one-time warning per handler class. The next major release will default to `"same-origin"`.
+- Calling `Encrypter#encrypt` without `purpose` is deprecated and now logs a one-time warning. The next major release will require it.
 
 ### Fixed
 

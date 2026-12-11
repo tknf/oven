@@ -270,6 +270,26 @@ verification, and does not reset or consume after success. `isLimited` accepts
 `windowSeconds` for symmetry with `consume`, but an existing active `resetAt`
 remains authoritative; a probe never starts or extends a window.
 
+**Encrypting a value bound to its purpose:**
+
+```ts
+import { Encrypter } from "@tknf/oven/security";
+
+const encrypter = new Encrypter({ secrets: [env.ENCRYPTION_SECRET] });
+
+const stored = await encrypter.encrypt(apiKey, { purpose: "integration.api-key" });
+const apiKeyAgain = await encrypter.decrypt(stored, { purpose: "integration.api-key" });
+```
+
+With `purpose`, the value is stored as `v1.<iv>.<ciphertext>`: the AES key is
+derived from the secret with HKDF-SHA256, and the purpose is bound as AES-GCM
+additional authenticated data, so a value encrypted for one purpose returns
+`null` when decrypted for another. `decrypt` still reads values written
+without a purpose (the legacy `<iv>.<ciphertext>` format) whether or not you
+pass one, so existing data keeps working; re-encrypt it with `purpose` to bind
+it. Calling `encrypt` without `purpose` is deprecated and logs a one-time
+warning.
+
 **Signing and verifying a time-limited link** (replayable until it expires):
 
 ```ts
@@ -470,8 +490,8 @@ export const ordersRoutes = new Hono()
   served from an unexpected host; combine it with `TrustedHost` if that
   matters for your deployment.
 - **None of the secret-based classes stretches the secret** (unlike
-  `hashPassword`'s PBKDF2). `Encrypter` derives its AES key with one SHA-256
-  pass; `UrlSigner`, `DataToken`, and `CookieSessionStorage` use the secret
+  `hashPassword`'s PBKDF2). `Encrypter` derives its AES key with HKDF-SHA256
+  (with `purpose`) or one SHA-256 pass (legacy format); `UrlSigner`, `DataToken`, and `CookieSessionStorage` use the secret
   directly as the HMAC-SHA256 key.
   This is fine given a genuinely high-entropy secret, but it means these
   classes are not a substitute for password hashing — see

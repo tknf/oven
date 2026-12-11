@@ -99,6 +99,10 @@
   rows via `retrieveMany` in input order (chunked by `maxInValues`); the
   read-back remains non-atomic without `with(tx)` because MySQL lacks
   `RETURNING`.
+- **Pass `{ purpose }` to both `Encrypter#encrypt` and `#decrypt`** (for example
+  `"user.api-key"`): it binds the ciphertext to its use (AES-GCM AAD, `v1.`
+  format with an HKDF key). A `v1.` value decrypts only with the same purpose;
+  legacy values (no prefix) still decrypt. Omitting it on `encrypt` warns once.
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `WebhookVerifier`, `CookieSessionStorage`, ...). Weak/short secrets only emit
   a `console.warn`, never throw — do not rely on the runtime to catch it.
