@@ -231,9 +231,12 @@ export const loginRoutes = new Hono<AppEnv>().post(
 tuple into `${prefix}:sha256:<digest>` so attacker-controlled inputs cannot forge
 tuple boundaries or exceed KV (512-byte), MySQL (`varchar(255)`), or filesystem
 key limits. Returning `null` or `undefined` from `keys` skips rate limiting for
-that request. When backed by `{SQLite,Pg,MySql}DatabaseKeyValueStore` or
-`InMemoryKeyValueStore`, `RateLimiter#attempt` and `consume` use atomic
-fixed-window increments (`AtomicFixedWindowCounter`).
+that request. When backed by `{SQLite,Pg,MySql}DatabaseKeyValueStore`,
+`InMemoryKeyValueStore`, or `DurableObjectKeyValueStore`
+(`@tknf/oven/cloudflare`), `RateLimiter#attempt` and `consume` use atomic
+fixed-window increments (`AtomicFixedWindowCounter`). On Cloudflare Workers,
+use `DurableObjectKeyValueStore` — see
+[Deployment § Wiring a Cloudflare Worker](./deployment.md#wiring-a-cloudflare-worker).
 
 **Rate-limiting failed login attempts:**
 
@@ -266,6 +269,26 @@ This failure-only flow probes before verification, consumes only after a failed
 verification, and does not reset or consume after success. `isLimited` accepts
 `windowSeconds` for symmetry with `consume`, but an existing active `resetAt`
 remains authoritative; a probe never starts or extends a window.
+
+**Encrypting a value bound to its purpose:**
+
+```ts
+import { Encrypter } from "@tknf/oven/security";
+
+const encrypter = new Encrypter({ secrets: [env.ENCRYPTION_SECRET] });
+
+const stored = await encrypter.encrypt(apiKey, { purpose: "integration.api-key" });
+const apiKeyAgain = await encrypter.decrypt(stored, { purpose: "integration.api-key" });
+```
+
+With `purpose`, the value is stored as `v1.<iv>.<ciphertext>`: the AES key is
+derived from the secret with HKDF-SHA256, and the purpose is bound as AES-GCM
+additional authenticated data, so a value encrypted for one purpose returns
+`null` when decrypted for another. `decrypt` still reads values written
+without a purpose (the legacy `<iv>.<ciphertext>` format) whether or not you
+pass one, so existing data keeps working; re-encrypt it with `purpose` to bind
+it. Calling `encrypt` without `purpose` is deprecated and logs a one-time
+warning.
 
 **Signing and verifying a time-limited link** (replayable until it expires):
 
@@ -415,17 +438,21 @@ export const ordersRoutes = new Hono()
   that representation rather than the original wire bytes. Header tokens,
   safe methods, and configured origin/path exceptions
   skip the form read; apply a separate request body limit to upload handlers.
-- **`BroadcastWebSocket` needs its own Origin check and connection
-  authorization**, performed in the `authorize` hook or inside the
-  `channels` callback, to prevent Cross-Site WebSocket Hijacking. This is
-  outside the scope of this page — see [Realtime](./realtime.md).
+- **WebSocket routes need an Origin check and connection authorization**
+  to prevent Cross-Site WebSocket Hijacking: pass `allowedOrigins` to
+  `WebSocketHandler#middleware` and authorize the connection in
+  `BroadcastWebSocket`'s `authorize` hook. See [Realtime](./realtime.md).
 - **`RateLimiter` atomicity depends on the injected `KeyValueStore`.**
   `InMemoryKeyValueStore`, `SQLiteDatabaseKeyValueStore`,
-  `PgDatabaseKeyValueStore`, and `MySqlDatabaseKeyValueStore` implement
-  `AtomicFixedWindowCounter` for atomic fixed-window increments. Stores that
-  only implement basic `get`/`set`/`delete` (such as `CloudflareKVStore`,
-  `UpstashRedisStore`, or `FileKeyValueStore`) fall back to non-atomic two-step
-  updates where concurrent requests against the same key can exceed `limit`. In
+  `PgDatabaseKeyValueStore`, `MySqlDatabaseKeyValueStore`, and
+  `DurableObjectKeyValueStore` implement `AtomicFixedWindowCounter` for atomic
+  fixed-window increments. Stores that only implement basic `get`/`set`/`delete`
+  (such as `CloudflareKVStore`, `UpstashRedisStore`, or `FileKeyValueStore`)
+  fall back to non-atomic two-step updates where concurrent requests against the
+  same key can exceed `limit`; `RateLimiter` logs a warning for such a store
+  unless you pass `{ allowNonAtomic: true }`, and a future major release will
+  throw. `CloudflareKVStore` also throws when the same key is written more than
+  once per second, so a burst against one key fails the request. In
   a failure-only flow, `isLimited` → verification → `consume` is also non-atomic
   across all stores because of the gap between probing and consuming. If a key
   uses a client IP, read only the address attached by a trusted proxy layer, not
@@ -463,8 +490,8 @@ export const ordersRoutes = new Hono()
   served from an unexpected host; combine it with `TrustedHost` if that
   matters for your deployment.
 - **None of the secret-based classes stretches the secret** (unlike
-  `hashPassword`'s PBKDF2). `Encrypter` derives its AES key with one SHA-256
-  pass; `UrlSigner`, `DataToken`, and `CookieSessionStorage` use the secret
+  `hashPassword`'s PBKDF2). `Encrypter` derives its AES key with HKDF-SHA256
+  (with `purpose`) or one SHA-256 pass (legacy format); `UrlSigner`, `DataToken`, and `CookieSessionStorage` use the secret
   directly as the HMAC-SHA256 key.
   This is fine given a genuinely high-entropy secret, but it means these
   classes are not a substitute for password hashing — see

@@ -35,8 +35,8 @@ export type BroadcastWebSocketOptions<E extends Env> = {
 	 * where `channels` is derived from the session (e.g. a user ID), Cross-Site
 	 * WebSocket Hijacking (a connection opened from a page on a different origin
 	 * subscribing to that user's channels) can occur if `authorize` is not
-	 * specified. If you omit `authorize`, perform Origin validation and
-	 * authorization inside the `channels` callback.
+	 * specified. Pass `allowedOrigins` to `middleware` to reject other origins,
+	 * and authorize the connection here (or inside the `channels` callback).
 	 */
 	authorize?: (c: Context<E>) => boolean | Promise<boolean>;
 };

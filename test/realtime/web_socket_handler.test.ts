@@ -12,9 +12,10 @@
 import type { Context, Next } from "hono";
 import { Hono } from "hono";
 import type { UpgradeWebSocket, WSContext, WSEvents } from "hono/ws";
-import { describe, expect, test, vi } from "vite-plus/test";
+import { describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { BroadcastWebSocket } from "../../src/realtime/broadcast_web_socket.js";
 import { InMemoryBroadcaster } from "../../src/realtime/in_memory_broadcaster.js";
+import type { WebSocketOriginPolicy } from "../../src/realtime/web_socket_handler.js";
 import { WebSocketHandler } from "../../src/realtime/web_socket_handler.js";
 
 /**
@@ -119,6 +120,53 @@ describe("WebSocketHandler", () => {
 
 		expect(() => events?.onOpen?.(new Event("open"), ws)).not.toThrow();
 		expect(() => events?.onError?.(new Event("error"), ws)).not.toThrow();
+	});
+
+	describe("allowedOrigins", () => {
+		class OriginHandler extends WebSocketHandler {}
+
+		const request = async (allowedOrigins: WebSocketOriginPolicy, origin?: string) => {
+			const { upgradeWebSocket, getCaptured } = createFakeUpgradeWebSocket();
+			const app = new Hono();
+			app.get("/ws", new OriginHandler().middleware(upgradeWebSocket, { allowedOrigins }));
+			const res = await app.request("https://app.example.com/ws", {
+				headers: origin === undefined ? {} : { Origin: origin },
+			});
+			return { status: res.status, upgraded: getCaptured() !== undefined };
+		};
+
+		test('"same-origin" accepts the request origin and rejects a sibling subdomain', async () => {
+			expect(await request("same-origin", "https://app.example.com")).toEqual({
+				status: 404,
+				upgraded: true,
+			});
+			expect(await request("same-origin", "https://evil.example.com")).toEqual({
+				status: 403,
+				upgraded: false,
+			});
+		});
+
+		test("a list or a function decides, and a request without Origin is not checked", async () => {
+			const list = ["https://admin.example.com"];
+			expect((await request(list, "https://admin.example.com")).upgraded).toBe(true);
+			expect((await request(list, "https://app.example.com")).status).toBe(403);
+			expect((await request(() => false, "https://app.example.com")).status).toBe(403);
+			expect((await request(() => false)).upgraded).toBe(true);
+		});
+
+		test("warns once per handler class when allowedOrigins is omitted", () => {
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+			onTestFinished(() => warn.mockRestore());
+			class UncheckedHandler extends WebSocketHandler {}
+			const { upgradeWebSocket } = createFakeUpgradeWebSocket();
+
+			new UncheckedHandler().middleware(upgradeWebSocket);
+			new UncheckedHandler().middleware(upgradeWebSocket);
+			new OriginHandler().middleware(upgradeWebSocket, { allowedOrigins: "same-origin" });
+
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0]?.[0]).toContain("UncheckedHandler");
+		});
 	});
 });
 

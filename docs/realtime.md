@@ -143,7 +143,10 @@ const socket = new BroadcastWebSocket<AppEnv>({
   authorize: (c) => channelAuthorizer.authorize(c, `rooms/${c.req.query("roomId")}`),
 });
 
-export const roomSocketRoutes = new Hono<AppEnv>().get("/ws", socket.middleware(upgradeWebSocket));
+export const roomSocketRoutes = new Hono<AppEnv>().get(
+  "/ws",
+  socket.middleware(upgradeWebSocket, { allowedOrigins: "same-origin" }),
+);
 ```
 
 Hono 5 ships the Cloudflare Workers adapter as the separate
@@ -245,12 +248,18 @@ beyond that, since the adapter already retries on its own.
 
 ## Gotchas / Security notes
 
-- **`BroadcastWebSocket` performs no Origin check itself.** If `channels`
-  derives its subscription list from the session (e.g. a user id), perform
-  Origin validation and connection authorization in the `authorize` hook, or
-  inside the `channels` callback itself, before trusting any session-derived
-  value, to prevent Cross-Site WebSocket Hijacking (this matches the guidance
-  in `SECURITY.md`).
+- **Pass `allowedOrigins` to `middleware`.** A WebSocket is not subject to
+  the Same-Origin Policy and the browser sends cookies with the upgrade, so a
+  page on another origin (including a sibling subdomain) can open a socket as
+  the user — Cross-Site WebSocket Hijacking. `middleware(upgradeWebSocket,
+  { allowedOrigins })` rejects an upgrade whose `Origin` is not allowed with
+  `403`: `"same-origin"` compares it with the request URL's origin (behind a
+  proxy that rewrites the URL, list the public origins instead), an array lists
+  exact origins, and a function decides per request. A request without
+  `Origin` (a non-browser client) is not checked. Omitting the option logs a
+  one-time `console.warn`; it is deprecated, and a future major release will
+  default to `"same-origin"`. Still authorize the connection in `authorize`
+  before trusting session-derived `channels`.
 - **`InMemoryBroadcaster` only reaches `publish` calls within the same
   process.** It has no cross-instance delivery and no persistence — fine
   for development/tests/single-instance deployments, but silently loses
