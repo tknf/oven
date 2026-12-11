@@ -1,6 +1,6 @@
 # oven
 
-A thin convention layer over Hono that gives your SSR full-stack app a place for everything and a way to do it. npm: `@tknf/oven`.
+A full-stack framework for server-rendered apps, built directly on Hono: it gives your app a place for everything and a way to do it. npm: `@tknf/oven`.
 
 oven delivers a convention-driven development experience on the Hono + Hono/JSX (SSR) + Turbo/Stimulus stack. It is runtime- and backend-agnostic: platform-specific implementations (such as the Node and Cloudflare Workers adapters) are isolated behind subpath exports. Only patterns that were grown and proven inside a production app are extracted here.
 
@@ -63,7 +63,7 @@ oven targets Web-standard `Request`/`Response` and runs anywhere Hono does, incl
 
 ## Design principles
 
-1. **Stay a thin wrapper over Hono** — lean on Hono's built-ins (jsx-renderer, cookie helpers, languageDetector, etc.) as much as possible. The one intentional replacement is CSRF (Origin checking → token-based).
+1. **Build on Hono, unmodified** — routing, middleware, rendering, and the request/response model are Hono's own, and oven uses Hono's built-ins (jsx-renderer, cookie helpers, languageDetector, etc.) wherever they do the job. On top of them, oven provides what a web app needs beyond routing: sessions, authentication, forms, models, jobs, mail, realtime delivery, and an admin panel. The one intentional replacement is CSRF (Origin checking → token-based).
 2. **Classes for behavior, plain Hono for routes** — SessionStorage / Storage / Mailer / Model and the wiring layer (`ContextAccessor` and friends) share the vocabulary of an abstract base class plus inheritance; routes stay plain Hono method chains so their types reach `hc` and `testClient`.
 3. **Backend-agnostic** — the core depends only on abstractions such as `KeyValueStore` and `Storage`. Cloudflare KV / R2 are just one adapter.
 4. **No magic** — no file-based routing, no lifecycle hooks, no auto-discovery or app registry. Explicit declaration only.
@@ -107,6 +107,8 @@ vp test           # two projects: node (L1/L2) + workerd (L3)
 ## Status
 
 - Published on npm as [`@tknf/oven`](https://www.npmjs.com/package/@tknf/oven), currently on the `4.x` line. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- oven ships as one package; features are split by subpath export, not by separate packages.
+- Removals and default changes are announced first: a minor release deprecates the old behavior (with a warning where practical), and the next major release removes or changes it. See [`SECURITY.md`](SECURITY.md) for which versions receive security fixes.
 
 ## License
 
