@@ -14,10 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `skipLocked` option (`LockingDatabaseJobWorkerOptions`) to `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker` (`@tknf/oven/jobs`). It claims each row in a transaction with `SELECT ... FOR UPDATE SKIP LOCKED`, so concurrent workers take different rows instead of racing for the same candidates.
 - Added `Guard#logout(c, { everywhere? })` and `GuardLogoutOptions` (`@tknf/oven/auth`). It removes the identity and credential stamp, regenerates the session ID, rotates the session-bound CSRF secret, and clears the remember cookie; `everywhere: true` also revokes every remember token of the identity through the optional `forgetAll` of the `remember` adapter.
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
+- Added the `authorize` option to `MailPreviewHandler` (`@tknf/oven/mailer`). A request it rejects gets `404 Not Found`.
 
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+
+### Deprecated
+
+- Constructing `MailPreviewHandler` without `authorize` is deprecated and now logs a one-time warning. The next major release will require the option.
 
 ### Fixed
 

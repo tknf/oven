@@ -249,6 +249,10 @@ bodyLimitBytes })`) ahead of every request-processing middleware, including
   timeout, and header-injection validation are inherited. See `docs/mailer.md`'s
   complete `ResendMailer` example for a copy-paste starting point (field
   mapping, Base64 attachment encoding, `ScopedValueAccessor` API-key wiring).
+- **Gate `MailPreviewHandler` with `authorize`** (for example
+  `() => import.meta.env.DEV`); a rejected request gets `404`. Without it the
+  previews are public and a one-time `console.warn` fires (omission is
+  deprecated; the next major will require `authorize`).
 - **`@tknf/oven/admin` also ships operator accounts to back `auth`** —
   `SQLiteAdminAccounts`/`PgAdminAccounts`/`MySqlAdminAccounts` over a shipped
   users table (`sqliteAdminUsersTable()` etc., or spread
