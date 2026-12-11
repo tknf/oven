@@ -101,7 +101,7 @@ vp test           # two projects: node (L1/L2) + workerd (L3)
 
 - The `secure` attribute on the session cookie and remember token is **not** set by default (an intentional choice that keeps local HTTP development frictionless). **In production you must set `secure: true` explicitly via the cookie options.**
 - The `secrets` you pass to `CookieSessionStorage`, `UrlSigner`, `Encrypter`, etc. must be high-entropy random values of ~32 bytes (do not reuse a human-chosen passphrase).
-- The two points above are not enforced at runtime (nothing is thrown); oven only emits a `console.warn` so you can catch a misconfiguration (when a `secret` is short, or when `secure` is unset in a production-like environment). The default behavior itself is unchanged.
+- The two points above are not enforced at runtime (nothing is thrown); oven only emits a `console.warn` so you can catch a misconfiguration (when a `secret` is short, or when `secure` is unset in a production-like environment or a cookie without `Secure` is set on an HTTPS request). The default behavior itself is unchanged; a future major release will require the `secure` option.
 - This package is ESM-only: it ships ES modules and its `exports` declares only the `default` condition. Use it from an ESM project.
 
 ## Status

@@ -7,7 +7,7 @@
  */
 import type { Env } from "hono";
 import { Hono } from "hono";
-import { describe, expect, test, vi } from "vite-plus/test";
+import { describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { InMemorySessionStorage } from "../../src/session/in_memory_session_storage.js";
 import type { Session } from "../../src/session/session.js";
 import { SessionAccessor } from "../../src/session/session_accessor.js";
@@ -130,5 +130,27 @@ describe("SessionAccessor", () => {
 		});
 
 		expect(await readRes.text()).toBe("u_1");
+	});
+
+	test("warns when a session cookie without Secure is set on an https: request", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		onTestFinished(() => warn.mockRestore());
+		class HttpsWarningSessionStorage extends InMemorySessionStorage {}
+		const insecure = new HttpsWarningSessionStorage();
+		const secure = new InMemorySessionStorage({ secure: true });
+
+		for (const storage of [secure, insecure]) {
+			const accessor = new SessionAccessor<AppEnv, "session">("session", storage);
+			const app = new Hono<AppEnv>();
+			app.use(accessor.register);
+			app.get("/", (c) => {
+				accessor.use(c).set("userId", "u_1");
+				return c.text("ok");
+			});
+			await app.request("https://example.com/");
+		}
+
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toContain("HttpsWarningSessionStorage");
 	});
 });
