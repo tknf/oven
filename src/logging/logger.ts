@@ -16,15 +16,54 @@ const REDACTED_PLACEHOLDER = "[REDACTED]";
 
 export type LoggerOptions = {
 	/**
-	 * Opt-in masking of sensitive fields. When unspecified (the default), fields are emitted
-	 * unmodified (preserving existing behavior). When `true`, the default key set
-	 * (`DEFAULT_REDACT_KEYS`) is masked. When given a string array, those key names are masked
-	 * instead (matched against field keys by substring, case-insensitive).
+	 * Masking of sensitive fields. When `true`, the default key set (`DEFAULT_REDACT_KEYS`) is
+	 * masked. When given a string array, those key names are masked instead (matched against
+	 * field keys by substring, case-insensitive). Masking recurses into plain objects and arrays,
+	 * so `{ request: { headers: { authorization } } }` is masked too.
 	 *
-	 * Masking only inspects top-level field keys; it does not recurse into nested objects
-	 * (a deliberate simplification to avoid over-engineering).
+	 * When unspecified, fields are emitted unmodified and the first logger constructed this way
+	 * logs a one-time `console.warn`: omitting the option is deprecated, and a future major
+	 * release will mask by default. Pass `false` to keep fields unmodified without the warning.
 	 */
 	redact?: boolean | string[];
+};
+
+/** Whether the deprecation warning for an unspecified `redact` was already logged. */
+let redactUnsetWarned = false;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+	if (typeof value !== "object" || value === null) return false;
+	const prototype: unknown = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
+};
+
+/**
+ * Returns a copy of `value` with the values of sensitive keys replaced, recursing into plain
+ * objects and arrays. Class instances (`Error`, `Date`, ...) are kept as-is. A reference cycle
+ * is replaced with `"[Circular]"`.
+ */
+const redactValue = (
+	value: unknown,
+	patterns: readonly string[],
+	seen: WeakSet<object>,
+): unknown => {
+	if (Array.isArray(value)) {
+		if (seen.has(value)) return "[Circular]";
+		seen.add(value);
+		const result = value.map((item) => redactValue(item, patterns, seen));
+		seen.delete(value);
+		return result;
+	}
+	if (!isPlainObject(value)) return value;
+	if (seen.has(value)) return "[Circular]";
+	seen.add(value);
+	const result: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(value)) {
+		const isSensitive = patterns.some((pattern) => key.toLowerCase().includes(pattern));
+		result[key] = isSensitive ? REDACTED_PLACEHOLDER : redactValue(item, patterns, seen);
+	}
+	seen.delete(value);
+	return result;
 };
 
 /**
@@ -58,6 +97,12 @@ export abstract class Logger {
 	constructor(fields: LogFields = {}, options: LoggerOptions = {}) {
 		this.fields = fields;
 		this.options = options;
+		if (options.redact === undefined && !redactUnsetWarned) {
+			redactUnsetWarned = true;
+			console.warn(
+				`${this.constructor.name}: the redact option is not set, so log fields are written unmasked. Pass redact: true (or false to keep fields as they are). A future major release will mask by default.`,
+			);
+		}
 	}
 
 	debug(message: string, fields?: LogFields): void {
@@ -96,9 +141,10 @@ export abstract class Logger {
 			pattern.toLowerCase(),
 		);
 		const result: LogFields = {};
+		const seen = new WeakSet<object>([fields]);
 		for (const [key, value] of Object.entries(fields)) {
 			const isSensitive = patterns.some((pattern) => key.toLowerCase().includes(pattern));
-			result[key] = isSensitive ? REDACTED_PLACEHOLDER : value;
+			result[key] = isSensitive ? REDACTED_PLACEHOLDER : redactValue(value, patterns, seen);
 		}
 		return result;
 	}

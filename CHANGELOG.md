@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+- `Logger` (`@tknf/oven/logging`) `redact` now masks sensitive keys inside nested plain objects and arrays, not only top-level fields.
+
+### Deprecated
+
+- Constructing a `Logger` without the `redact` option is deprecated and now logs a one-time warning (`NullLogger` defaults to `redact: false`). The next major release will mask by default; pass `redact: false` to keep fields unmodified.
 
 ### Fixed
 
