@@ -27,10 +27,20 @@ const buildUsersUrl = (basePath: string, query: string, page: number): string =>
 /** Formats an epoch ms column as an ISO string. `null` becomes `"-"` (same convention as `admin_jobs_view.tsx`'s `formatTime`). */
 const formatTime = (ms: number | null): string => (ms === null ? "-" : new Date(ms).toISOString());
 
+/**
+ * The fields of one operator account that the user list displays. A full
+ * `AdminAccountsUserRow` is assignable to it, but `AdminPanel` passes only
+ * these fields, so `passwordHash` and any extra column never reach a view.
+ */
+export type AdminAccountsUserListItem = Pick<
+	AdminAccountsUserRow,
+	"id" | "username" | "label" | "isActive" | "isSuperuser" | "lastLoginAt"
+>;
+
 export type AdminAccountsUsersListViewProps = {
 	/** `AdminPanel`'s mount base path (`AdminPanelOptions.basePath`). Used to build links/forms. */
 	basePath: string;
-	rows: AdminAccountsUserRow[];
+	rows: AdminAccountsUserListItem[];
 	/** Current search term (the `q` query, matched against username/label). */
 	query: string;
 	/** Current page (0-based, the `?p=` query). */
@@ -64,7 +74,7 @@ const UsersTable = ({
 	t,
 }: {
 	basePath: string;
-	rows: AdminAccountsUserRow[];
+	rows: AdminAccountsUserListItem[];
 	t: AdminT;
 }) => {
 	if (rows.length === 0) return <p>{t("accounts.users.empty")}</p>;

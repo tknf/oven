@@ -82,32 +82,24 @@ import {
 } from "./admin_permissions.js";
 import type { AdminInline, AdminResource, AdminResourceColumn } from "./admin_resource.js";
 import { normalizeAdminUsername } from "./normalize_username.js";
-import { AdminAccountsGroupsDeleteView } from "./admin_accounts_groups_delete_view.js";
-import { AdminAccountsGroupsFormView } from "./admin_accounts_groups_form_view.js";
-import { AdminAccountsGroupsListView } from "./admin_accounts_groups_list_view.js";
-import { AdminAccountsUsersDeleteView } from "./admin_accounts_users_delete_view.js";
 import type { AdminAccountsCheckboxOption } from "./admin_accounts_users_form_view.js";
-import { AdminAccountsUsersFormView } from "./admin_accounts_users_form_view.js";
-import { AdminAccountsUsersListView } from "./admin_accounts_users_list_view.js";
-import { AdminAuditView } from "./admin_audit_view.js";
-import { AdminJobsView } from "./admin_jobs_view.js";
+import { adminDefaultViews } from "./admin_default_views.js";
 import type { AdminBreadcrumb, AdminNavItem } from "./admin_layout.js";
-import { AdminLayout } from "./admin_layout.js";
-import { AdminLoginView } from "./admin_login_view.js";
-import { AdminResourceBulkDeleteView } from "./admin_resource_bulk_delete_view.js";
 import { AdminResourceCsvView } from "./admin_resource_csv_view.js";
-import { AdminResourceDeleteView } from "./admin_resource_delete_view.js";
 import type { AdminInlineGroup, AdminInlineGroupRow } from "./admin_resource_form_view.js";
-import { AdminResourceFormView } from "./admin_resource_form_view.js";
-import { AdminResourceListView } from "./admin_resource_list_view.js";
 import type {
 	AdminDateHierarchyItem,
 	AdminDateHierarchyNav,
 	AdminResourceSort,
 } from "./admin_resource_list_view.js";
-import { AdminResourceShowView } from "./admin_resource_show_view.js";
-import { AdminSettingsView } from "./admin_settings_view.js";
-import { AdminTotpView } from "./admin_totp_view.js";
+import type {
+	AdminCellValue,
+	AdminPageViewBase,
+	AdminResourceRowView,
+	AdminScreen,
+	AdminViewBase,
+	AdminViewModelMap,
+} from "./admin_view_models.js";
 import type {
 	AdminAccountsGroupRow,
 	AdminAccountsGroups,
@@ -625,6 +617,33 @@ const stringify = (value: unknown): string => {
 	if (typeof value === "string") return value;
 	if (typeof value === "number" || typeof value === "bigint") return String(value);
 	return "";
+};
+
+/**
+ * Normalizes one cell value into an `AdminCellValue` (see its JSDoc). Every
+ * built-in view renders the result exactly as it rendered the raw value.
+ */
+const toCellValue = (value: unknown): AdminCellValue => {
+	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+		return value;
+	}
+	if (typeof value === "bigint") return String(value);
+	return null;
+};
+
+/**
+ * Projects one resource row onto its display columns and its primary key
+ * (`AdminResourceRowView`), so a column hidden with `exclude()`, or any other
+ * column of the table, never reaches a view model.
+ */
+const toResourceRowView = (
+	row: Record<string, unknown>,
+	columns: readonly string[],
+	primaryKey: string,
+): AdminResourceRowView => {
+	const values: Record<string, AdminCellValue> = {};
+	for (const name of columns) values[name] = toCellValue(row[name]);
+	return { id: stringify(row[primaryKey]), values };
 };
 
 /**
@@ -1771,72 +1790,70 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const options = this.panelOptions;
 			if (!options) return c.text("admin not configured", 500);
 
-			const brand = options.brand ?? "Admin";
 			const t = bindAdminT(c);
-			const resources = this.visibleResources(c);
 			const basePath = this.resolveBasePath();
 			const allowed = this.permissionFilter(c);
 
-			return c.html(
-				<AdminLayout
-					brand={brand}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[{ label: t("breadcrumb.home") }]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					{resources.length > 0 ? (
-						<div class="module">
-							<h2>{t("index.resources")}</h2>
-							<table>
-								<caption class="visually-hidden">{t("index.resources")}</caption>
-								<tbody>
-									{resources.map((resource) => (
-										<tr>
-											<th scope="row">
-												<a href={adminResourcePathFor(basePath, resource.key, "index")}>
-													{resource.label}
-												</a>
-											</th>
-											<td>
-												{resource.canWrite() &&
-												allowed(resourcePermission(resource.key, "create")) ? (
-													<a
-														class="addlink"
-														href={adminResourcePathFor(basePath, resource.key, "new")}
-														aria-label={t("a11y.addItem", { label: resource.label })}
-													>
-														{t("action.add")}
-													</a>
-												) : null}
-											</td>
-											<td>
-												<a
-													href={adminResourcePathFor(basePath, resource.key, "index")}
-													aria-label={t("a11y.changeItem", { label: resource.label })}
-												>
-													{t("action.change")}
-												</a>
-											</td>
-										</tr>
-									))}
-								</tbody>
-							</table>
-						</div>
-					) : (
-						<>
-							<h2>{t("dashboard.welcome")}</h2>
-							<p>{t("dashboard.empty")}</p>
-						</>
-					)}
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [{ label: t("breadcrumb.home") }]),
+				screen: "dashboard",
+				resources: this.visibleResources(c).map((resource) => ({
+					key: resource.key,
+					label: resource.label,
+					href: adminResourcePathFor(basePath, resource.key, "index"),
+					addHref:
+						resource.canWrite() && allowed(resourcePermission(resource.key, "create"))
+							? adminResourcePathFor(basePath, resource.key, "new")
+							: null,
+				})),
+			});
 		});
+	}
+
+	/**
+	 * Renders `vm` with its screen's renderer and returns the HTML response.
+	 * The handler decides `status`; the renderer only returns the body.
+	 */
+	private renderView<S extends AdminScreen>(
+		c: Context<E>,
+		vm: AdminViewModelMap[S] & { screen: S },
+		status: ContentfulStatusCode = 200,
+	): Response | Promise<Response> {
+		const view = adminDefaultViews[vm.screen];
+		return c.html(view(vm), status);
+	}
+
+	/** Builds the view-model fields shared by every screen (`AdminViewBase`). */
+	private viewBase(c: Context<E>, t: AdminT): AdminViewBase {
+		return {
+			brand: this.panelOptions?.brand ?? "Admin",
+			lang: c.get("language") ?? "en",
+			basePath: this.resolveBasePath(),
+			csrfToken: this.csrfToken(c),
+			t,
+		};
+	}
+
+	/**
+	 * Builds the view-model fields shared by every screen inside the admin
+	 * layout (`AdminPageViewBase`). Consumes this request's flash messages
+	 * unless `messages` is given (a validation-failure re-render passes `[]`,
+	 * leaving the flash untouched).
+	 */
+	private pageViewBase(
+		c: Context<E>,
+		t: AdminT,
+		breadcrumbs: AdminBreadcrumb[],
+		messages?: AdminMessage[],
+	): AdminPageViewBase {
+		return {
+			...this.viewBase(c, t),
+			nav: this.buildNav(c, t),
+			breadcrumbs,
+			messages: messages ?? this.consumeMessages(c),
+			userTools: this.resolveUserTools(c),
+			currentPath: c.req.path,
+		};
 	}
 
 	/** Builds the leading `[Home]` (or `[Home → …]`) breadcrumb segment shared by every non-dashboard screen. */
@@ -2096,33 +2113,17 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 		if (body.post !== "yes") {
 			const t = bindAdminT(c);
-			return c.html(
-				<AdminLayout
-					brand={this.panelOptions?.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[
-						this.homeBreadcrumb(t),
-						{ href: listUrl, label: target.label },
-						{ label: t("action.delete") },
-					]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminResourceBulkDeleteView
-						basePath={basePath}
-						resourceKey={key}
-						label={target.label}
-						selected={selected}
-						csrfToken={this.csrfToken(c)}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [
+					this.homeBreadcrumb(t),
+					{ href: listUrl, label: target.label },
+					{ label: t("action.delete") },
+				]),
+				screen: "resourceBulkDelete",
+				resourceKey: key,
+				label: target.label,
+				selected,
+			});
 		}
 
 		let count = 0;
@@ -2187,18 +2188,13 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (this.currentIdentity(c)) return c.redirect(basePath, 303);
 
 			const t = bindAdminT(c);
-			return c.html(
-				<AdminLoginView
-					brand={options.brand ?? "Admin"}
-					basePath={basePath}
-					csrfToken={this.csrfToken(c)}
-					next={this.sanitizeNext(c.req.query("next"))}
-					error={false}
-					username=""
-					lang={c.get("language") ?? "en"}
-					t={t}
-				/>,
-			);
+			return this.renderView(c, {
+				...this.viewBase(c, t),
+				screen: "login",
+				next: this.sanitizeNext(c.req.query("next")),
+				error: false,
+				username: "",
+			});
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.login, async (c) => {
@@ -2239,17 +2235,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				))
 			) {
 				const t = bindAdminT(c);
-				return c.html(
-					<AdminLoginView
-						brand={options.brand ?? "Admin"}
-						basePath={basePath}
-						csrfToken={this.csrfToken(c)}
-						next={next}
-						error="tooManyAttempts"
-						username={username}
-						lang={c.get("language") ?? "en"}
-						t={t}
-					/>,
+				return this.renderView(
+					c,
+					{ ...this.viewBase(c, t), screen: "login", next, error: "tooManyAttempts", username },
 					429,
 				);
 			}
@@ -2272,17 +2260,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					: undefined;
 			if (!identity || (options.accounts && (!row || !row.isActive))) {
 				const t = bindAdminT(c);
-				return c.html(
-					<AdminLoginView
-						brand={options.brand ?? "Admin"}
-						basePath={basePath}
-						csrfToken={this.csrfToken(c)}
-						next={next}
-						error="invalid"
-						username={username}
-						lang={c.get("language") ?? "en"}
-						t={t}
-					/>,
+				return this.renderView(
+					c,
+					{ ...this.viewBase(c, t), screen: "login", next, error: "invalid", username },
 					401,
 				);
 			}
@@ -2369,16 +2349,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			}
 
 			const t = bindAdminT(c);
-			return c.html(
-				<AdminTotpView
-					brand={options.brand ?? "Admin"}
-					basePath={basePath}
-					csrfToken={this.csrfToken(c)}
-					error={false}
-					lang={c.get("language") ?? "en"}
-					t={t}
-				/>,
-			);
+			return this.renderView(c, { ...this.viewBase(c, t), screen: "totp", error: false });
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.totp, async (c) => {
@@ -2421,15 +2392,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				))
 			) {
 				const t = bindAdminT(c);
-				return c.html(
-					<AdminTotpView
-						brand={options.brand ?? "Admin"}
-						basePath={basePath}
-						csrfToken={this.csrfToken(c)}
-						error="tooManyAttempts"
-						lang={c.get("language") ?? "en"}
-						t={t}
-					/>,
+				return this.renderView(
+					c,
+					{ ...this.viewBase(c, t), screen: "totp", error: "tooManyAttempts" },
 					429,
 				);
 			}
@@ -2463,15 +2428,9 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				(await options.accounts.users.verifyTotp(pending.id, code));
 			if (!verified) {
 				const t = bindAdminT(c);
-				return c.html(
-					<AdminTotpView
-						brand={options.brand ?? "Admin"}
-						basePath={basePath}
-						csrfToken={this.csrfToken(c)}
-						error="invalid"
-						lang={c.get("language") ?? "en"}
-						t={t}
-					/>,
+				return this.renderView(
+					c,
+					{ ...this.viewBase(c, t), screen: "totp", error: "invalid" },
 					401,
 				);
 			}
@@ -2523,28 +2482,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			]);
 			const t = bindAdminT(c);
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[this.homeBreadcrumb(t), { label: t("nav.jobs") }]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminJobsView
-						basePath={this.resolveBasePath()}
-						pending={pending.map(toJobRow)}
-						failed={failed.map(toJobRow)}
-						csrfToken={this.csrfToken(c)}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [this.homeBreadcrumb(t), { label: t("nav.jobs") }]),
+				screen: "jobs",
+				pending: pending.map(toJobRow),
+				failed: failed.map(toJobRow),
+			});
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.jobRetry, async (c) => {
@@ -2586,28 +2529,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const maintenanceState = maintenance ? { enabled: await maintenance.enabled() } : null;
 			const t = bindAdminT(c);
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[this.homeBreadcrumb(t), { label: t("nav.settings") }]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminSettingsView
-						basePath={this.resolveBasePath()}
-						flags={flags}
-						maintenance={maintenanceState}
-						csrfToken={this.csrfToken(c)}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [this.homeBreadcrumb(t), { label: t("nav.settings") }]),
+				screen: "settings",
+				flags,
+				maintenance: maintenanceState,
+			});
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.flag, async (c) => {
@@ -2654,27 +2581,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const rows = await options.audit.log.list({ actor, action, target });
 			const t = bindAdminT(c);
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[this.homeBreadcrumb(t), { label: t("nav.audit") }]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminAuditView
-						basePath={this.resolveBasePath()}
-						rows={rows.map(toAuditRow)}
-						filter={{ actor, action, target }}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [this.homeBreadcrumb(t), { label: t("nav.audit") }]),
+				screen: "audit",
+				rows: rows.map(toAuditRow),
+				filter: { actor, action, target },
+			});
 		});
 	}
 
@@ -2699,48 +2611,34 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			status?: ContentfulStatusCode;
 		},
 	): Response | Promise<Response> {
-		const options = this.panelOptions;
 		const basePath = this.resolveBasePath();
 		const listHref = adminPathFor(basePath, "users");
 		const t = bindAdminT(c);
 		const action =
 			args.mode === "new" ? listHref : adminPathFor(basePath, "user", { id: args.id ?? "" });
 
-		return c.html(
-			<AdminLayout
-				brand={options?.brand ?? "Admin"}
-				nav={this.buildNav(c, t)}
-				resourcesLabel={t("index.resources")}
-				lang={c.get("language") ?? "en"}
-				breadcrumbs={[
+		return this.renderView(
+			c,
+			{
+				...this.pageViewBase(c, t, [
 					this.homeBreadcrumb(t),
 					{ href: listHref, label: t("nav.accounts") },
 					{
 						label:
 							args.mode === "new" ? t("accounts.users.newTitle") : t("accounts.users.editTitle"),
 					},
-				]}
-				messages={this.consumeMessages(c)}
-				userTools={this.resolveUserTools(c)}
-				csrfToken={this.csrfToken(c)}
-				currentPath={c.req.path}
-				t={t}
-			>
-				<AdminAccountsUsersFormView
-					basePath={basePath}
-					mode={args.mode}
-					action={action}
-					id={args.id}
-					values={args.values}
-					permissionOptions={args.permissionOptions}
-					unknownPermissions={args.unknownPermissions}
-					groupOptions={args.groupOptions}
-					error={args.error ?? null}
-					passwordError={args.passwordError ?? null}
-					csrfToken={this.csrfToken(c)}
-					t={t}
-				/>
-			</AdminLayout>,
+				]),
+				screen: "accountsUserForm",
+				mode: args.mode,
+				action,
+				id: args.id,
+				values: args.values,
+				permissionOptions: args.permissionOptions,
+				unknownPermissions: args.unknownPermissions,
+				groupOptions: args.groupOptions,
+				error: args.error ?? null,
+				passwordError: args.passwordError ?? null,
+			},
 			args.status ?? 200,
 		);
 	}
@@ -2777,33 +2675,25 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 			const t = bindAdminT(c);
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[this.homeBreadcrumb(t), { label: t("nav.accounts") }]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminAccountsUsersListView
-						basePath={this.resolveBasePath()}
-						rows={rows}
-						query={query}
-						page={page}
-						pageCount={pageCount}
-						total={total}
-						groupsHref={
-							options.accounts.groups ? adminPathFor(this.resolveBasePath(), "groups") : undefined
-						}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [this.homeBreadcrumb(t), { label: t("nav.accounts") }]),
+				screen: "accountsUsersList",
+				rows: rows.map((row) => ({
+					id: row.id,
+					username: row.username,
+					label: row.label,
+					isActive: row.isActive,
+					isSuperuser: row.isSuperuser,
+					lastLoginAt: row.lastLoginAt,
+				})),
+				query,
+				page,
+				pageCount,
+				total,
+				groupsHref: options.accounts.groups
+					? adminPathFor(this.resolveBasePath(), "groups")
+					: undefined,
+			});
 		});
 
 		this.get(ADMIN_ROUTE_PATHS.userNew, async (c) => {
@@ -3074,34 +2964,18 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const basePath = this.resolveBasePath();
 			const listHref = adminPathFor(basePath, "users");
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[
-						this.homeBreadcrumb(t),
-						{ href: listHref, label: t("nav.accounts") },
-						{ href: adminPathFor(basePath, "userEdit", { id }), label: row.username },
-						{ label: t("action.delete") },
-					]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminAccountsUsersDeleteView
-						basePath={basePath}
-						id={id}
-						username={row.username}
-						label={row.label}
-						csrfToken={this.csrfToken(c)}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [
+					this.homeBreadcrumb(t),
+					{ href: listHref, label: t("nav.accounts") },
+					{ href: adminPathFor(basePath, "userEdit", { id }), label: row.username },
+					{ label: t("action.delete") },
+				]),
+				screen: "accountsUserDelete",
+				id,
+				username: row.username,
+				label: row.label,
+			});
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.userDelete, async (c) => {
@@ -3168,31 +3042,22 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const t = bindAdminT(c);
 			const basePath = this.resolveBasePath();
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[
-						this.homeBreadcrumb(t),
-						{ href: adminPathFor(basePath, "users"), label: t("nav.accounts") },
-						{ label: t("accounts.groups.title") },
-					]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminAccountsGroupsListView
-						basePath={basePath}
-						rows={rows}
-						usersHref={adminPathFor(basePath, "users")}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [
+					this.homeBreadcrumb(t),
+					{ href: adminPathFor(basePath, "users"), label: t("nav.accounts") },
+					{ label: t("accounts.groups.title") },
+				]),
+				screen: "accountsGroupsList",
+				rows: rows.map((row) => ({
+					id: row.id,
+					name: row.name,
+					permissions: row.permissions,
+					createdAt: row.createdAt,
+					updatedAt: row.updatedAt,
+				})),
+				usersHref: adminPathFor(basePath, "users"),
+			});
 		});
 
 		this.get(ADMIN_ROUTE_PATHS.groupNew, async (c) => {
@@ -3344,34 +3209,18 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const usersHref = adminPathFor(basePath, "users");
 			const listHref = adminPathFor(basePath, "groups");
 
-			return c.html(
-				<AdminLayout
-					brand={options.brand ?? "Admin"}
-					nav={this.buildNav(c, t)}
-					resourcesLabel={t("index.resources")}
-					lang={c.get("language") ?? "en"}
-					breadcrumbs={[
-						this.homeBreadcrumb(t),
-						{ href: usersHref, label: t("nav.accounts") },
-						{ href: listHref, label: t("accounts.groups.title") },
-						{ href: adminPathFor(basePath, "groupEdit", { id }), label: row.name },
-						{ label: t("action.delete") },
-					]}
-					messages={this.consumeMessages(c)}
-					userTools={this.resolveUserTools(c)}
-					csrfToken={this.csrfToken(c)}
-					currentPath={c.req.path}
-					t={t}
-				>
-					<AdminAccountsGroupsDeleteView
-						basePath={basePath}
-						id={id}
-						name={row.name}
-						csrfToken={this.csrfToken(c)}
-						t={t}
-					/>
-				</AdminLayout>,
-			);
+			return this.renderView(c, {
+				...this.pageViewBase(c, t, [
+					this.homeBreadcrumb(t),
+					{ href: usersHref, label: t("nav.accounts") },
+					{ href: listHref, label: t("accounts.groups.title") },
+					{ href: adminPathFor(basePath, "groupEdit", { id }), label: row.name },
+					{ label: t("action.delete") },
+				]),
+				screen: "accountsGroupDelete",
+				id,
+				name: row.name,
+			});
 		});
 
 		this.post(ADMIN_ROUTE_PATHS.groupDelete, async (c) => {
@@ -3418,7 +3267,6 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			status?: ContentfulStatusCode;
 		},
 	): Response | Promise<Response> {
-		const options = this.panelOptions;
 		const basePath = this.resolveBasePath();
 		const usersHref = adminPathFor(basePath, "users");
 		const listHref = adminPathFor(basePath, "groups");
@@ -3426,13 +3274,10 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		const action =
 			args.mode === "new" ? listHref : adminPathFor(basePath, "group", { id: args.id ?? "" });
 
-		return c.html(
-			<AdminLayout
-				brand={options?.brand ?? "Admin"}
-				nav={this.buildNav(c, t)}
-				resourcesLabel={t("index.resources")}
-				lang={c.get("language") ?? "en"}
-				breadcrumbs={[
+		return this.renderView(
+			c,
+			{
+				...this.pageViewBase(c, t, [
 					this.homeBreadcrumb(t),
 					{ href: usersHref, label: t("nav.accounts") },
 					{ href: listHref, label: t("accounts.groups.title") },
@@ -3440,26 +3285,16 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						label:
 							args.mode === "new" ? t("accounts.groups.newTitle") : t("accounts.groups.editTitle"),
 					},
-				]}
-				messages={this.consumeMessages(c)}
-				userTools={this.resolveUserTools(c)}
-				csrfToken={this.csrfToken(c)}
-				currentPath={c.req.path}
-				t={t}
-			>
-				<AdminAccountsGroupsFormView
-					basePath={basePath}
-					mode={args.mode}
-					action={action}
-					id={args.id}
-					values={args.values}
-					permissionOptions={args.permissionOptions}
-					unknownPermissions={args.unknownPermissions}
-					error={args.error ?? null}
-					csrfToken={this.csrfToken(c)}
-					t={t}
-				/>
-			</AdminLayout>,
+				]),
+				screen: "accountsGroupForm",
+				mode: args.mode,
+				action,
+				id: args.id,
+				values: args.values,
+				permissionOptions: args.permissionOptions,
+				unknownPermissions: args.unknownPermissions,
+				error: args.error ?? null,
+			},
 			args.status ?? 200,
 		);
 	}
@@ -3548,44 +3383,29 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				]);
 				const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-				return c.html(
-					<AdminLayout
-						brand={options.brand ?? "Admin"}
-						nav={this.buildNav(c, t)}
-						resourcesLabel={t("index.resources")}
-						lang={c.get("language") ?? "en"}
-						breadcrumbs={[this.homeBreadcrumb(t), { label: target.label }]}
-						messages={this.consumeMessages(c)}
-						userTools={this.resolveUserTools(c)}
-						csrfToken={this.csrfToken(c)}
-						currentPath={c.req.path}
-						t={t}
-					>
-						<AdminResourceListView
-							basePath={this.resolveBasePath()}
-							resourceKey={key}
-							label={target.label}
-							columns={displayColumns.map((column) => column.name)}
-							rows={rows}
-							primaryKey={target.primaryKey}
-							canCreate={canCreate}
-							canUpdate={canUpdate}
-							canDelete={canDelete}
-							searchEnabled={(target.searchColumns?.() ?? []).length > 0}
-							query={query}
-							filters={filterDefs}
-							activeFilters={selected}
-							sort={sort}
-							page={page}
-							pageCount={pageCount}
-							total={total}
-							dateHierarchy={dateHierarchy}
-							exportHref={buildExportHref(this.resolveBasePath(), key, c.req.query())}
-							csrfToken={this.csrfToken(c)}
-							t={t}
-						/>
-					</AdminLayout>,
-				);
+				const columnNames = displayColumns.map((column) => column.name);
+				return this.renderView(c, {
+					...this.pageViewBase(c, t, [this.homeBreadcrumb(t), { label: target.label }]),
+					screen: "resourceList",
+					resourceKey: key,
+					label: target.label,
+					columns: columnNames,
+					primaryKey: target.primaryKey,
+					rows: rows.map((row) => toResourceRowView(row, columnNames, target.primaryKey)),
+					canCreate,
+					canUpdate,
+					canDelete,
+					searchEnabled: (target.searchColumns?.() ?? []).length > 0,
+					query,
+					filters: filterDefs,
+					activeFilters: selected,
+					sort,
+					page,
+					pageCount,
+					total,
+					dateHierarchy,
+					exportHref: buildExportHref(this.resolveBasePath(), key, c.req.query()),
+				});
 			};
 
 			if (resource.canWrite()) {
@@ -3599,39 +3419,23 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					const binding = form.bind();
 					const inlineGroups = await buildInlineGroups(target);
 					const t = bindAdminT(c);
-					return c.html(
-						<AdminLayout
-							brand={options.brand ?? "Admin"}
-							nav={this.buildNav(c, t)}
-							resourcesLabel={t("index.resources")}
-							lang={c.get("language") ?? "en"}
-							breadcrumbs={[
-								this.homeBreadcrumb(t),
-								{
-									href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
-									label: target.label,
-								},
-								{ label: t("action.add") },
-							]}
-							messages={this.consumeMessages(c)}
-							userTools={this.resolveUserTools(c)}
-							csrfToken={this.csrfToken(c)}
-							currentPath={c.req.path}
-							t={t}
-						>
-							<AdminResourceFormView
-								basePath={this.resolveBasePath()}
-								resourceKey={key}
-								label={target.label}
-								mode="new"
-								form={binding}
-								action={adminResourcePathFor(this.resolveBasePath(), key, "index")}
-								inlineGroups={inlineGroups}
-								csrfToken={this.csrfToken(c)}
-								t={t}
-							/>
-						</AdminLayout>,
-					);
+					return this.renderView(c, {
+						...this.pageViewBase(c, t, [
+							this.homeBreadcrumb(t),
+							{
+								href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+								label: target.label,
+							},
+							{ label: t("action.add") },
+						]),
+						screen: "resourceForm",
+						resourceKey: key,
+						label: target.label,
+						mode: "new",
+						form: binding,
+						action: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+						inlineGroups,
+					});
 				};
 			}
 
@@ -3714,39 +3518,25 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				const allowed = this.permissionFilter(c);
 				const canUpdate = target.canWrite() && allowed(resourcePermission(key, "update"));
 				const canDelete = target.canWrite() && allowed(resourcePermission(key, "delete"));
-				return c.html(
-					<AdminLayout
-						brand={options.brand ?? "Admin"}
-						nav={this.buildNav(c, t)}
-						resourcesLabel={t("index.resources")}
-						lang={c.get("language") ?? "en"}
-						breadcrumbs={[
-							this.homeBreadcrumb(t),
-							{
-								href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
-								label: target.label,
-							},
-							{ label: t("resource.showTitle", { label: target.label }) },
-						]}
-						messages={this.consumeMessages(c)}
-						userTools={this.resolveUserTools(c)}
-						csrfToken={this.csrfToken(c)}
-						currentPath={c.req.path}
-						t={t}
-					>
-						<AdminResourceShowView
-							basePath={this.resolveBasePath()}
-							resourceKey={key}
-							label={target.label}
-							columns={target.columns().map((column) => column.name)}
-							row={row}
-							primaryKey={target.primaryKey}
-							canUpdate={canUpdate}
-							canDelete={canDelete}
-							t={t}
-						/>
-					</AdminLayout>,
-				);
+				const columnNames = target.columns().map((column) => column.name);
+				return this.renderView(c, {
+					...this.pageViewBase(c, t, [
+						this.homeBreadcrumb(t),
+						{
+							href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+							label: target.label,
+						},
+						{ label: t("resource.showTitle", { label: target.label }) },
+					]),
+					screen: "resourceShow",
+					resourceKey: key,
+					label: target.label,
+					columns: columnNames,
+					primaryKey: target.primaryKey,
+					row: toResourceRowView(row, columnNames, target.primaryKey),
+					canUpdate,
+					canDelete,
+				});
 			};
 
 			if (resource.canWrite()) {
@@ -3791,37 +3581,30 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						});
 						const inlineGroups = buildInlineGroupsFromBody(target, body, inlinePlans);
 						const t = bindAdminT(c);
-						return c.html(
-							<AdminLayout
-								brand={options.brand ?? "Admin"}
-								nav={this.buildNav(c, t)}
-								resourcesLabel={t("index.resources")}
-								lang={c.get("language") ?? "en"}
-								breadcrumbs={[
-									this.homeBreadcrumb(t),
-									{
-										href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
-										label: target.label,
-									},
-									{ label: t("action.add") },
-								]}
-								userTools={this.resolveUserTools(c)}
-								csrfToken={this.csrfToken(c)}
-								currentPath={c.req.path}
-								t={t}
-							>
-								<AdminResourceFormView
-									basePath={this.resolveBasePath()}
-									resourceKey={key}
-									label={target.label}
-									mode="new"
-									form={binding}
-									action={adminResourcePathFor(this.resolveBasePath(), key, "index")}
-									inlineGroups={inlineGroups}
-									csrfToken={this.csrfToken(c)}
-									t={t}
-								/>
-							</AdminLayout>,
+						return this.renderView(
+							c,
+							{
+								...this.pageViewBase(
+									c,
+									t,
+									[
+										this.homeBreadcrumb(t),
+										{
+											href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+											label: target.label,
+										},
+										{ label: t("action.add") },
+									],
+									[],
+								),
+								screen: "resourceForm",
+								resourceKey: key,
+								label: target.label,
+								mode: "new",
+								form: binding,
+								action: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+								inlineGroups,
+							},
 							422,
 						);
 					}
@@ -3854,40 +3637,24 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					const binding = form.bind({ values: form.toInput(row) });
 					const inlineGroups = await buildInlineGroups(target, id);
 					const t = bindAdminT(c);
-					return c.html(
-						<AdminLayout
-							brand={options.brand ?? "Admin"}
-							nav={this.buildNav(c, t)}
-							resourcesLabel={t("index.resources")}
-							lang={c.get("language") ?? "en"}
-							breadcrumbs={[
-								this.homeBreadcrumb(t),
-								{
-									href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
-									label: target.label,
-								},
-								{ label: t("action.change") },
-							]}
-							messages={this.consumeMessages(c)}
-							userTools={this.resolveUserTools(c)}
-							csrfToken={this.csrfToken(c)}
-							currentPath={c.req.path}
-							t={t}
-						>
-							<AdminResourceFormView
-								basePath={this.resolveBasePath()}
-								resourceKey={key}
-								label={target.label}
-								mode="edit"
-								form={binding}
-								action={adminResourcePathFor(this.resolveBasePath(), key, "show", { id })}
-								id={id}
-								inlineGroups={inlineGroups}
-								csrfToken={this.csrfToken(c)}
-								t={t}
-							/>
-						</AdminLayout>,
-					);
+					return this.renderView(c, {
+						...this.pageViewBase(c, t, [
+							this.homeBreadcrumb(t),
+							{
+								href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+								label: target.label,
+							},
+							{ label: t("action.change") },
+						]),
+						screen: "resourceForm",
+						resourceKey: key,
+						label: target.label,
+						mode: "edit",
+						form: binding,
+						action: adminResourcePathFor(this.resolveBasePath(), key, "show", { id }),
+						id,
+						inlineGroups,
+					});
 				};
 
 				this.post(
@@ -3927,38 +3694,31 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 							});
 							const inlineGroups = buildInlineGroupsFromBody(target, body, inlinePlans);
 							const t = bindAdminT(c);
-							return c.html(
-								<AdminLayout
-									brand={options.brand ?? "Admin"}
-									nav={this.buildNav(c, t)}
-									resourcesLabel={t("index.resources")}
-									lang={c.get("language") ?? "en"}
-									breadcrumbs={[
-										this.homeBreadcrumb(t),
-										{
-											href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
-											label: target.label,
-										},
-										{ label: t("action.change") },
-									]}
-									userTools={this.resolveUserTools(c)}
-									csrfToken={this.csrfToken(c)}
-									currentPath={c.req.path}
-									t={t}
-								>
-									<AdminResourceFormView
-										basePath={this.resolveBasePath()}
-										resourceKey={key}
-										label={target.label}
-										mode="edit"
-										form={binding}
-										action={adminResourcePathFor(this.resolveBasePath(), key, "show", { id })}
-										id={id}
-										inlineGroups={inlineGroups}
-										csrfToken={this.csrfToken(c)}
-										t={t}
-									/>
-								</AdminLayout>,
+							return this.renderView(
+								c,
+								{
+									...this.pageViewBase(
+										c,
+										t,
+										[
+											this.homeBreadcrumb(t),
+											{
+												href: adminResourcePathFor(this.resolveBasePath(), key, "index"),
+												label: target.label,
+											},
+											{ label: t("action.change") },
+										],
+										[],
+									),
+									screen: "resourceForm",
+									resourceKey: key,
+									label: target.label,
+									mode: "edit",
+									form: binding,
+									action: adminResourcePathFor(this.resolveBasePath(), key, "show", { id }),
+									id,
+									inlineGroups,
+								},
 								422,
 							);
 						}
@@ -3999,36 +3759,21 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						const t = bindAdminT(c);
 						const basePath = this.resolveBasePath();
 						const listHref = adminResourcePathFor(basePath, key, "index");
-						return c.html(
-							<AdminLayout
-								brand={options.brand ?? "Admin"}
-								nav={this.buildNav(c, t)}
-								resourcesLabel={t("index.resources")}
-								lang={c.get("language") ?? "en"}
-								breadcrumbs={[
-									this.homeBreadcrumb(t),
-									{ href: listHref, label: target.label },
-									{ href: adminResourcePathFor(basePath, key, "show", { id }), label: id },
-									{ label: t("action.delete") },
-								]}
-								messages={this.consumeMessages(c)}
-								userTools={this.resolveUserTools(c)}
-								csrfToken={this.csrfToken(c)}
-								currentPath={c.req.path}
-								t={t}
-							>
-								<AdminResourceDeleteView
-									basePath={basePath}
-									resourceKey={key}
-									label={target.label}
-									columns={target.columns().map((column) => column.name)}
-									row={row}
-									primaryKey={target.primaryKey}
-									csrfToken={this.csrfToken(c)}
-									t={t}
-								/>
-							</AdminLayout>,
-						);
+						const columnNames = target.columns().map((column) => column.name);
+						return this.renderView(c, {
+							...this.pageViewBase(c, t, [
+								this.homeBreadcrumb(t),
+								{ href: listHref, label: target.label },
+								{ href: adminResourcePathFor(basePath, key, "show", { id }), label: id },
+								{ label: t("action.delete") },
+							]),
+							screen: "resourceDelete",
+							resourceKey: key,
+							label: target.label,
+							columns: columnNames,
+							primaryKey: target.primaryKey,
+							row: toResourceRowView(row, columnNames, target.primaryKey),
+						});
 					},
 				);
 

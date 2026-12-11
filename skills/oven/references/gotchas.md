@@ -383,6 +383,14 @@ code)` (verifies against the pending secret, only then sets
   min to max value (two `AdminModel#listPage` calls, no new aggregation
   query), not only periods that actually contain rows, so a selected period
   can render an empty list. No nav renders unless implemented.
+- **`AdminPanel` renders every screen from a JSON-safe view model** —
+  handlers keep authentication, permission checks, CSRF, rate limiting,
+  validation, audit logging, status codes, redirects, and headers, then pass
+  only an `AdminViewModel` (`@tknf/oven/admin`) to the renderer, never the
+  `Context`. Resource rows carry only `columns()` plus the primary key
+  (`exclude()`d columns are dropped), account rows never carry `passwordHash`
+  or TOTP secrets, and forms are `FormBinding` (`toJSON()` gives
+  `{ fields, baseErrors }`). See `docs/admin.md`'s "Screen view models".
 - **`AdminPanel`'s dashboard (`GET /admin`) is resource-driven** — once you
   inject `resources`, the dashboard shows a module list of every resource
   (with `Add`/`Change` links) instead of the plain welcome message. Every

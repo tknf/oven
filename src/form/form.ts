@@ -722,6 +722,15 @@ export class FormBinding<FieldName extends string> {
 		if (this.baseErrors().length === 0) return undefined;
 		return `${this.prefix ?? "form"}-errors`;
 	}
+
+	/**
+	 * The serialized form used by `JSON.stringify`: the bound fields in
+	 * declaration order and the whole-form errors. The raw declarations and the
+	 * raw input values (which can hold `File` objects) are not serialized.
+	 */
+	toJSON(): { fields: BoundField[]; baseErrors: string[] } {
+		return { fields: this.fields(), baseErrors: this.baseErrors() };
+	}
 }
 
 /** A single field's value for old input (used to re-render after flash). `File` can't be represented (see module JSDoc). */

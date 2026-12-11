@@ -2,6 +2,7 @@ export * from "./admin_panel.js";
 export * from "./admin_resource.js";
 export * from "./admin_layout.js";
 export * from "./admin_types.js";
+export * from "./admin_view_models.js";
 export * from "./admin_permissions.js";
 export * from "./admin_accounts_errors.js";
 export * from "./sqlite_admin_accounts.js";

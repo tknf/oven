@@ -711,6 +711,35 @@ app.route("/admin", new AdminPanel<AppEnv>({ authorize: (c) => accountGuard.use(
 Without `languageDetector` applied (or for an unsupported/undetected
 language), the panel falls back to English.
 
+### Screen view models
+
+Every handler separates processing from rendering. It runs authentication,
+permission checks, CSRF, rate limiting, schema validation, and audit logging,
+and decides the status code, redirect, and headers. It then builds a view
+model for the screen and passes only that object to the renderer. The
+built-in renderer passes it to the public view components (`AdminLayout`,
+`AdminResourceListView`, ...), so the HTML is the same as before.
+
+The view model types are exported from `@tknf/oven/admin`. `AdminViewModel`
+is the union of every screen, discriminated by `screen` (`"dashboard"`,
+`"resourceList"`, `"resourceForm"`, `"login"`, `"accountsUsersList"`, ...);
+`AdminViewModelMap` maps each screen name to its type. Every screen inside the
+layout extends `AdminPageViewBase` (brand, language, base path, nav,
+breadcrumbs, flash messages, user tools, CSRF token, and `t`); the login and
+TOTP screens extend `AdminViewBase`.
+
+A view model is safe to serialize with `JSON.stringify` as a whole:
+
+- A resource row (`AdminResourceRowView`) holds only its primary key (`id`)
+  and its display columns (`values`, from `AdminResource#columns()`), so a
+  column hidden with `exclude()` is not included. Cell values are strings,
+  numbers, booleans, or `null`; a `bigint` becomes a string.
+- An operator-account row holds only `id`, `username`, `label`, `isActive`,
+  `isSuperuser`, and `lastLoginAt`, never `passwordHash`, TOTP secrets, or an
+  extended table's extra columns.
+- A form is a `FormBinding`, which cannot run validation. Its `toJSON()`
+  returns `{ fields, baseErrors }`.
+
 ### Internal routing conventions
 
 The panel uses `NamedRoutes` for its links, form actions, and redirects, sharing
