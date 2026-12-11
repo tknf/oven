@@ -38,7 +38,7 @@ import { HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
 import { warnWeakSecrets } from "../support/secret_strength_warning.js";
 import type { SessionData } from "./session.js";
 import { isSessionData, Session } from "./session.js";
-import type { SessionCookieOptions } from "./session_storage.js";
+import type { SessionCookieOptions, SessionLifetimeOptions } from "./session_storage.js";
 import { SessionStorage } from "./session_storage.js";
 
 export type CookieSessionStorageOptions = SessionCookieOptions & {
@@ -49,13 +49,45 @@ export type CookieSessionStorageOptions = SessionCookieOptions & {
 	 * are vulnerable to brute-force and must not be used.
 	 */
 	secrets: string[];
-};
+	/**
+	 * Idle expiry in seconds, checked by the server: a cookie not re-issued
+	 * within this time is treated as empty. Re-issued on every `commit`, which
+	 * `SessionAccessor` runs only when the session changed. When omitted (and
+	 * `absoluteTimeoutSeconds` is omitted), the signed payload has no expiry.
+	 */
+	ttlSeconds?: number;
+} & SessionLifetimeOptions;
+
+/**
+ * Prefix of the signed format that carries issue and expiry times. Cookies
+ * without it use the legacy format (`payload.signature`, no times), which
+ * this class still reads.
+ */
+const VERSION_PREFIX = "v1.";
+
+type VerifiedCookie = { data: SessionData; issuedAt: number | undefined; legacy: boolean };
+
+type ExpiringPayload = { d: SessionData; iat: number; exp: number | null };
+
+const isExpiringPayload = (value: unknown): value is ExpiringPayload =>
+	typeof value === "object" &&
+	value !== null &&
+	"d" in value &&
+	"iat" in value &&
+	"exp" in value &&
+	isSessionData(value.d) &&
+	typeof value.iat === "number" &&
+	(value.exp === null || typeof value.exp === "number");
 
 export class CookieSessionStorage extends SessionStorage {
 	private readonly secrets: string[];
+	private readonly ttlMs: number | undefined;
+	private readonly absoluteTimeoutMs: number | undefined;
+	/** Issue time of each session restored from a `v1.` cookie, kept across commits. */
+	private readonly issuedAtBySession = new WeakMap<Session, number>();
 
 	constructor(options: CookieSessionStorageOptions) {
-		const { secrets, ...cookieOptions } = options;
+		const { secrets, ttlSeconds, absoluteTimeoutSeconds, ...cookieOptions } = options;
 		super(cookieOptions);
 
 		if (secrets.length === 0) {
@@ -63,14 +95,36 @@ export class CookieSessionStorage extends SessionStorage {
 		}
 		warnWeakSecrets(secrets, "CookieSessionStorage");
 		this.secrets = secrets;
+		if (ttlSeconds !== undefined && (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0)) {
+			throw new Error("CookieSessionStorage: ttlSeconds must be a positive number");
+		}
+		this.ttlMs = ttlSeconds === undefined ? undefined : ttlSeconds * 1000;
+		this.absoluteTimeoutMs = this.resolveAbsoluteTimeoutMs(absoluteTimeoutSeconds);
 	}
 
+	/** Whether this storage writes the `v1.` format with issue and expiry times. */
+	private get expires(): boolean {
+		return this.ttlMs !== undefined || this.absoluteTimeoutMs !== undefined;
+	}
+
+	/**
+	 * Restores the session. A `v1.` cookie whose expiry has passed is treated as
+	 * empty. When expiry is configured, a legacy cookie (no times) is accepted
+	 * once for migration: the session is marked for re-issue, so the response
+	 * replaces it with a `v1.` cookie whose lifetime starts now.
+	 */
 	async get(cookieHeader: string | null): Promise<Session> {
 		const raw = this.readSessionCookie(cookieHeader);
 		if (!raw) return new Session("");
 
-		const data = await this.verify(raw);
-		return new Session("", data ?? {});
+		const verified = await this.verify(raw);
+		if (verified === null) return new Session("");
+		const session = new Session("", verified.data);
+		if (verified.issuedAt !== undefined) {
+			this.issuedAtBySession.set(session, verified.issuedAt);
+		}
+		if (verified.legacy && this.expires) session.regenerate();
+		return session;
 	}
 
 	/**
@@ -81,8 +135,20 @@ export class CookieSessionStorage extends SessionStorage {
 	 */
 	async commit(session: Session): Promise<string> {
 		if (session.isDestroyed) return this.buildDestroyCookie();
-		const value = await this.sign(session.data);
-		return this.buildCommitCookie(value);
+		if (!this.expires) return this.buildCommitCookie(await this.sign(session.data));
+
+		const now = Date.now();
+		const issuedAt = session.needsRegeneration ? now : (this.issuedAtBySession.get(session) ?? now);
+		const expiries = [
+			this.ttlMs === undefined ? undefined : now + this.ttlMs,
+			this.absoluteTimeoutMs === undefined ? undefined : issuedAt + this.absoluteTimeoutMs,
+		].filter((value) => value !== undefined);
+		const payload: ExpiringPayload = {
+			d: session.data,
+			iat: issuedAt,
+			exp: expiries.length === 0 ? null : Math.min(...expiries),
+		};
+		return this.buildCommitCookie(await this.sign(payload, VERSION_PREFIX));
 	}
 
 	/**
@@ -98,31 +164,39 @@ export class CookieSessionStorage extends SessionStorage {
 		return this.buildDestroyCookie();
 	}
 
-	/** Builds the cookie value as `payload.<base64url signature>`, always signing with the first key. */
-	private async sign(data: SessionData): Promise<string> {
-		const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify(data)));
+	/**
+	 * Builds the cookie value as `<prefix>payload.<base64url signature>`, always
+	 * signing with the first key. The prefix is part of the signed bytes, so a
+	 * `v1.` payload cannot be replayed as a legacy one or the other way round.
+	 */
+	private async sign(value: unknown, prefix = ""): Promise<string> {
+		const payload = encodeBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+		const signed = `${prefix}${payload}`;
 		// The constructor rejects `secrets.length === 0`, so the first element always exists.
 		const key = await importHmacKey(this.secrets[0]);
 		const signature = await crypto.subtle.sign(
 			HMAC_ALGORITHM.name,
 			key,
-			new TextEncoder().encode(payload),
+			new TextEncoder().encode(signed),
 		);
-		return `${payload}.${encodeBase64Url(new Uint8Array(signature))}`;
+		return `${signed}.${encodeBase64Url(new Uint8Array(signature))}`;
 	}
 
 	/**
-	 * Verifies a cookie value and extracts the payload. Tries each entry in `secrets`
-	 * in order and returns the payload for the first one whose signature matches.
-	 * Returns `null` on malformed input, no matching key, or corrupted JSON.
+	 * Verifies a cookie value and extracts the session data. Tries each entry in
+	 * `secrets` in order. Returns `null` on malformed input, no matching key,
+	 * corrupted JSON, or an expired `v1.` payload.
 	 */
-	private async verify(value: string): Promise<SessionData | null> {
+	private async verify(value: string): Promise<VerifiedCookie | null> {
 		const separatorIndex = value.lastIndexOf(".");
 		if (separatorIndex === -1) return null;
 
-		const payload = value.slice(0, separatorIndex);
+		const signed = value.slice(0, separatorIndex);
+		const legacy = !signed.startsWith(VERSION_PREFIX);
+		const payload = legacy ? signed : signed.slice(VERSION_PREFIX.length);
+		if (payload.includes(".")) return null;
 		const signatureBase64 = value.slice(separatorIndex + 1);
-		const payloadBytes = new TextEncoder().encode(payload);
+		const payloadBytes = new TextEncoder().encode(signed);
 
 		let signature: Uint8Array<ArrayBuffer>;
 		try {
@@ -136,12 +210,18 @@ export class CookieSessionStorage extends SessionStorage {
 			const valid = await crypto.subtle.verify(HMAC_ALGORITHM.name, key, signature, payloadBytes);
 			if (!valid) continue;
 
+			let parsed: unknown;
 			try {
-				const parsed: unknown = JSON.parse(new TextDecoder().decode(decodeBase64Url(payload)));
-				return isSessionData(parsed) ? parsed : null;
+				parsed = JSON.parse(new TextDecoder().decode(decodeBase64Url(payload)));
 			} catch {
 				return null;
 			}
+			if (legacy) {
+				return isSessionData(parsed) ? { data: parsed, issuedAt: undefined, legacy } : null;
+			}
+			if (!isExpiringPayload(parsed)) return null;
+			if (parsed.exp !== null && parsed.exp <= Date.now()) return null;
+			return { data: parsed.d, issuedAt: parsed.iat, legacy };
 		}
 
 		return null;

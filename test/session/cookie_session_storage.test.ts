@@ -3,7 +3,7 @@
  * cookies) (docs/testing.md L1). Checks the signature round trip, tamper
  * detection, key rotation, and `destroy`'s deletion cookie.
  */
-import { describe, expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { CookieSessionStorage } from "../../src/session/cookie_session_storage.js";
 import { Session } from "../../src/session/session.js";
 import { encodeBase64Url } from "../../src/support/base64url.js";
@@ -147,5 +147,105 @@ describe("CookieSessionStorage", () => {
 		const setCookie = await storage.commit(session);
 
 		expect(setCookie.startsWith("custom_session=")).toBe(true);
+	});
+
+	describe("expiry", () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+			vi.setSystemTime(new Date("2026-07-05T00:00:00.000Z"));
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const commitNew = async (storage: CookieSessionStorage): Promise<string> => {
+			const session = new Session("");
+			session.set("userId", "u_1");
+			return toCookieHeader(await storage.commit(session));
+		};
+
+		test("without expiry options, writes the legacy format with no expiry", async () => {
+			const storage = new CookieSessionStorage({ secrets: ["secret-1"] });
+			const cookieHeader = await commitNew(storage);
+
+			expect(cookieHeader.startsWith("session=v1.")).toBe(false);
+			vi.advanceTimersByTime(1000 * 60 * 60 * 24 * 365);
+			expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+		});
+
+		test("ttlSeconds rejects a cookie that was not re-issued in time", async () => {
+			const storage = new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 60 });
+			const cookieHeader = await commitNew(storage);
+
+			expect(cookieHeader.startsWith("session=v1.")).toBe(true);
+			vi.advanceTimersByTime(59_000);
+			expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+			vi.advanceTimersByTime(1_000);
+			expect((await storage.get(cookieHeader)).get("userId")).toBeUndefined();
+		});
+
+		test("absoluteTimeoutSeconds keeps the issue time across re-issues", async () => {
+			const storage = new CookieSessionStorage({
+				secrets: ["secret-1"],
+				absoluteTimeoutSeconds: 60,
+			});
+			const first = await commitNew(storage);
+
+			vi.advanceTimersByTime(40_000);
+			const active = await storage.get(first);
+			active.set("visits", 1);
+			const second = toCookieHeader(await storage.commit(active));
+
+			vi.advanceTimersByTime(20_000);
+			expect((await storage.get(second)).get("userId")).toBeUndefined();
+		});
+
+		test("regenerate restarts the absolute lifetime", async () => {
+			const storage = new CookieSessionStorage({
+				secrets: ["secret-1"],
+				absoluteTimeoutSeconds: 60,
+			});
+			const first = await commitNew(storage);
+
+			vi.advanceTimersByTime(40_000);
+			const active = await storage.get(first);
+			active.regenerate();
+			const second = toCookieHeader(await storage.commit(active));
+
+			vi.advanceTimersByTime(40_000);
+			expect((await storage.get(second)).get("userId")).toBe("u_1");
+		});
+
+		test("accepts a legacy cookie once and marks it for re-issue in the new format", async () => {
+			const legacyStorage = new CookieSessionStorage({ secrets: ["secret-1"] });
+			const legacyCookie = await commitNew(legacyStorage);
+			const storage = new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 60 });
+
+			const restored = await storage.get(legacyCookie);
+
+			expect(restored.get("userId")).toBe("u_1");
+			expect(restored.isDirty).toBe(true);
+			const reissued = toCookieHeader(await storage.commit(restored));
+			expect(reissued.startsWith("session=v1.")).toBe(true);
+			vi.advanceTimersByTime(60_000);
+			expect((await storage.get(reissued)).get("userId")).toBeUndefined();
+		});
+
+		test("rejects a legacy-format value whose signature covers a v1 payload", async () => {
+			const storage = new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 60 });
+			const cookieHeader = await commitNew(storage);
+			const [, value = ""] = cookieHeader.split("=");
+
+			expect((await storage.get(`session=${value.slice("v1.".length)}`)).get("userId")).toBe(
+				undefined,
+			);
+		});
+
+		test("rejects a non-positive ttlSeconds", () => {
+			expect(() => new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 0 })).toThrow(
+				"ttlSeconds must be a positive number",
+			);
+		});
 	});
 });

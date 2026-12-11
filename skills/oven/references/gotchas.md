@@ -41,6 +41,9 @@
   `KeyValueSessionStorage` / `{SQLite,Pg,MySql}DatabaseSessionStorage` to cap a
   session's life from creation or regeneration; the database storages then
   require a `createdAt` column (not in the `*SessionsTable` factories).
+  `CookieSessionStorage` has no server-checked expiry unless `ttlSeconds` or
+  `absoluteTimeoutSeconds` is set (they sign `iat`/`exp` into a `v1.` payload),
+  and a copied cookie survives logout until it expires.
 - **`Guard`'s `except` is an exact-match public-path allowlist** —
   `except: ["/admin/login"]` skips session/provider or request `authenticate`
   entirely for that path (no glob/prefix matching, so keep the list minimal).
