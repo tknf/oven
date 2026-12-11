@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
+
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.

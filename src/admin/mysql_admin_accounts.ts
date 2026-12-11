@@ -76,7 +76,7 @@ import type {
 	PreparedQueryHKTBase,
 	TableConfig,
 } from "drizzle-orm/mysql-core";
-import { hashPassword, verifyPassword } from "../auth/password.js";
+import { hashPassword, needsRehash, verifyPassword } from "../auth/password.js";
 import { buildOtpauthUrl, generateTotpSecret, verifyTotpCode } from "../auth/totp.js";
 import { SnowflakeIdGenerator } from "../support/id_generator.js";
 import type { IdGenerator } from "../support/id_generator.js";
@@ -554,7 +554,9 @@ export class MySqlAdminAccounts<
 	 * unauthenticated input DoS-bounded — the same bound `MAX_PASSWORD_LENGTH`
 	 * enforces on the write side, so no stored password can exceed it anyway.
 	 *
-	 * On success, `lastLoginAt` is set to the current time. `updatedAt` is
+	 * On success, `lastLoginAt` is set to the current time, and the password is
+	 * re-hashed with the current `iterations` when `needsRehash` reports the
+	 * stored hash was made with other settings. `updatedAt` is
 	 * deliberately NOT touched: it tracks profile edits, and a login is not an
 	 * edit. The returned row carries the new `lastLoginAt` patched in memory
 	 * (no re-select — the id and new value are already known, so the lack of
@@ -605,6 +607,9 @@ export class MySqlAdminAccounts<
 		if (!base.isActive) return null;
 		const lastLoginAt = Date.now();
 		const update: Record<string, unknown> = { lastLoginAt };
+		if (needsRehash(base.passwordHash, { iterations: this.iterations })) {
+			update.passwordHash = await this.hash(credentials.password);
+		}
 		if (this.lockout !== undefined) {
 			update.failedAttempts = 0;
 			update.lockedUntil = null;
@@ -620,7 +625,7 @@ export class MySqlAdminAccounts<
 		 */
 		return {
 			...row,
-			lastLoginAt,
+			...update,
 			...(this.lockout !== undefined ? { failedAttempts: 0, lockedUntil: null } : {}),
 		} as MySqlAdminUserRecord<TUsers>;
 	}
