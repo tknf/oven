@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+- `SessionAccessor` (`@tknf/oven/session`) and `RememberToken` (`@tknf/oven/auth`) now log a one-time `console.warn` when they set a cookie without the `Secure` attribute on an `https:` request. Unlike the existing `NODE_ENV` check, this also fires on Cloudflare Workers.
+
+### Deprecated
+
+- Leaving the cookie `secure` option unset on a `SessionStorage` or `RememberToken` is deprecated. The next major release will require it to be set explicitly.
 
 ### Fixed
 

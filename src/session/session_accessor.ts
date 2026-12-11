@@ -47,6 +47,10 @@
  */
 import type { Context, Env, Next } from "hono";
 import { ContextAccessor } from "../routing/context_accessor.js";
+import {
+	hasSecureAttribute,
+	warnInsecureCookieOverHttps,
+} from "../support/cookie_security_warning.js";
 import { SessionStorage } from "./session_storage.js";
 
 export class SessionAccessor<
@@ -82,6 +86,11 @@ export class SessionAccessor<
 
 		if (session.isDirty && !session.isDestroyed) {
 			const cookie = await sessionStorage.commit(session);
+			warnInsecureCookieOverHttps(
+				hasSecureAttribute(cookie),
+				c.req.url,
+				sessionStorage.constructor.name,
+			);
 			c.header("Set-Cookie", cookie, { append: true });
 		}
 	}
