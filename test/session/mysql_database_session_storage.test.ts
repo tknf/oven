@@ -23,7 +23,10 @@ import { drizzle } from "drizzle-orm/mysql2";
 import { createConnection } from "mysql2/promise";
 import type { Connection } from "mysql2/promise";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
-import type { MySqlSessionRecordTable } from "../../src/session/mysql_database_session_storage.js";
+import type {
+	MySqlSessionCreatedAtRecordTable,
+	MySqlSessionRecordTable,
+} from "../../src/session/mysql_database_session_storage.js";
 import { MySqlDatabaseSessionStorage } from "../../src/session/mysql_database_session_storage.js";
 import { Session } from "../../src/session/session.js";
 
@@ -40,6 +43,14 @@ const sessionsTable = mysqlTable("sessions", {
 	data: varchar("data", { length: 4096 }).notNull(),
 	expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
 }) satisfies MySqlSessionRecordTable;
+
+/** A session table with the optional `createdAt` column used by `absoluteTimeoutSeconds`. */
+const timedSessionsTable = mysqlTable("timed_sessions", {
+	id: varchar("id", { length: 255 }).primaryKey(),
+	data: varchar("data", { length: 4096 }).notNull(),
+	expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+	createdAt: bigint("created_at", { mode: "number" }).notNull(),
+}) satisfies MySqlSessionCreatedAtRecordTable;
 
 const toCookieHeader = (setCookieValue: string): string => {
 	const [pair] = setCookieValue.split(";");
@@ -181,5 +192,38 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlDatabaseSessionStorage", () => {
 		expect(concurrentReader.isDestroyed).toBe(true);
 		const after = await storage.get(cookieHeader);
 		expect(after.get("userId")).toBeUndefined();
+	});
+
+	test("absoluteTimeoutSeconds expires a session even after commits extend expiresAt", async () => {
+		await connection.query("DROP TABLE IF EXISTS timed_sessions");
+		await connection.query(
+			"CREATE TABLE timed_sessions (id VARCHAR(255) PRIMARY KEY, data VARCHAR(4096) NOT NULL, expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+		);
+		const storage = new MySqlDatabaseSessionStorage(
+			drizzle(connection, { mode: "default" }),
+			timedSessionsTable,
+			{ absoluteTimeoutSeconds: 60 },
+		);
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		vi.advanceTimersByTime(30_000);
+		const active = await storage.get(cookieHeader);
+		active.set("visits", 1);
+		await storage.commit(active);
+		expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+
+		vi.advanceTimersByTime(30_000);
+		expect((await storage.get(cookieHeader)).get("userId")).toBeUndefined();
+	});
+
+	test("absoluteTimeoutSeconds requires a createdAt column", () => {
+		expect(
+			() =>
+				new MySqlDatabaseSessionStorage(drizzle(connection, { mode: "default" }), sessionsTable, {
+					absoluteTimeoutSeconds: 60,
+				}),
+		).toThrow("absoluteTimeoutSeconds requires a createdAt column");
 	});
 });

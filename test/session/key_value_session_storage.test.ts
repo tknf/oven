@@ -130,6 +130,79 @@ describe("KeyValueSessionStorage", () => {
 		expect(restored.get("userId")).toBe("u_1");
 	});
 
+	test("the TTL refresh does not resurrect a session destroyed after get read it", async () => {
+		const store = new InMemoryKeyValueStore();
+		const storage = new KeyValueSessionStorage(store, { refreshThresholdMs: 1000 });
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+		vi.advanceTimersByTime(1001);
+
+		const realGet = store.get.bind(store);
+		vi.spyOn(store, "get").mockImplementationOnce(async (key) => {
+			const value = await realGet(key);
+			await store.delete(key);
+			return value;
+		});
+		await storage.get(cookieHeader);
+
+		expect((await storage.get(cookieHeader)).get("userId")).toBeUndefined();
+	});
+
+	test("absoluteTimeoutSeconds expires a session even while the TTL keeps being refreshed", async () => {
+		const storage = new KeyValueSessionStorage(new InMemoryKeyValueStore(), {
+			refreshThresholdMs: 1000,
+			absoluteTimeoutSeconds: 60,
+		});
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		vi.advanceTimersByTime(30_000);
+		const active = await storage.get(cookieHeader);
+		active.set("visits", 1);
+		await storage.commit(active);
+		expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+
+		vi.advanceTimersByTime(30_000);
+		expect((await storage.get(cookieHeader)).get("userId")).toBeUndefined();
+	});
+
+	test("absoluteTimeoutSeconds restarts from regeneration", async () => {
+		const storage = new KeyValueSessionStorage(new InMemoryKeyValueStore(), {
+			absoluteTimeoutSeconds: 60,
+		});
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const firstHeader = toCookieHeader(await storage.commit(session));
+
+		vi.advanceTimersByTime(50_000);
+		const restored = await storage.get(firstHeader);
+		restored.regenerate();
+		const secondHeader = toCookieHeader(await storage.commit(restored));
+
+		vi.advanceTimersByTime(50_000);
+		expect((await storage.get(secondHeader)).get("userId")).toBe("u_1");
+	});
+
+	test("absoluteTimeoutSeconds treats refreshedAt as the creation time of a record without createdAt", async () => {
+		const store = new InMemoryKeyValueStore();
+		const storage = new KeyValueSessionStorage(store, { absoluteTimeoutSeconds: 60 });
+		await store.set(
+			"oven_session:legacy",
+			JSON.stringify({ data: { userId: "u_1" }, refreshedAt: Date.now() - 61_000 }),
+			3600,
+		);
+
+		expect((await storage.get("session=legacy")).get("userId")).toBeUndefined();
+	});
+
+	test("rejects a non-positive absoluteTimeoutSeconds", () => {
+		expect(
+			() => new KeyValueSessionStorage(new InMemoryKeyValueStore(), { absoluteTimeoutSeconds: 0 }),
+		).toThrow("absoluteTimeoutSeconds must be a positive number");
+	});
+
 	test("get still returns the data normally even if the TTL-extending put fails", async () => {
 		const store = new InMemoryKeyValueStore();
 		const storage = new KeyValueSessionStorage(store, { refreshThresholdMs: 0 });
