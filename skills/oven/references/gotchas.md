@@ -159,6 +159,10 @@
   `input[type=file]`'s selection, so `Form#toInput` never sets a key for it
   either; render a previously uploaded file separately if you need to show it.
   The older `widget: "input"` + `type: "file"` spelling still works.
+- **Validate uploads with `await validateUploadedFileContent(file, constraints)`**
+  (`@tknf/oven/form`): it adds a magic-byte check for PNG/JPEG/GIF/WebP/PDF, so
+  a spoofed `file.type` fails. The synchronous `validateUploadedFile` checks only
+  the client-declared type.
 - **`validateUploadedFiles` (`@tknf/oven/form`) shares one
   `UploadedFileConstraints` across every file in a `multiple: true` field** —
   there's no per-file override. Wildcard MIME entries such as `"image/*"`

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the `authorize` option to `MailPreviewHandler` (`@tknf/oven/mailer`). A request it rejects gets `404 Not Found`.
 - Added `DurableObjectKeyValueStore` and `KeyValueDurableObject` (`@tknf/oven/cloudflare`): a strongly consistent `KeyValueStore` that routes each key to its own Durable Object and implements `AtomicFixedWindowCounter`, for `RateLimiter` on Cloudflare Workers.
 - Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
+- Added `validateUploadedFileContent` (`@tknf/oven/form`), an async `validateUploadedFile` that also checks the file's magic bytes, so a file whose declared `file.type` is spoofed (for example HTML sent as `image/png`) fails `allowedMimeTypes`.
 
 ### Changed
 
