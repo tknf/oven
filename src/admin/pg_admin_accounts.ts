@@ -6,9 +6,10 @@
  * contract (column contract, algorithm, JSDoc structure) as
  * `SQLiteAdminAccounts` in `sqlite_admin_accounts.ts` for pg-core
  * (dialect-specific parallel implementation; see the module JSDoc of
- * `pg_model.ts`). See `sqlite_admin_accounts.ts` for the canonical description
- * of username normalization, password bounds, and the extension recipe; only
- * the Postgres-specific decisions are documented here.
+ * `pg_model.ts`), sharing the dialect-independent parts in
+ * `admin_accounts_core.ts`. See `sqlite_admin_accounts.ts` for the canonical
+ * description of username normalization, password bounds, and the extension
+ * recipe; only the Postgres-specific decisions are documented here.
  *
  * Injecting an arbitrary table over Drizzle (pg-core) follows the same
  * convention as `PgAuditLog` in `audit/pg_audit_log.ts` (accepting a column
@@ -57,39 +58,22 @@ import { SnowflakeIdGenerator } from "../support/id_generator.js";
 import type { IdGenerator } from "../support/id_generator.js";
 import { LastActiveSuperuserError } from "./admin_accounts_errors.js";
 import { parseStoredPermissions } from "./admin_permissions.js";
-
-/** Default lower bound on password length (overridable via `PgAdminAccountsOptions#minPasswordLength`). */
-const DEFAULT_MIN_PASSWORD_LENGTH = 8;
-
-/**
- * Hard upper bound on password length. PBKDF2 preprocesses the whole input
- * before iterating, so accepting unbounded input would let a client burn server
- * CPU with megabyte-sized "passwords"; 1024 characters is far beyond any real
- * passphrase while keeping the preprocessing cost bounded.
- */
-const MAX_PASSWORD_LENGTH = 1024;
-
-/** Default number of rows returned by `listUsers` when `limit` is not specified. */
-const DEFAULT_LIST_LIMIT = 50;
-
-/** Salt and hash segments of the fallback dummy hash; see `dummyPasswordHash`. */
-const DUMMY_SALT_AND_HASH = "AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-
-/**
- * Normalizes a username (trim + lowercase). Applied at the service boundary in
- * `createUser`/`findByUsername`/`authenticate`/`updateUser`; see the module
- * JSDoc of `sqlite_admin_accounts.ts` for the cross-dialect rationale.
- */
-const normalizeUsername = (username: string): string => username.trim().toLowerCase();
-
-/**
- * Escapes LIKE pattern wildcard characters (`%`/`_`) and the escape character
- * itself (`\`) so user input in `listUsers`/`count` cannot widen the match
- * scope. Same convention as the admin panel's search (`AdminResource#searchWhere`);
- * duplicated locally so the accounts service does not depend on `AdminResource`.
- */
-const escapeLikePattern = (value: string): string =>
-	value.replace(/[\\%_]/g, (char) => `\\${char}`);
+import {
+	assertPasswordLength,
+	DEFAULT_LIST_LIMIT,
+	DEFAULT_MIN_PASSWORD_LENGTH,
+	DUMMY_SALT_AND_HASH,
+	escapeLikePattern,
+	MAX_PASSWORD_LENGTH,
+	normalizeUsername,
+	sanitizeExtraColumns,
+} from "./admin_accounts_core.js";
+import type {
+	AdminUserBaseRow,
+	AdminUserLockoutBaseRow,
+	AdminUserTotpBaseRow,
+	ReservedAdminUserColumnKey,
+} from "./admin_accounts_core.js";
 
 /**
  * The type of a Drizzle table with the columns required by `PgAdminAccounts`.
@@ -118,54 +102,6 @@ export type PgAdminUserRecordTable = PgTable<TableConfig> & {
 export type PgAdminUserRecord<TUsers extends PgAdminUserRecordTable> = TUsers["$inferSelect"];
 
 /**
- * Column keys owned and managed by `PgAdminAccounts`. They are excluded from
- * the extra-column input type (`PgAdminUserExtraInput`) and stripped from extra
- * input at runtime, so callers can never smuggle e.g. a `passwordHash` through
- * the extension mechanism. `failedAttempts`/`lockedUntil` are reserved here
- * even though they are optional columns (see `pgAdminUserLockoutColumns`):
- * when a table has them, only `authenticate` and `unlockUser` may write them.
- * `totpSecret`/`totpEnabledAt`/`totpLastUsedStep` are the same kind of
- * optional reservation for `pgAdminUserTotpColumns`: when present, only
- * `beginTotpEnrollment`/`confirmTotpEnrollment`/`verifyTotp`/`disableTotp` may
- * write them.
- */
-type ReservedAdminUserColumnKey =
-	| "id"
-	| "username"
-	| "passwordHash"
-	| "label"
-	| "isActive"
-	| "isSuperuser"
-	| "permissions"
-	| "lastLoginAt"
-	| "createdAt"
-	| "updatedAt"
-	| "failedAttempts"
-	| "lockedUntil"
-	| "totpSecret"
-	| "totpEnabledAt"
-	| "totpLastUsedStep";
-
-/** Runtime counterpart of `ReservedAdminUserColumnKey`, used to strip reserved keys from extra-column input. */
-const RESERVED_ADMIN_USER_COLUMN_KEYS: ReadonlySet<string> = new Set([
-	"id",
-	"username",
-	"passwordHash",
-	"label",
-	"isActive",
-	"isSuperuser",
-	"permissions",
-	"lastLoginAt",
-	"createdAt",
-	"updatedAt",
-	"failedAttempts",
-	"lockedUntil",
-	"totpSecret",
-	"totpEnabledAt",
-	"totpLastUsedStep",
-] satisfies ReservedAdminUserColumnKey[]);
-
-/**
  * The app-specific extra columns of an extended table, as insert input. For the
  * plain `pgAdminUsersTable()` table this resolves to an empty object; for an
  * extended table the app's extra NOT NULL columns become required on
@@ -175,24 +111,6 @@ export type PgAdminUserExtraInput<TUsers extends PgAdminUserRecordTable> = Omit<
 	TUsers["$inferInsert"],
 	ReservedAdminUserColumnKey
 >;
-
-/**
- * The contract-guaranteed base columns of an admin user row, with their
- * concrete data types. Used internally to read fields off rows of the generic
- * table (see `baseRow`).
- */
-type AdminUserBaseRow = {
-	id: string;
-	username: string;
-	passwordHash: string;
-	label: string | null;
-	isActive: boolean;
-	isSuperuser: boolean;
-	permissions: string;
-	lastLoginAt: number | null;
-	createdAt: number;
-	updatedAt: number;
-};
 
 /**
  * The structural contract for a table that additionally carries the opt-in
@@ -221,16 +139,6 @@ const hasLockoutColumns = <TUsers extends PgAdminUserRecordTable>(
 	"failedAttempts" in table && "lockedUntil" in table;
 
 /**
- * The lockout columns' concrete data types, read off a row of the generic
- * table the same way `AdminUserBaseRow` reads the base columns (see
- * `lockoutBaseRow`).
- */
-type AdminUserLockoutBaseRow = {
-	failedAttempts: number;
-	lockedUntil: number | null;
-};
-
-/**
  * The structural contract for a table that additionally carries the opt-in
  * TOTP columns (see `pgAdminUserTotpColumns`), following the same per-field
  * `AnyPgColumn<{...}>` idiom as `PgAdminUserLockoutRecordTable`. Checked at
@@ -253,38 +161,6 @@ const hasTotpColumns = <TUsers extends PgAdminUserRecordTable>(
 	table: TUsers,
 ): table is TUsers & PgAdminUserTotpRecordTable =>
 	"totpSecret" in table && "totpEnabledAt" in table && "totpLastUsedStep" in table;
-
-/**
- * The TOTP columns' concrete data types, read off a row of the generic table
- * the same way `AdminUserBaseRow`/`AdminUserLockoutBaseRow` do (see
- * `totpBaseRow`).
- */
-type AdminUserTotpBaseRow = {
-	totpSecret: string | null;
-	totpEnabledAt: number | null;
-	totpLastUsedStep: number | null;
-};
-
-/**
- * Copies extra-column input into a fresh record, dropping any reserved key.
- * The type level already excludes reserved keys (`PgAdminUserExtraInput`), so
- * this is a runtime backstop for callers that bypass the types.
- */
-const sanitizeExtraColumns = (extras: object): Record<string, unknown> => {
-	/**
-	 * `extras` arrives as a rest-destructured generic remainder, which TypeScript
-	 * does not relate to an index signature; the contract's tables are plain
-	 * column-value records, so `as` is used only here to read keys generically.
-	 */
-	const source = extras as Record<string, unknown>;
-	const sanitized: Record<string, unknown> = {};
-	for (const key of Object.keys(source)) {
-		if (!RESERVED_ADMIN_USER_COLUMN_KEYS.has(key)) {
-			sanitized[key] = source[key];
-		}
-	}
-	return sanitized;
-};
 
 /**
  * Opt-in failed-attempt lockout configuration, passed as
@@ -1025,16 +901,7 @@ export class PgAdminAccounts<
 
 	/** Validates password length against `minPasswordLength` and `MAX_PASSWORD_LENGTH`, throwing a clear message. */
 	private assertValidPassword(password: string): void {
-		if (password.length < this.minPasswordLength) {
-			throw new Error(
-				`PgAdminAccounts: password must be at least ${this.minPasswordLength} characters`,
-			);
-		}
-		if (password.length > MAX_PASSWORD_LENGTH) {
-			throw new Error(
-				`PgAdminAccounts: password must be at most ${MAX_PASSWORD_LENGTH} characters`,
-			);
-		}
+		assertPasswordLength("PgAdminAccounts", password, this.minPasswordLength);
 	}
 
 	/**
