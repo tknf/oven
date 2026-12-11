@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `leaseRenewalSeconds` to `{SQLite,Pg,MySql}DatabaseJobWorker` (`@tknf/oven/jobs`). While `perform` runs, the worker renews the row's claim, so a job that runs longer than `visibilityTimeoutSeconds` is no longer re-claimed and run again by another worker. Renewal is on by default (a third of the visibility timeout); `false` disables it.
 - `AdminPanel` (`@tknf/oven/admin`) now accepts `csrf: false` to state that CSRF is verified upstream, which silences the missing-CSRF warning.
 - Added the `authorize` option to `MailPreviewHandler` (`@tknf/oven/mailer`). A request it rejects gets `404 Not Found`.
+- Added `DurableObjectKeyValueStore` and `KeyValueDurableObject` (`@tknf/oven/cloudflare`): a strongly consistent `KeyValueStore` that routes each key to its own Durable Object and implements `AtomicFixedWindowCounter`, for `RateLimiter` on Cloudflare Workers.
+- Added the `allowNonAtomic` option to `RateLimiter` (`@tknf/oven/security`).
 
 ### Changed
 
@@ -31,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Constructing a `Logger` without the `redact` option is deprecated and now logs a one-time warning (`NullLogger` defaults to `redact: false`). The next major release will mask by default; pass `redact: false` to keep fields unmodified.
 - Omitting the `csrf` option of `AdminPanel` is deprecated. The next major release will require a `Csrf` instance or `false`.
 - Constructing `MailPreviewHandler` without `authorize` is deprecated and now logs a one-time warning. The next major release will require the option.
+- Constructing `RateLimiter` with a store that does not implement `AtomicFixedWindowCounter` (such as `CloudflareKVStore`) without `{ allowNonAtomic: true }` now logs a warning. The next major release will throw.
 
 ### Fixed
 

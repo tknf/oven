@@ -212,10 +212,13 @@ username, password }) => Promise<AdminIdentity | null>` (verify however
   `null`/`undefined` to skip rate limiting. `rateLimit` does not include
   `c.req.path` implicitly — pass a distinct `prefix` or include `c.req.path`
   when sharing one `RateLimiter` across routes, and place body-reading `keys`
-  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`
-  and `{SQLite,Pg,MySql}DatabaseKeyValueStore` implement
-  `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
-  `FileKeyValueStore` fall back to non-atomic `get` -> `set`.
+  callbacks after `hono/body-limit` and `csrf.verify`. `InMemoryKeyValueStore`,
+  `{SQLite,Pg,MySql}DatabaseKeyValueStore`, and `DurableObjectKeyValueStore`
+  implement `AtomicFixedWindowCounter`; `CloudflareKVStore`/`UpstashRedisStore`/
+  `FileKeyValueStore` fall back to non-atomic `get` -> `set`, and `RateLimiter`
+  warns for them unless constructed with `{ allowNonAtomic: true }`. On Cloudflare
+  Workers use `DurableObjectKeyValueStore` (export `KeyValueDurableObject` from
+  the Worker and bind it): KV rejects more than one write per second per key.
 - **Read the client IP with `clientIp(c, source)`, never a raw header.**
   `CF-Connecting-IP` / `X-Forwarded-For` are client-controlled unless a proxy
   overwrites them. Pick `{ source: "cloudflare" }` only behind Cloudflare,
