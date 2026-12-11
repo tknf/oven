@@ -7,9 +7,9 @@
  * dialect implementations).
  *
  * **Claim strategy, delivery guarantee, handling of unknown job names**: identical to
- * `sqlite_database_job_worker.ts`'s module JSDoc (the same algorithm is reused across
- * all three dialects without relying on dialect-specific features such as
- * `SELECT ... FOR UPDATE SKIP LOCKED`). rowsAffected is likewise counted from the
+ * `sqlite_database_job_worker.ts`'s module JSDoc by default (the same optimistic
+ * algorithm is reused across all three dialects). The opt-in `skipLocked` option
+ * claims with `SELECT ... FOR UPDATE SKIP LOCKED` instead (see `runOnce`). rowsAffected is likewise counted from the
  * length of the `.returning({ id })` row array (Postgres supports
  * `UPDATE ... RETURNING`, for the same reason as `PgModel#updateWhere`).
  *
@@ -21,6 +21,7 @@
  * `DatabaseJobWorkerOptions`/`DatabaseJobWorkerHooks` are dialect-independent types, so
  * they are imported and reused from `sqlite_database_job_worker.ts` (not redefined here).
  */
+import type { SQL } from "drizzle-orm";
 import { and, asc, eq, isNull, lt, lte, or } from "drizzle-orm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import { JobPayloadValidationError } from "./job.js";
@@ -32,6 +33,17 @@ import type {
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
 
 export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions };
+
+/** Options for `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker`. */
+export type LockingDatabaseJobWorkerOptions = DatabaseJobWorkerOptions & {
+	/**
+	 * Claim each row in a transaction with `SELECT ... FOR UPDATE SKIP LOCKED`
+	 * (PostgreSQL 9.5+, MySQL 8.0+) instead of the default optimistic conditional
+	 * `UPDATE`, so many concurrent workers do not compete for the same candidates.
+	 * Requires a driver that supports interactive transactions. Default `false`.
+	 */
+	skipLocked?: boolean;
+};
 
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300;
@@ -47,6 +59,14 @@ type ClaimCandidate = {
 	name: string;
 	payload: string;
 	attempts: number;
+};
+
+/** A candidate this worker claimed, with what `processClaimedRow` needs. */
+type ClaimedRow = {
+	candidate: ClaimCandidate;
+	registered: RegisteredJob;
+	claimedAt: number;
+	claimedAttempts: number;
 };
 
 /**
@@ -81,13 +101,14 @@ export class PgDatabaseJobWorker<
 	private readonly backoffSeconds: (attempt: number) => number;
 	private readonly visibilityTimeoutSeconds: number;
 	private readonly batchSize: number;
+	private readonly skipLocked: boolean;
 	private readonly hooks: DatabaseJobWorkerHooks;
 
 	constructor(
 		private readonly db: PgDatabase<TQueryResult, TSchema>,
 		private readonly table: PgJobRecordTable,
 		private readonly registry: JobRegistry,
-		options: DatabaseJobWorkerOptions = {},
+		options: LockingDatabaseJobWorkerOptions = {},
 		hooks: DatabaseJobWorkerHooks = {},
 	) {
 		this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
@@ -95,6 +116,7 @@ export class PgDatabaseJobWorker<
 		this.visibilityTimeoutSeconds =
 			options.visibilityTimeoutSeconds ?? DEFAULT_VISIBILITY_TIMEOUT_SECONDS;
 		this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
+		this.skipLocked = options.skipLocked ?? false;
 		this.hooks = hooks;
 	}
 
@@ -103,72 +125,107 @@ export class PgDatabaseJobWorker<
 	 * in `priority` ascending order (lower is higher priority), with `runAt` ascending
 	 * as the tiebreaker. Returns the number of rows successfully claimed and attempted
 	 * (including unknown jobs and errors; skipped rows are not counted).
+	 *
+	 * With `skipLocked: true`, each claim runs in its own transaction that selects the
+	 * next runnable row with `FOR UPDATE SKIP LOCKED`, so concurrent workers take
+	 * different rows instead of racing for the same candidates.
 	 */
 	async runOnce(): Promise<number> {
 		const now = Date.now();
 		const staleBefore = now - this.visibilityTimeoutSeconds * 1000;
 		const unclaimed = or(isNull(this.table.lockedAt), lt(this.table.lockedAt, staleBefore));
-
-		const candidates = await this.db
-			.select({
-				id: this.table.id,
-				name: this.table.name,
-				payload: this.table.payload,
-				attempts: this.table.attempts,
-			})
-			.from(this.table)
-			.where(and(isNull(this.table.failedAt), lte(this.table.runAt, now), unclaimed))
-			.orderBy(asc(this.table.priority), asc(this.table.runAt))
-			.limit(this.batchSize);
+		const runnable = and(isNull(this.table.failedAt), lte(this.table.runAt, now), unclaimed);
+		const candidates = (executor: PgDatabase<TQueryResult, TSchema>) =>
+			executor
+				.select({
+					id: this.table.id,
+					name: this.table.name,
+					payload: this.table.payload,
+					attempts: this.table.attempts,
+				})
+				.from(this.table)
+				.where(runnable)
+				.orderBy(asc(this.table.priority), asc(this.table.runAt));
 
 		let processed = 0;
-		for (const candidate of candidates) {
-			const releaseUniqueKey = this.table.uniqueKey ? { uniqueKey: null } : {};
-			const registered = this.registry.resolve(candidate.name);
-			if (!registered) {
-				const aborted = await this.db
-					.update(this.table)
-					.set({
-						failedAt: Date.now(),
-						lastError: `Aborted: unregistered job name "${candidate.name}"`,
-						...releaseUniqueKey,
-					})
-					.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed))
-					.returning({ id: this.table.id });
-				if (aborted.length !== 1) continue;
-
+		if (this.skipLocked) {
+			for (let i = 0; i < this.batchSize; i += 1) {
+				const settled = await this.db.transaction(async (tx) => {
+					const [candidate] = await candidates(tx).limit(1).for("update", { skipLocked: true });
+					return candidate === undefined
+						? undefined
+						: this.settleCandidate(tx, candidate, unclaimed);
+				});
+				if (settled === undefined) break;
+				if (settled === "skipped") continue;
 				processed += 1;
-				this.hooks.onUnknownJob?.(candidate.name);
-				continue;
+				if (settled !== "aborted") {
+					await this.processClaimedRow(
+						settled.candidate,
+						settled.registered,
+						settled.claimedAt,
+						settled.claimedAttempts,
+					);
+				}
 			}
+			return processed;
+		}
 
-			if (candidate.attempts >= this.maxAttempts) {
-				const aborted = await this.db
-					.update(this.table)
-					.set({
-						failedAt: Date.now(),
-						lockedAt: null,
-						lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
-						...releaseUniqueKey,
-					})
-					.where(
-						and(
-							eq(this.table.id, candidate.id),
-							isNull(this.table.failedAt),
-							eq(this.table.attempts, candidate.attempts),
-							unclaimed,
-						),
-					)
-					.returning({ id: this.table.id });
-				if (aborted.length === 1) processed += 1;
-				continue;
+		for (const candidate of await candidates(this.db).limit(this.batchSize)) {
+			const settled = await this.settleCandidate(this.db, candidate, unclaimed);
+			if (settled === "skipped") continue;
+			processed += 1;
+			if (settled !== "aborted") {
+				await this.processClaimedRow(
+					settled.candidate,
+					settled.registered,
+					settled.claimedAt,
+					settled.claimedAttempts,
+				);
 			}
+		}
 
-			const claimedAt = Date.now();
-			const claimedAttempts = candidate.attempts + 1;
-			const claimed = await this.db
+		return processed;
+	}
+
+	/**
+	 * Decides one candidate: dead-letters an unregistered name or an exhausted row
+	 * (`"aborted"`), or claims it by setting `lockedAt` and incrementing `attempts`.
+	 * Every update is conditional on the row still being unclaimed, so a row another
+	 * worker took first yields `"skipped"` (counted from the `.returning()` row count,
+	 * the same technique as `PgModel#updateWhere`).
+	 */
+	private async settleCandidate(
+		executor: PgDatabase<TQueryResult, TSchema>,
+		candidate: ClaimCandidate,
+		unclaimed: SQL | undefined,
+	): Promise<"skipped" | "aborted" | ClaimedRow> {
+		const releaseUniqueKey = this.table.uniqueKey ? { uniqueKey: null } : {};
+		const registered = this.registry.resolve(candidate.name);
+		if (!registered) {
+			const aborted = await executor
 				.update(this.table)
-				.set({ lockedAt: claimedAt, attempts: claimedAttempts })
+				.set({
+					failedAt: Date.now(),
+					lastError: `Aborted: unregistered job name "${candidate.name}"`,
+					...releaseUniqueKey,
+				})
+				.where(and(eq(this.table.id, candidate.id), isNull(this.table.failedAt), unclaimed))
+				.returning({ id: this.table.id });
+			if (aborted.length !== 1) return "skipped";
+			this.hooks.onUnknownJob?.(candidate.name);
+			return "aborted";
+		}
+
+		if (candidate.attempts >= this.maxAttempts) {
+			const aborted = await executor
+				.update(this.table)
+				.set({
+					failedAt: Date.now(),
+					lockedAt: null,
+					lastError: `Aborted: exceeded maxAttempts (${this.maxAttempts}) before completing`,
+					...releaseUniqueKey,
+				})
 				.where(
 					and(
 						eq(this.table.id, candidate.id),
@@ -178,19 +235,25 @@ export class PgDatabaseJobWorker<
 					),
 				)
 				.returning({ id: this.table.id });
-			/**
-			 * If another worker already claimed this row, the result is 0 rows (same
-			 * technique as `PgModel#updateWhere` — counting rowsAffected from the
-			 * `.returning()` row count). In that case, skip this row and move on to the
-			 * next candidate.
-			 */
-			if (claimed.length !== 1) continue;
-
-			processed += 1;
-			await this.processClaimedRow(candidate, registered, claimedAt, claimedAttempts);
+			return aborted.length === 1 ? "aborted" : "skipped";
 		}
 
-		return processed;
+		const claimedAt = Date.now();
+		const claimedAttempts = candidate.attempts + 1;
+		const claimed = await executor
+			.update(this.table)
+			.set({ lockedAt: claimedAt, attempts: claimedAttempts })
+			.where(
+				and(
+					eq(this.table.id, candidate.id),
+					isNull(this.table.failedAt),
+					eq(this.table.attempts, candidate.attempts),
+					unclaimed,
+				),
+			)
+			.returning({ id: this.table.id });
+		if (claimed.length !== 1) return "skipped";
+		return { candidate, registered, claimedAt, claimedAttempts };
 	}
 
 	/**
