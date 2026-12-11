@@ -13,7 +13,10 @@ jobs:
     name: Publish to npm
     runs-on: ubuntu-latest
     permissions:
-      # Required for npm provenance (OIDC).
+      # Required for npm Trusted Publishing and provenance (OIDC). pnpm
+      # exchanges the GitHub OIDC token for a short-lived npm token, so the
+      # workflow holds no long-lived registry credential. The trusted
+      # publisher (tknf/oven, release.yml) is configured on npmjs.com.
       id-token: write
       contents: read
     # Mirror CI's MySQL service so the release's own test run exercises the
@@ -34,17 +37,24 @@ jobs:
           --health-timeout=5s
           --health-retries=15
     steps:
-      - uses: actions/checkout@v7
+      # Actions are pinned to commit SHAs: a moved tag must not run new code
+      # in a job that can publish. Dependabot security updates bump the pins.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Provides the npm registry auth scaffolding (.npmrc + NODE_AUTH_TOKEN).
-      - uses: actions/setup-node@v6
+      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - uses: voidzero-dev/setup-vp@v1
-        with:
           cache: true
+
+      - name: Verify the tag matches package.json
+        run: |
+          expected="v$(node -p 'require("./package.json").version')"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $expected" >&2
+            exit 1
+          fi
 
       - name: Install dependencies
         run: vp install --frozen-lockfile
@@ -65,5 +75,3 @@ jobs:
 
       - name: Publish
         run: vp pm publish --access public --no-git-checks --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

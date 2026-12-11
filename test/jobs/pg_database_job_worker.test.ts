@@ -826,4 +826,58 @@ describe("PgDatabaseJobWorker", () => {
 			).toThrow("leaseRenewalSeconds must be a positive number or false");
 		});
 	});
+
+	describe("skipLocked", () => {
+		const buildRegistry = (calls: string[]) => {
+			class GreetJob extends Job<GreetJobPayload> {
+				readonly name = "greet";
+				async perform(payload: GreetJobPayload): Promise<void> {
+					calls.push(payload.name);
+				}
+			}
+			const registry = new JobRegistry();
+			registry.register(new GreetJob());
+			return registry;
+		};
+
+		test("claims rows in priority order, dead-letters unknown names, and stops when none remain", async () => {
+			const calls: string[] = [];
+			const registry = buildRegistry(calls);
+			await insertJob({ name: "greet", payload: JSON.stringify({ name: "second" }), priority: 5 });
+			await insertJob({ name: "greet", payload: JSON.stringify({ name: "first" }), priority: 0 });
+			const unknown = await insertJob({ name: "missing", payload: "{}", priority: 10 });
+			const onUnknownJob = vi.fn();
+
+			const worker = new PgDatabaseJobWorker(
+				ctx.db,
+				schema.jobs,
+				registry,
+				{ skipLocked: true },
+				{ onUnknownJob },
+			);
+
+			expect(await worker.runOnce()).toBe(3);
+			expect(calls).toEqual(["first", "second"]);
+			expect(onUnknownJob).toHaveBeenCalledWith("missing");
+			expect(await retrieveJob(unknown)).toMatchObject({ failedAt: expect.any(Number) });
+			expect(await worker.runOnce()).toBe(0);
+		});
+
+		test("concurrent workers never run the same row twice", async () => {
+			const calls: string[] = [];
+			const registry = buildRegistry(calls);
+			for (let i = 0; i < 6; i += 1) {
+				await insertJob({ name: "greet", payload: JSON.stringify({ name: `job-${i}` }) });
+			}
+			const options = { skipLocked: true, batchSize: 4 };
+
+			const counts = await Promise.all([
+				new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce(),
+				new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce(),
+			]);
+
+			expect(counts[0] + counts[1]).toBe(6);
+			expect([...calls].sort()).toEqual(["job-0", "job-1", "job-2", "job-3", "job-4", "job-5"]);
+		});
+	});
 });

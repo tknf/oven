@@ -1,6 +1,7 @@
 /**
  * Public entry point for `@tknf/oven/security`.
  */
+export * from "./client_ip.js";
 export * from "./csrf.js";
 export * from "./encrypter.js";
 export * from "./idempotency_keys.js";
