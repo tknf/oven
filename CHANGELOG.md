@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `validateUploadedFileContent` (`@tknf/oven/form`), an async `validateUploadedFile` that also checks the file's magic bytes, so a file whose declared `file.type` is spoofed (for example HTML sent as `image/png`) fails `allowedMimeTypes`.
 - Added the `allowedOrigins` option to `WebSocketHandler#middleware` (`@tknf/oven/realtime`; `WebSocketMiddlewareOptions`, `WebSocketOriginPolicy`). It rejects an upgrade whose `Origin` is not allowed with `403`, which prevents Cross-Site WebSocket Hijacking.
 - Added the `purpose` option to `Encrypter#encrypt` and `#decrypt` (`@tknf/oven/security`; `EncryptOptions`). With it, values use a `v1.` format with an HKDF-SHA256 key and the purpose bound as AES-GCM additional authenticated data, so a value encrypted for one purpose does not decrypt under another. `decrypt` still reads values in the previous format.
+- The npm package now includes `docs/`, the agent skill under `skills/oven/`, `CHANGELOG.md`, `SECURITY.md`, and an `llms.txt` index, so `node_modules/@tknf/oven/` holds the guides for the installed version. README describes installing the skill for Claude Code as well as Codex.
 
 ### Changed
 

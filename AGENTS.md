@@ -64,7 +64,7 @@ or subpath export, update all affected surfaces in the same change:
 
 - Update the relevant guide under `docs/`, including its minimal example, common
   tasks, and gotchas. For a new subpath export, add a dedicated guide and update
-  the index and coverage map in `docs/README.md`.
+  the index and coverage map in `docs/README.md` and the package index `llms.txt`.
 - Update the affected files under `skills/oven/references/`: API-specific
   caveats and security defaults belong in `gotchas.md`, exports in `subpaths.md`,
   and test guidance in `testing.md`. Change `skills/oven/SKILL.md` only when its

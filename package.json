@@ -26,7 +26,12 @@
 		"oven": "./dist/cli/index.js"
 	},
 	"files": [
-		"dist"
+		"dist",
+		"docs",
+		"skills",
+		"llms.txt",
+		"CHANGELOG.md",
+		"SECURITY.md"
 	],
 	"type": "module",
 	"sideEffects": false,
