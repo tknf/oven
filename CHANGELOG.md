@@ -16,11 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added `needsRehash(stored, { iterations? })` (`@tknf/oven/auth`), which reports whether a stored password hash was made with other settings. `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now re-hashes such a password with its `iterations` option after a successful login.
 - Added view model types for every `AdminPanel` screen (`AdminViewModel`, `AdminViewModelMap`, `AdminPageViewBase`, `AdminResourceRowView`, ...; `@tknf/oven/admin`). Each handler now builds a view model that is safe to serialize as JSON and passes only that to the renderer; the built-in HTML is unchanged.
 - Added `FormBinding#toJSON()` (`@tknf/oven/form`), which serializes the bound fields and the whole-form errors.
+- Added `ttlSeconds` and `absoluteTimeoutSeconds` to `CookieSessionStorage` (`@tknf/oven/session`). When either is set, the signed payload carries issue and expiry times (a `v1.`-prefixed format) and `get` treats an expired cookie as empty; a cookie in the previous format is accepted once and re-issued in the new format. Without them, the format and behavior are unchanged.
 
 ### Changed
 
 - `AdminAccountsUsersListView`'s `rows` (`@tknf/oven/admin`) now accepts `AdminAccountsUserListItem`, the listed fields of `AdminAccountsUserRow` without `passwordHash`. A full row is still accepted.
 - Declared `engines.node` as `>=22.12.0` (the minimum required by Hono 5) and added Node 24 to CI. README and `SECURITY.md` now name the current `4.x` release line.
+- `SessionAccessor` (`@tknf/oven/session`) and `RememberToken` (`@tknf/oven/auth`) now log a one-time `console.warn` when they set a cookie without the `Secure` attribute on an `https:` request. Unlike the existing `NODE_ENV` check, this also fires on Cloudflare Workers.
+
+### Deprecated
+
+- Leaving the cookie `secure` option unset on a `SessionStorage` or `RememberToken` is deprecated. The next major release will require it to be set explicitly.
 
 ### Fixed
 

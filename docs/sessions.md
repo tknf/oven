@@ -199,7 +199,12 @@ data after the destroy `Set-Cookie` has already gone out.
 - **`secure` is not on by default** on the session cookie. In production,
   pass `secure: true` explicitly to your `SessionStorage` constructor's
   cookie options — leaving it unset only avoids breaking local HTTP
-  development, it is not a safe production default. When deploying behind
+  development, it is not a safe production default. `SessionAccessor` logs a
+  one-time `console.warn` when it sets a cookie without `Secure` on an
+  `https:` request (this also works on Cloudflare Workers, where `NODE_ENV` is
+  usually absent); a deployment that terminates TLS in front of an `http:` app
+  is not detected. Leaving `secure` unset is deprecated, and a future major
+  release will require the option. When deploying behind
   subdomains on HTTPS, name the cookie `__Host-session` (with `secure: true`,
   `path: "/"`, and no `domain`) to prevent cookie tossing from untrusted
   subdomains.
@@ -242,10 +247,20 @@ data after the destroy `Set-Cookie` has already gone out.
   plaintext. Keep only non-secret data there; if you need to store
   something sensitive, use a KV/DB-backed storage and keep just the id in
   the cookie.
-- **`CookieSessionStorage` sessions cannot be revoked server-side.** The
-  signed payload carries no expiry, and `destroy` only returns a cookie that
-  clears the browser's copy; a copied cookie stays valid until the secret is
-  rotated. Use a KV/DB-backed storage when logout must invalidate the session.
+- **`CookieSessionStorage` sessions cannot be revoked server-side.** `destroy`
+  only returns a cookie that clears the browser's copy; a copied cookie stays
+  valid until it expires or the secret is rotated, even after logout. Without
+  `ttlSeconds` or `absoluteTimeoutSeconds`, the signed payload has no expiry
+  at all (the cookie's `maxAge` is only an instruction to the browser). Set
+  them to sign the issue and expiry times into the payload (`v1.` format):
+  `ttlSeconds` expires a cookie that was not re-issued in time (re-issue
+  happens on `commit`, which `SessionAccessor` runs only when the session
+  changed), and `absoluteTimeoutSeconds` caps the lifetime from creation or
+  `regenerate()`. After you enable them, a cookie in the old format is
+  accepted once and re-issued in the new format with a lifetime starting
+  then. Combine with `Guard`'s `stamp` to revoke sessions on credential
+  changes, and use a KV/DB-backed storage when logout must invalidate the
+  session.
 - **Auto-commit is incompatible with `stream: true` rendering** (see
   `SessionAccessor`'s JSDoc). If you stream a response, call
   `storage.commit()` explicitly before you start streaming — headers must

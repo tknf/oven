@@ -57,3 +57,32 @@ export const warnInsecureCookieInProduction = (
 		`${context}: cookie's secure attribute is not set. Set secure: true explicitly in production.`,
 	);
 };
+
+/** Separate once-per-`context` guard for `warnInsecureCookieOverHttps`. */
+const warnedHttpsContexts = new Set<string>();
+
+/**
+ * Warns once per `context` via `console.warn` when a cookie without the
+ * `Secure` attribute is set on the response to an `https:` request. Unlike
+ * `warnInsecureCookieInProduction`, it needs no `process`, so it also fires on
+ * Cloudflare Workers. A deployment that terminates TLS in front of an `http:`
+ * app is not detected (the request URL is `http:` there).
+ */
+export const warnInsecureCookieOverHttps = (
+	hasSecureAttribute: boolean,
+	requestUrl: string,
+	context: string,
+): void => {
+	if (hasSecureAttribute) return;
+	if (warnedHttpsContexts.has(context)) return;
+	if (!requestUrl.startsWith("https:")) return;
+
+	warnedHttpsContexts.add(context);
+	console.warn(
+		`${context}: a cookie without the Secure attribute was set on an HTTPS request. Set secure: true (a future major release will require the option).`,
+	);
+};
+
+/** Whether a serialized `Set-Cookie` value carries the `Secure` attribute. */
+export const hasSecureAttribute = (setCookie: string): boolean =>
+	/;\s*secure\s*(?:;|$)/i.test(setCookie);
