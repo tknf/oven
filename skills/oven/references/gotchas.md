@@ -167,9 +167,10 @@
   `toUploadedFileFormErrors(result, field)` into `FormError[]`;
   `localizeUploadedFileError` accepts each batch entry directly.
 - **CSRF is not automatic on `AdminPanel`** — inject a `Csrf` instance so write
-  routes are verified. Without it, a one-time `console.warn` fires on the first
-  unsafe request; the `accounts` option requires `csrf` (the constructor
-  throws).
+  routes are verified, or pass `csrf: false` when CSRF is verified upstream.
+  When omitted, a one-time `console.warn` fires on the first unsafe request
+  (omission is deprecated; the next major will require `Csrf` or `false`); the
+  `accounts` option requires a `Csrf` (the constructor throws).
 - **`AdminPanel`'s header user-tools block is opt-in** — inject
   `userTools: (c) => ({ greeting?, links? })` to render a greeting plus links
   (e.g. "View site" / "Log out") in the header. Omit it and nothing renders
@@ -257,6 +258,14 @@ bodyLimitBytes })`) ahead of every request-processing middleware, including
   timeout, and header-injection validation are inherited. See `docs/mailer.md`'s
   complete `ResendMailer` example for a copy-paste starting point (field
   mapping, Base64 attachment encoding, `ScopedValueAccessor` API-key wiring).
+- **Gate `MailPreviewHandler` with `authorize`** (for example
+  `() => import.meta.env.DEV`); a rejected request gets `404`. Without it the
+  previews are public and a one-time `console.warn` fires (omission is
+  deprecated; the next major will require `authorize`).
+- **Construct loggers with `redact: true`** (`new ConsoleLogger(fields, { redact: true })`).
+  Masking matches key names and recurses into plain objects and arrays. Omitting
+  `redact` logs fields unmasked with a one-time warning (deprecated; the next
+  major will mask by default).
 - **`@tknf/oven/admin` also ships operator accounts to back `auth`** —
   `SQLiteAdminAccounts`/`PgAdminAccounts`/`MySqlAdminAccounts` over a shipped
   users table (`sqliteAdminUsersTable()` etc., or spread
@@ -551,6 +560,9 @@ code)` (verifies against the pending secret, only then sets
   integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
   `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` renews a running job's `lockedAt` every
+  `leaseRenewalSeconds` (default a third of `visibilityTimeoutSeconds`; `false`
+  disables it), so a long job is not re-claimed while its worker is alive.
   `{Pg,MySql}DatabaseJobWorker` claim optimistically by default; pass
   `skipLocked: true` for `FOR UPDATE SKIP LOCKED` claims when many workers share
   a table (needs interactive transactions and a connection pool).
