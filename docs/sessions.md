@@ -199,7 +199,12 @@ data after the destroy `Set-Cookie` has already gone out.
 - **`secure` is not on by default** on the session cookie. In production,
   pass `secure: true` explicitly to your `SessionStorage` constructor's
   cookie options — leaving it unset only avoids breaking local HTTP
-  development, it is not a safe production default. When deploying behind
+  development, it is not a safe production default. `SessionAccessor` logs a
+  one-time `console.warn` when it sets a cookie without `Secure` on an
+  `https:` request (this also works on Cloudflare Workers, where `NODE_ENV` is
+  usually absent); a deployment that terminates TLS in front of an `http:` app
+  is not detected. Leaving `secure` unset is deprecated, and a future major
+  release will require the option. When deploying behind
   subdomains on HTTPS, name the cookie `__Host-session` (with `secure: true`,
   `path: "/"`, and no `domain`) to prevent cookie tossing from untrusted
   subdomains.

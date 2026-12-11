@@ -30,7 +30,10 @@ import type { CookieOptions } from "hono/utils/cookie";
 import { decodeBase64Url } from "../support/base64url.js";
 import { constantTimeEqual } from "../support/constant_time.js";
 import { CookieAccessor } from "../support/cookie.js";
-import { warnInsecureCookieInProduction } from "../support/cookie_security_warning.js";
+import {
+	warnInsecureCookieInProduction,
+	warnInsecureCookieOverHttps,
+} from "../support/cookie_security_warning.js";
 import type { KeyValueStore } from "../kv/key_value_store.js";
 import { constantTimeStringEqual, deriveCredentialStamp } from "./credential_stamp.js";
 import {
@@ -207,6 +210,8 @@ export class RememberToken<E extends Env> {
 	private readonly ttlSeconds: number;
 	private readonly prefix: string;
 	private readonly cookie: CookieAccessor;
+	/** Whether the cookie is set with `Secure` (for `warnInsecureCookieOverHttps`). */
+	private readonly secureCookie: boolean;
 	private readonly fingerprint?: RememberTokenOptions["fingerprint"];
 	private readonly rotationGraceSeconds: number;
 
@@ -232,6 +237,7 @@ export class RememberToken<E extends Env> {
 			...options.cookie,
 		};
 		warnInsecureCookieInProduction(cookieOptions.secure, "RememberToken");
+		this.secureCookie = cookieOptions.secure === true;
 		this.cookie = new CookieAccessor({
 			name: options.cookieName ?? DEFAULT_COOKIE_NAME,
 			options: cookieOptions,
@@ -271,6 +277,7 @@ export class RememberToken<E extends Env> {
 		};
 		await this.store.set(`${this.prefix}${selector}`, JSON.stringify(stored), this.ttlSeconds);
 		this.cookie.set(c, `${selector}.${validator}`);
+		warnInsecureCookieOverHttps(this.secureCookie, c.req.url, "RememberToken");
 	};
 
 	/** Issues a new token for `identity`, saving it to the store and writing it to the cookie. */
