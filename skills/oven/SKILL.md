@@ -5,8 +5,8 @@ description: Build or modify SSR full-stack applications that import `@tknf/oven
 
 # Building with oven (`@tknf/oven`)
 
-oven is a thin convention layer over [Hono](https://hono.dev) for server-rendered
-full-stack apps (Hono + Hono/JSX SSR + Turbo/Stimulus). It is runtime- and
+oven is a full-stack framework built directly on [Hono](https://hono.dev) for
+server-rendered apps (Hono + Hono/JSX SSR + Turbo/Stimulus). It is runtime- and
 backend-agnostic; platform code (Cloudflare Workers, Node) lives behind subpath
 exports. When writing oven code, follow the four design principles and verify
 API shapes against the installed package rather than guessing.
@@ -86,10 +86,13 @@ each other's models and schemas; there is no app registry or discovery, so
 
 ## Design principles (internalize these)
 
-1. **Thin wrapper over Hono.** Use oven conventions for application structure
-   and Hono primitives at their documented integration boundaries. The deliberate
-   CSRF replacement is token-based instead of Origin-only. Hono's documentation
-   applies to the Hono APIs used by those boundaries.
+1. **Build on Hono, unmodified.** Routing, middleware, and rendering are Hono's;
+   oven adds the full-stack parts (sessions, auth, forms, models, jobs, mail,
+   realtime, admin) as subpath exports of one package. Use oven conventions for
+   application structure and Hono primitives at their documented integration
+   boundaries. The deliberate CSRF replacement is token-based instead of
+   Origin-only. Hono's documentation applies to the Hono APIs used by those
+   boundaries.
 2. **Classes for behavior, plain Hono for routes.** Model, SessionStorage,
    Storage, Mailer, ContextAccessor, and the rest are an abstract base class plus a
    concrete subclass that implements a few methods. Routes are plain Hono apps
