@@ -146,6 +146,7 @@ const worker = new SQLiteDatabaseJobWorker(
     maxAttempts: 5,
     backoffSeconds: (attempt) => Math.min(3600, 30 * 2 ** (attempt - 1)), // default shown explicitly
     visibilityTimeoutSeconds: 300,
+    leaseRenewalSeconds: 100, // default: a third of visibilityTimeoutSeconds
     batchSize: 10,
   },
   {
@@ -274,6 +275,12 @@ handler.
   once `visibilityTimeoutSeconds` elapses if a worker crashed between
   finishing `perform` and deleting the row. Either path can re-run the same
   payload.
+- **A running DB job renews its claim.** While `perform` runs, the worker moves
+  the row's `lockedAt` forward every `leaseRenewalSeconds` (default: a third of
+  `visibilityTimeoutSeconds`), so a job that runs longer than the timeout is not
+  re-claimed by another worker. A worker that stops renewing (a crash, or a
+  blocked event loop for longer than the timeout) still loses the row. Pass
+  `leaseRenewalSeconds: false` to disable renewal.
 - **`InlineJobQueue` is for development and tests, not production.** It
   never actually waits `delaySeconds` (only validates it) and runs
   synchronously with no retry/backoff — every failure propagates straight

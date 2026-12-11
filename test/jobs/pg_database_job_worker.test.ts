@@ -757,4 +757,73 @@ describe("PgDatabaseJobWorker", () => {
 		expect(remaining).toHaveLength(2);
 		expect(remaining.every((r) => r.failedAt !== null)).toBe(true);
 	});
+
+	describe("lease renewal", () => {
+		/** Waits (on real timers) until `condition` holds. */
+		const until = (condition: () => Promise<boolean>): Promise<void> =>
+			vi.waitFor(async () => {
+				if (!(await condition())) throw new Error("condition was not met");
+			});
+
+		const buildSlowJob = () => {
+			const releases: Array<() => void> = [];
+			let runs = 0;
+			class SlowJob extends Job<GreetJobPayload> {
+				readonly name = "slow";
+				async perform(): Promise<void> {
+					runs += 1;
+					await new Promise<void>((resolve) => releases.push(resolve));
+				}
+			}
+			const registry = new JobRegistry();
+			registry.register(new SlowJob());
+			return { registry, releases, runs: () => runs };
+		};
+
+		test("renews the claim while perform runs, so another worker does not re-claim it", async () => {
+			const { registry, releases, runs } = buildSlowJob();
+			const id = await insertJob({ name: "slow", payload: JSON.stringify({ name: "Taro" }) });
+			const options = { visibilityTimeoutSeconds: 30 };
+			const first = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 1);
+
+			for (let step = 0; step < 4; step += 1) {
+				const before = (await retrieveJob(id))?.lockedAt ?? 0;
+				await vi.advanceTimersByTimeAsync(10_000);
+				await until(async () => ((await retrieveJob(id))?.lockedAt ?? 0) > before);
+			}
+			const other = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options);
+			expect(await other.runOnce()).toBe(0);
+
+			releases[0]?.();
+			expect(await first).toBe(1);
+			expect(await retrieveJob(id)).toBeUndefined();
+			expect(runs()).toBe(1);
+		});
+
+		test("leaseRenewalSeconds: false lets another worker re-claim a job past the timeout", async () => {
+			const { registry, releases, runs } = buildSlowJob();
+			await insertJob({ name: "slow", payload: JSON.stringify({ name: "Taro" }) });
+			const options = { visibilityTimeoutSeconds: 30, leaseRenewalSeconds: false } as const;
+			const first = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 1);
+
+			await vi.advanceTimersByTimeAsync(31_000);
+			const second = new PgDatabaseJobWorker(ctx.db, schema.jobs, registry, options).runOnce();
+			await until(async () => releases.length === 2);
+
+			expect(runs()).toBe(2);
+			for (const release of releases) release();
+			await Promise.all([first, second]);
+		});
+
+		test("rejects a non-positive leaseRenewalSeconds", () => {
+			expect(
+				() =>
+					new PgDatabaseJobWorker(ctx.db, schema.jobs, new JobRegistry(), {
+						leaseRenewalSeconds: 0,
+					}),
+			).toThrow("leaseRenewalSeconds must be a positive number or false");
+		});
+	});
 });

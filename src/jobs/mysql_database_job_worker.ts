@@ -40,6 +40,7 @@ import type {
 	DatabaseJobWorkerOptions,
 } from "./sqlite_database_job_worker.js";
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
+import { resolveLeaseRenewalMs, startLeaseRenewal } from "./lease_renewal.js";
 
 export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions };
 
@@ -109,6 +110,7 @@ export class MySqlDatabaseJobWorker<
 	private readonly backoffSeconds: (attempt: number) => number;
 	private readonly visibilityTimeoutSeconds: number;
 	private readonly batchSize: number;
+	private readonly leaseRenewalMs: number | undefined;
 	private readonly hooks: DatabaseJobWorkerHooks;
 
 	constructor(
@@ -123,6 +125,10 @@ export class MySqlDatabaseJobWorker<
 		this.visibilityTimeoutSeconds =
 			options.visibilityTimeoutSeconds ?? DEFAULT_VISIBILITY_TIMEOUT_SECONDS;
 		this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
+		this.leaseRenewalMs = resolveLeaseRenewalMs(
+			options.leaseRenewalSeconds,
+			this.visibilityTimeoutSeconds,
+		);
 		this.hooks = hooks;
 	}
 
@@ -295,20 +301,38 @@ export class MySqlDatabaseJobWorker<
 			return;
 		}
 
+		const renewal = startLeaseRenewal(claimedAt, this.leaseRenewalMs, async (current, next) => {
+			const result = await this.db
+				.update(this.table)
+				.set({ lockedAt: next })
+				.where(
+					and(
+						eq(this.table.id, candidate.id),
+						eq(this.table.lockedAt, current),
+						eq(this.table.attempts, claimedAttempts),
+					),
+				);
+			return this.rowsAffectedFrom(result) === 1;
+		});
+		let lease = claimedAt;
 		try {
-			await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			try {
+				await (registered.execute ? registered.execute(validated) : registered.perform(validated));
+			} finally {
+				lease = await renewal.stop();
+			}
 			await this.db
 				.delete(this.table)
 				.where(
 					and(
 						eq(this.table.id, candidate.id),
-						eq(this.table.lockedAt, claimedAt),
+						eq(this.table.lockedAt, lease),
 						eq(this.table.attempts, claimedAttempts),
 					),
 				);
 		} catch (error) {
 			this.hooks.onJobError?.(candidate.name, error);
-			await this.markFailure(candidate, error, claimedAt, claimedAttempts);
+			await this.markFailure(candidate, error, lease, claimedAttempts);
 		}
 	}
 

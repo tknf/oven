@@ -534,6 +534,9 @@ code)` (verifies against the pending secret, only then sets
   integrates `ETag`/`Last-Modified` conditional `304` responses and single-byte
   `Range`/`If-Range` (`206`/`416`), and cancels unused streams on `HEAD`/`304`/`416`.
 - **Job delivery is at-least-once** — make `Job#perform` idempotent.
+  `{SQLite,Pg,MySql}DatabaseJobWorker` renews a running job's `lockedAt` every
+  `leaseRenewalSeconds` (default a third of `visibilityTimeoutSeconds`; `false`
+  disables it), so a long job is not re-claimed while its worker is alive.
   `InlineJobQueue` is for dev/tests only. `{SQLite,Pg,MySql}DatabaseJobQueue#with(tx)`
   returns a transaction-bound queue sharing the same options and ID generator so
   domain writes and enqueues commit or roll back atomically. `EnqueueOptions#uniqueKey`
