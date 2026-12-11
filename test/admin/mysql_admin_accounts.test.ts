@@ -27,7 +27,7 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import { migrate } from "drizzle-orm/mysql2/migrator";
 import { createConnection } from "mysql2/promise";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { LastActiveSuperuserError } from "../../src/admin/admin_accounts_errors.js";
 import { MySqlAdminAccounts } from "../../src/admin/mysql_admin_accounts.js";
 import type {
@@ -126,6 +126,20 @@ describe.skipIf(!OVEN_MYSQL_TEST_URL)("MySqlAdminAccounts", () => {
 		await expect(users.createUser({ username: "bob", password: "abc" })).rejects.toThrow(
 			"password must be at least 4 characters",
 		);
+	});
+
+	test("authenticate verifies an unknown username against a hash with the configured iterations", async () => {
+		const users = new MySqlAdminAccounts(ctx.db, schema.adminUsers, { iterations: 1_234 });
+		const deriveBits = vi.spyOn(crypto.subtle, "deriveBits");
+		onTestFinished(() => deriveBits.mockRestore());
+
+		expect(await users.authenticate({ username: "nobody", password: "whatever-123" })).toBeNull();
+		expect(await users.authenticate({ username: "nobody", password: "whatever-123" })).toBeNull();
+
+		const iterations = deriveBits.mock.calls.map(([algorithm]) =>
+			typeof algorithm === "object" && "iterations" in algorithm ? algorithm.iterations : undefined,
+		);
+		expect(iterations).toEqual([1_234, 1_234, 1_234]);
 	});
 
 	test("createUser rejects a password longer than 1024 characters", async () => {

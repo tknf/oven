@@ -109,16 +109,8 @@ const MAX_PASSWORD_LENGTH = 1024;
 /** Default number of rows returned by `listUsers` when `limit` is not specified. */
 const DEFAULT_LIST_LIMIT = 50;
 
-/**
- * Fixed dummy hash verified against when `authenticate` finds no matching user,
- * so PBKDF2 always runs and response time does not reveal whether an account
- * exists (see `verifyPassword`'s JSDoc in `auth/password.ts`). Pre-generated
- * once with `hashPassword` from a random throwaway password at the default
- * iteration count (100,000), so its verification cost is comparable to a real
- * stored hash.
- */
-const DUMMY_PASSWORD_HASH =
-	"pbkdf2$100000$h1ah0/bBaoq/zeThpnMBqw==$5EnlJn1FFicLwImnsBGYSstP2yzJqe3BzB3H0khohuc=";
+/** Salt and hash segments of the fallback dummy hash; see `dummyPasswordHash`. */
+const DUMMY_SALT_AND_HASH = "AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /**
  * Normalizes a username (trim + lowercase). Applied at the service boundary in
@@ -414,6 +406,19 @@ export class MySqlAdminAccounts<
 > {
 	private readonly idGenerator: IdGenerator;
 	private readonly iterations: number | undefined;
+	/**
+	 * Hash verified against when `authenticate` finds no matching user, so
+	 * PBKDF2 always runs and response time does not reveal whether an account
+	 * exists (see `verifyPassword`'s JSDoc in `auth/password.ts`). Generated
+	 * lazily from a random throwaway password with this instance's `iterations`,
+	 * so its verification cost matches a hash stored by this instance. The
+	 * promise is memoized, so only the first lookup of an unknown user pays the
+	 * extra hashing cost. When the runtime rejects the iteration count (workerd
+	 * caps PBKDF2 at 100,000), hashing fails; the fallback keeps the same
+	 * iteration count, so `verifyPassword` fails the same way it does for a
+	 * stored hash instead of `authenticate` throwing only for unknown users.
+	 */
+	private dummyPasswordHash: Promise<string> | undefined;
 	private readonly minPasswordLength: number;
 	private readonly lockout: MySqlAdminAccountsLockoutOptions | undefined;
 	/**
@@ -538,7 +543,7 @@ export class MySqlAdminAccounts<
 	 * Verifies a username/password pair and returns the user row on success,
 	 * `null` on any failure. Failure modes are indistinguishable by timing as
 	 * far as this method controls: when no user matches, `verifyPassword` still
-	 * runs against a fixed dummy hash (account-enumeration defense per
+	 * runs against a dummy hash hashed with this instance's `iterations` (account-enumeration defense per
 	 * `auth/password.ts`); when the user exists, the hash is verified BEFORE the
 	 * `isActive` check (and before the lockout check below), so an inactive or
 	 * locked account costs the same as an active, unlocked one.
@@ -577,7 +582,10 @@ export class MySqlAdminAccounts<
 		if (credentials.password.length > MAX_PASSWORD_LENGTH) return null;
 		const row = await this.findByUsername(credentials.username);
 		if (row === undefined) {
-			await verifyPassword(credentials.password, DUMMY_PASSWORD_HASH);
+			this.dummyPasswordHash ??= this.hash(crypto.randomUUID()).catch(
+				() => `pbkdf2$${this.iterations}$${DUMMY_SALT_AND_HASH}`,
+			);
+			await verifyPassword(credentials.password, await this.dummyPasswordHash);
 			return null;
 		}
 		const base = this.baseRow(row);

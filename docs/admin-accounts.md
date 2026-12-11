@@ -576,8 +576,9 @@ await accounts.disableTotp(user.id);
   user lookup or hashing — so unauthenticated input cannot burn PBKDF2
   preprocessing CPU.
 - **`authenticate` is enumeration-safe.** When no user matches, it
-  still runs `verifyPassword` against a fixed dummy hash so PBKDF2
-  always does the same work; when the user exists, the hash is verified
+  still runs `verifyPassword` against a dummy hash generated with the
+  instance's `iterations`, so PBKDF2 does the same work for an unknown
+  username as for a stored hash; when the user exists, the hash is verified
   *before* the `isActive` check (and, with `lockout` configured, before
   the lock check too), so an inactive or locked account costs the same
   as an active, unlocked one. Every failure returns the same `null` —
