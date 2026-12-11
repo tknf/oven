@@ -10,7 +10,10 @@ import { PGlite } from "@electric-sql/pglite";
 import { bigint, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
-import type { PgSessionRecordTable } from "../../src/session/pg_database_session_storage.js";
+import type {
+	PgSessionCreatedAtRecordTable,
+	PgSessionRecordTable,
+} from "../../src/session/pg_database_session_storage.js";
 import { PgDatabaseSessionStorage } from "../../src/session/pg_database_session_storage.js";
 import { Session } from "../../src/session/session.js";
 
@@ -25,6 +28,14 @@ const sessionsTable = pgTable("sessions", {
 	data: text("data").notNull(),
 	expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
 }) satisfies PgSessionRecordTable;
+
+/** A session table with the optional `createdAt` column used by `absoluteTimeoutSeconds`. */
+const timedSessionsTable = pgTable("timed_sessions", {
+	id: text("id").primaryKey(),
+	data: text("data").notNull(),
+	expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+	createdAt: bigint("created_at", { mode: "number" }).notNull(),
+}) satisfies PgSessionCreatedAtRecordTable;
 
 const toCookieHeader = (setCookieValue: string): string => {
 	const [pair] = setCookieValue.split(";");
@@ -174,5 +185,35 @@ describe("PgDatabaseSessionStorage", () => {
 		staleHolder.set("userId", "u_2_revived");
 		const expiredCommitCookie = await storage.commit(staleHolder);
 		expect(expiredCommitCookie).toContain("Max-Age=0");
+	});
+
+	test("absoluteTimeoutSeconds expires a session even after commits extend expiresAt", async () => {
+		await client.exec(
+			"CREATE TABLE timed_sessions (id TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at BIGINT NOT NULL, created_at BIGINT NOT NULL)",
+		);
+		const storage = new PgDatabaseSessionStorage(drizzle(client), timedSessionsTable, {
+			absoluteTimeoutSeconds: 60,
+		});
+		const session = new Session("");
+		session.set("userId", "u_1");
+		const cookieHeader = toCookieHeader(await storage.commit(session));
+
+		vi.advanceTimersByTime(30_000);
+		const active = await storage.get(cookieHeader);
+		active.set("visits", 1);
+		await storage.commit(active);
+		expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+
+		vi.advanceTimersByTime(30_000);
+		expect((await storage.get(cookieHeader)).get("userId")).toBeUndefined();
+	});
+
+	test("absoluteTimeoutSeconds requires a createdAt column", () => {
+		expect(
+			() =>
+				new PgDatabaseSessionStorage(drizzle(client), sessionsTable, {
+					absoluteTimeoutSeconds: 60,
+				}),
+		).toThrow("absoluteTimeoutSeconds requires a createdAt column");
 	});
 });
