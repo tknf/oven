@@ -18,7 +18,8 @@
  */
 import { decodeBase64Url, encodeBase64Url } from "../support/base64url.js";
 import { constantTimeEqual } from "../support/constant_time.js";
-import { HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
+import type { SignatureFormat } from "../security/url_signer.js";
+import { deriveHmacKey, HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
 import { warnWeakSecrets } from "../support/secret_strength_warning.js";
 
 export type DataTokenOptions = {
@@ -33,6 +34,15 @@ export type DataTokenOptions = {
 	purpose: string;
 	/** Token validity period in seconds. */
 	expiresInSeconds: number;
+	/**
+	 * Token format for new tokens. `"v1"` signs with a key derived from the secret for
+	 * `DataToken` only (HKDF-SHA256) and writes `v1.<payload>.<signature>`, so a signature
+	 * made by another oven class with the same secret never verifies here. `"legacy"` (the
+	 * current default) uses the secret directly. `verify` accepts both formats either way, so
+	 * switch to `"v1"` once every instance runs a version that can verify it. A future major
+	 * release will default to `"v1"`.
+	 */
+	format?: SignatureFormat;
 };
 
 /** A function resolving the current fingerprint for `identity` at verification time. Returns `null` if the target no longer exists. */
@@ -48,6 +58,8 @@ type DataTokenPayload = {
 /** Builds the canonical string to be signed from `payloadB64` and `fingerprint`. */
 const canonicalTarget = (payloadB64: string, fingerprint: string): string =>
 	`${payloadB64}.${fingerprint}`;
+
+const VERSION_PREFIX = "v1.";
 
 /** Validates a `JSON.parse`d value as a `DataTokenPayload` and returns it. Returns `null` if malformed. */
 const parsePayload = (raw: string): DataTokenPayload | null => {
@@ -80,6 +92,7 @@ export class DataToken {
 	private readonly secrets: string[];
 	private readonly purpose: string;
 	private readonly expiresInSeconds: number;
+	private readonly format: SignatureFormat;
 
 	constructor(options: DataTokenOptions) {
 		if (options.secrets.length === 0) {
@@ -96,11 +109,17 @@ export class DataToken {
 		this.secrets = options.secrets;
 		this.purpose = options.purpose;
 		this.expiresInSeconds = options.expiresInSeconds;
+		this.format = options.format ?? "legacy";
 	}
 
 	/** Returns the HMAC signature bytes for `canonical`, signed with `secret`. */
-	private async computeSignature(canonical: string, secret: string): Promise<Uint8Array> {
-		const key = await importHmacKey(secret);
+	private async computeSignature(
+		canonical: string,
+		secret: string,
+		format: SignatureFormat,
+	): Promise<Uint8Array> {
+		const key =
+			format === "v1" ? await deriveHmacKey(secret, "data-token") : await importHmacKey(secret);
 		const signature = await crypto.subtle.sign(
 			HMAC_ALGORITHM.name,
 			key,
@@ -127,8 +146,10 @@ export class DataToken {
 		const signature = await this.computeSignature(
 			canonicalTarget(payloadB64, fingerprint),
 			this.secrets[0],
+			this.format,
 		);
-		return `${payloadB64}.${encodeBase64Url(signature)}`;
+		const prefix = this.format === "v1" ? VERSION_PREFIX : "";
+		return `${prefix}${payloadB64}.${encodeBase64Url(signature)}`;
 	};
 
 	/**
@@ -146,11 +167,13 @@ export class DataToken {
 		token: string,
 		fingerprint: FingerprintResolver,
 	): Promise<string | null> => {
-		const separatorIndex = token.indexOf(".");
+		const format: SignatureFormat = token.startsWith(VERSION_PREFIX) ? "v1" : "legacy";
+		const body = format === "v1" ? token.slice(VERSION_PREFIX.length) : token;
+		const separatorIndex = body.indexOf(".");
 		if (separatorIndex === -1) return null;
 
-		const payloadB64 = token.slice(0, separatorIndex);
-		const signatureB64 = token.slice(separatorIndex + 1);
+		const payloadB64 = body.slice(0, separatorIndex);
+		const signatureB64 = body.slice(separatorIndex + 1);
 		if (payloadB64 === "" || signatureB64 === "") return null;
 
 		let payloadJson: string;
@@ -177,7 +200,7 @@ export class DataToken {
 
 		const canonical = canonicalTarget(payloadB64, currentFingerprint);
 		for (const secret of this.secrets) {
-			const expected = await this.computeSignature(canonical, secret);
+			const expected = await this.computeSignature(canonical, secret, format);
 			if (constantTimeEqual(signature, expected)) {
 				return payload.identity;
 			}

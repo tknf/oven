@@ -18,7 +18,7 @@
  */
 import { decodeBase64Url, encodeBase64Url } from "../support/base64url.js";
 import { constantTimeEqual } from "../support/constant_time.js";
-import { HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
+import { deriveHmacKey, HMAC_ALGORITHM, importHmacKey } from "../support/hmac.js";
 import { warnWeakSecrets } from "../support/secret_strength_warning.js";
 
 export type UrlSignerOptions = {
@@ -29,7 +29,19 @@ export type UrlSignerOptions = {
 	 * brute-force attacks.
 	 */
 	secrets: string[];
+	/**
+	 * Signature format for new URLs. `"v1"` signs with a key derived from the secret for
+	 * `UrlSigner` only (HKDF-SHA256) and writes `signature=v1.<signature>`, so a signature
+	 * made by another oven class with the same secret never verifies here. `"legacy"` (the
+	 * current default) uses the secret directly. `verify` accepts both formats either way, so
+	 * switch to `"v1"` once every instance runs a version that can verify it. A future major
+	 * release will default to `"v1"`.
+	 */
+	format?: SignatureFormat;
 };
+
+/** Signature format written by `UrlSigner#sign` and `DataToken#generate`. */
+export type SignatureFormat = "legacy" | "v1";
 
 export type UrlSignOptions = {
 	/** When provided, attaches `expires` (epoch seconds); verification returns `false` once expired. */
@@ -37,6 +49,7 @@ export type UrlSignOptions = {
 };
 
 const SIGNATURE_PARAM = "signature";
+const VERSION_PREFIX = "v1.";
 const EXPIRES_PARAM = "expires";
 
 /** The canonicalized string that gets signed. See the module JSDoc for why origin is excluded. */
@@ -44,6 +57,7 @@ const canonicalTarget = (url: URL): string => `${url.pathname}?${url.searchParam
 
 export class UrlSigner {
 	private readonly secrets: string[];
+	private readonly format: SignatureFormat;
 
 	constructor(options: UrlSignerOptions) {
 		if (options.secrets.length === 0) {
@@ -51,11 +65,17 @@ export class UrlSigner {
 		}
 		warnWeakSecrets(options.secrets, "UrlSigner");
 		this.secrets = options.secrets;
+		this.format = options.format ?? "legacy";
 	}
 
-	/** Returns the HMAC signature bytes for `canonical` using `secret`. */
-	private async computeSignature(canonical: string, secret: string): Promise<Uint8Array> {
-		const key = await importHmacKey(secret);
+	/** Returns the HMAC signature bytes for `canonical` using `secret` in `format`. */
+	private async computeSignature(
+		canonical: string,
+		secret: string,
+		format: SignatureFormat,
+	): Promise<Uint8Array> {
+		const key =
+			format === "v1" ? await deriveHmacKey(secret, "url-signer") : await importHmacKey(secret);
 		const signature = await crypto.subtle.sign(
 			HMAC_ALGORITHM.name,
 			key,
@@ -83,8 +103,13 @@ export class UrlSigner {
 		}
 
 		// The constructor rejects `secrets.length === 0`, so the first element always exists.
-		const signature = await this.computeSignature(canonicalTarget(target), this.secrets[0]);
-		target.searchParams.set(SIGNATURE_PARAM, encodeBase64Url(signature));
+		const signature = await this.computeSignature(
+			canonicalTarget(target),
+			this.secrets[0],
+			this.format,
+		);
+		const prefix = this.format === "v1" ? VERSION_PREFIX : "";
+		target.searchParams.set(SIGNATURE_PARAM, `${prefix}${encodeBase64Url(signature)}`);
 		return target.toString();
 	};
 
@@ -103,9 +128,12 @@ export class UrlSigner {
 			return false;
 		}
 
-		const signatureBase64 = target.searchParams.get(SIGNATURE_PARAM);
-		if (!signatureBase64) return false;
+		const signatureParam = target.searchParams.get(SIGNATURE_PARAM);
+		if (!signatureParam) return false;
 		target.searchParams.delete(SIGNATURE_PARAM);
+		const format: SignatureFormat = signatureParam.startsWith(VERSION_PREFIX) ? "v1" : "legacy";
+		const signatureBase64 =
+			format === "v1" ? signatureParam.slice(VERSION_PREFIX.length) : signatureParam;
 
 		let signature: Uint8Array<ArrayBuffer>;
 		try {
@@ -117,7 +145,7 @@ export class UrlSigner {
 		const canonical = canonicalTarget(target);
 		let matched = false;
 		for (const secret of this.secrets) {
-			const expected = await this.computeSignature(canonical, secret);
+			const expected = await this.computeSignature(canonical, secret, format);
 			if (constantTimeEqual(signature, expected)) {
 				matched = true;
 				break;

@@ -211,4 +211,33 @@ describe("DataToken", () => {
 			() => new DataToken({ secrets: ["secret-1"], purpose: "", expiresInSeconds: 600 }),
 		).toThrow();
 	});
+
+	describe("format", () => {
+		const options = {
+			secrets: ["secret-1"],
+			purpose: "oven:password_reset",
+			expiresInSeconds: 600,
+		};
+
+		test('"v1" writes a v1 token that any DataToken with the same purpose verifies', async () => {
+			const v1 = new DataToken({ ...options, format: "v1" });
+			const legacy = new DataToken(options);
+			const token = await v1.generate("user-1", "fp");
+
+			expect(token.startsWith("v1.")).toBe(true);
+			await expect(v1.verify(token, () => "fp")).resolves.toBe("user-1");
+			await expect(legacy.verify(token, () => "fp")).resolves.toBe("user-1");
+			await expect(v1.verify(await legacy.generate("user-1", "fp"), () => "fp")).resolves.toBe(
+				"user-1",
+			);
+		});
+
+		test("a v1 token does not verify as a legacy one", async () => {
+			const token = await new DataToken({ ...options, format: "v1" }).generate("user-1", "fp");
+
+			await expect(
+				new DataToken(options).verify(token.slice("v1.".length), () => "fp"),
+			).resolves.toBeNull();
+		});
+	});
 });
