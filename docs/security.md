@@ -231,9 +231,12 @@ export const loginRoutes = new Hono<AppEnv>().post(
 tuple into `${prefix}:sha256:<digest>` so attacker-controlled inputs cannot forge
 tuple boundaries or exceed KV (512-byte), MySQL (`varchar(255)`), or filesystem
 key limits. Returning `null` or `undefined` from `keys` skips rate limiting for
-that request. When backed by `{SQLite,Pg,MySql}DatabaseKeyValueStore` or
-`InMemoryKeyValueStore`, `RateLimiter#attempt` and `consume` use atomic
-fixed-window increments (`AtomicFixedWindowCounter`).
+that request. When backed by `{SQLite,Pg,MySql}DatabaseKeyValueStore`,
+`InMemoryKeyValueStore`, or `DurableObjectKeyValueStore`
+(`@tknf/oven/cloudflare`), `RateLimiter#attempt` and `consume` use atomic
+fixed-window increments (`AtomicFixedWindowCounter`). On Cloudflare Workers,
+use `DurableObjectKeyValueStore` — see
+[Deployment § Wiring a Cloudflare Worker](./deployment.md#wiring-a-cloudflare-worker).
 
 **Rate-limiting failed login attempts:**
 
@@ -421,11 +424,15 @@ export const ordersRoutes = new Hono()
   `BroadcastWebSocket`'s `authorize` hook. See [Realtime](./realtime.md).
 - **`RateLimiter` atomicity depends on the injected `KeyValueStore`.**
   `InMemoryKeyValueStore`, `SQLiteDatabaseKeyValueStore`,
-  `PgDatabaseKeyValueStore`, and `MySqlDatabaseKeyValueStore` implement
-  `AtomicFixedWindowCounter` for atomic fixed-window increments. Stores that
-  only implement basic `get`/`set`/`delete` (such as `CloudflareKVStore`,
-  `UpstashRedisStore`, or `FileKeyValueStore`) fall back to non-atomic two-step
-  updates where concurrent requests against the same key can exceed `limit`. In
+  `PgDatabaseKeyValueStore`, `MySqlDatabaseKeyValueStore`, and
+  `DurableObjectKeyValueStore` implement `AtomicFixedWindowCounter` for atomic
+  fixed-window increments. Stores that only implement basic `get`/`set`/`delete`
+  (such as `CloudflareKVStore`, `UpstashRedisStore`, or `FileKeyValueStore`)
+  fall back to non-atomic two-step updates where concurrent requests against the
+  same key can exceed `limit`; `RateLimiter` logs a warning for such a store
+  unless you pass `{ allowNonAtomic: true }`, and a future major release will
+  throw. `CloudflareKVStore` also throws when the same key is written more than
+  once per second, so a burst against one key fails the request. In
   a failure-only flow, `isLimited` → verification → `consume` is also non-atomic
   across all stores because of the gap between probing and consuming. If a key
   uses a client IP, read only the address attached by a trusted proxy layer, not

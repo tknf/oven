@@ -9,6 +9,7 @@ import {
 	sniffMimeType,
 	toUploadedFileFormErrors,
 	validateUploadedFile,
+	validateUploadedFileContent,
 	validateUploadedFiles,
 } from "../../src/form/uploaded_file.js";
 
@@ -298,5 +299,51 @@ describe("localizeUploadedFileError", () => {
 
 		const res = await app.request("/", { headers: { "Accept-Language": "ja" } });
 		expect(await res.text()).toBe("ファイルサイズは5バイト以内にしてください（現在: 10バイト）。");
+	});
+});
+
+describe("validateUploadedFileContent", () => {
+	const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31]);
+	const images = { allowedMimeTypes: ["image/*"] };
+
+	test("accepts a file whose content matches an allowed type", async () => {
+		const file = new File([pngBytes], "a.png", { type: "image/png" });
+		expect(await validateUploadedFileContent(file, images)).toEqual({ ok: true, file });
+	});
+
+	test("rejects HTML declared as image/png", async () => {
+		const file = new File(["<script>alert(1)</script>"], "a.png", { type: "image/png" });
+		expect(await validateUploadedFileContent(file, images)).toMatchObject({
+			ok: false,
+			reason: "unsupported-type",
+			type: "image/png",
+		});
+	});
+
+	test("rejects content of a type that is not allowed", async () => {
+		const file = new File([pdfBytes], "a.png", { type: "image/png" });
+		expect(await validateUploadedFileContent(file, images)).toMatchObject({
+			ok: false,
+			reason: "unsupported-type",
+			type: "application/pdf",
+		});
+	});
+
+	test("keeps the declared-type check for types without magic bytes", async () => {
+		const csv = new File(["a,b\n1,2"], "a.csv", { type: "text/csv" });
+		expect(await validateUploadedFileContent(csv, { allowedMimeTypes: ["text/csv"] })).toEqual({
+			ok: true,
+			file: csv,
+		});
+		expect(await validateUploadedFileContent(csv, images)).toMatchObject({
+			ok: false,
+			reason: "unsupported-type",
+			type: "text/csv",
+		});
+	});
+
+	test("returns the validateUploadedFile failure first", async () => {
+		expect(await validateUploadedFileContent("not a file")).toMatchObject({ reason: "not-a-file" });
 	});
 });

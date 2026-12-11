@@ -15,7 +15,7 @@ field declarations into a `FormBinding` that a view can render directly.
 
 `File` upload content (size, MIME type) isn't something Standard Schema
 validates either, so `@tknf/oven/form` separately provides
-`validateUploadedFile`/`validateUploadedFiles`/`sniffMimeType` as plain
+`validateUploadedFile`/`validateUploadedFileContent`/`validateUploadedFiles`/`sniffMimeType` as plain
 functions for that axis.
 
 ## Minimal example
@@ -154,11 +154,15 @@ attributes; use `widget: "file"`.
 
 ### Validating an uploaded file's size and MIME type
 
+Use the async `validateUploadedFileContent`: it runs `validateUploadedFile`
+(size and the browser-declared `file.type`) and then checks the content's magic
+bytes with `sniffMimeType`, so a script renamed to `.png` is rejected.
+
 ```ts
-import { validateUploadedFile, sniffMimeType } from "@tknf/oven/form";
+import { validateUploadedFileContent } from "@tknf/oven/form";
 
 const body = await c.req.parseBody();
-const validation = validateUploadedFile(body.cover, {
+const validation = await validateUploadedFileContent(body.cover, {
   maxSizeBytes: 5 * 1024 * 1024,
   allowedMimeTypes: ["image/png", "image/jpeg"],
 });
@@ -239,12 +243,13 @@ need to be hand-wired for the panel's own upload fields.
 - **String values are trimmed automatically** inside `validate()` (array
   values element-by-element; `File` values untouched) — don't trim inputs
   yourself before calling `validate`.
-- **`file.type` is client-declared and spoofable.** `validateUploadedFile`'s
-  `allowedMimeTypes` check only looks at the browser-reported MIME type, and
-  wildcard patterns such as `"image/*"` exclude `"image/svg+xml"` by default
-  (pass `"image/svg+xml"` explicitly to opt in). Combine it with the async
-  `sniffMimeType` (magic-byte detection) when a stronger, content-based
-  guarantee is required.
+- **`file.type` is client-declared and spoofable.** The synchronous
+  `validateUploadedFile`'s `allowedMimeTypes` check only looks at the
+  browser-reported MIME type; prefer `validateUploadedFileContent`, which also
+  checks the content. Its content check covers PNG, JPEG, GIF, WebP, and PDF;
+  other types (such as `text/csv`) have no magic bytes and keep the declared-type
+  check. Wildcard patterns such as `"image/*"` exclude `"image/svg+xml"` by
+  default (pass `"image/svg+xml"` explicitly to opt in).
 - **A `widget: "file"` `BoundField` never has a `value`**, and `Form#toInput`
   never sets a key for it — an edit form can't pre-select a previously
   uploaded file into `input[type=file]`; render the existing file (e.g. its

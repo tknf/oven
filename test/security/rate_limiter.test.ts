@@ -4,7 +4,7 @@
  * KV binding and could only run on workerd, but injecting `KeyValueStore`
  * made Node testing possible.
  */
-import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 import { createClient } from "@libsql/client";
 import { drizzle as drizzleLibsql } from "drizzle-orm/libsql";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
@@ -237,6 +237,21 @@ describe("RateLimiter", () => {
 		await rateLimiter.reset(key);
 
 		await expect(rateLimiter.consume(key, limit, 60)).resolves.toBe(true);
+	});
+
+	test("warns for a non-atomic store unless allowNonAtomic is set", () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		onTestFinished(() => warn.mockRestore());
+
+		new RateLimiter(new InMemoryKeyValueStore());
+		new RateLimiter(new RecordingKeyValueStore(), { allowNonAtomic: true });
+		expect(warn).not.toHaveBeenCalled();
+
+		new RateLimiter(new RecordingKeyValueStore());
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn.mock.calls[0]?.[0]).toContain(
+			"RecordingKeyValueStore is not an AtomicFixedWindowCounter",
+		);
 	});
 });
 

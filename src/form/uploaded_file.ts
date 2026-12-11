@@ -81,8 +81,9 @@ const matchesMimePattern = (mimeType: string, pattern: string): boolean => {
  * - When `constraints` is omitted (or each axis is), only the File type check runs.
  *
  * **Note**: `file.type` is a client-declared value the browser guesses from
- * the filename extension etc., and can be spoofed. Combine with
- * `sniffMimeType` when strict content-based judgment is required.
+ * the filename extension etc., and can be spoofed. Use the async
+ * `validateUploadedFileContent`, which adds a content check, whenever
+ * `allowedMimeTypes` guards what the app later serves or processes.
  */
 export const validateUploadedFile = (
 	value: unknown,
@@ -219,4 +220,52 @@ export const sniffMimeType = async (file: File): Promise<string | null> => {
 	if (isRiff && isWebp) return "image/webp";
 
 	return null;
+};
+
+/** MIME types `sniffMimeType` can recognize from content. */
+const SNIFFABLE_MIME_TYPES = new Set([
+	...MAGIC_BYTE_SIGNATURES.map(({ mimeType }) => mimeType),
+	"image/webp",
+]);
+
+/**
+ * Runs `validateUploadedFile`, then checks the file's content with
+ * `sniffMimeType` so a spoofed `file.type` cannot pass `allowedMimeTypes`:
+ *
+ * - When the content is recognized, the sniffed type must match
+ *   `allowedMimeTypes` (when given).
+ * - When the declared type is one `sniffMimeType` recognizes (PNG, JPEG, GIF,
+ *   WebP, PDF) but the content is not, the file is rejected: an HTML or script
+ *   file renamed to `.png` fails here.
+ * - Other declared types (for example `text/csv`) have no magic bytes and keep
+ *   the declared-type check of `validateUploadedFile`.
+ *
+ * A content failure is reported as `unsupported-type` with the sniffed type (or
+ * the declared one when the content is unknown).
+ */
+export const validateUploadedFileContent = async (
+	value: unknown,
+	constraints?: UploadedFileConstraints,
+): Promise<UploadedFileValidation> => {
+	const declared = validateUploadedFile(value, constraints);
+	if (!declared.ok) return declared;
+
+	const { file } = declared;
+	const sniffed = await sniffMimeType(file);
+	const declaredType = file.type.toLowerCase();
+	const allowedMimeTypes = constraints?.allowedMimeTypes;
+	const contentMismatch =
+		sniffed === null
+			? SNIFFABLE_MIME_TYPES.has(declaredType)
+			: allowedMimeTypes !== undefined &&
+				!allowedMimeTypes.some((pattern) => matchesMimePattern(sniffed, pattern));
+	if (!contentMismatch) return declared;
+
+	const type = sniffed ?? file.type;
+	return {
+		ok: false,
+		reason: "unsupported-type",
+		type,
+		message: `File content does not match an allowed type (${type || "unknown"}).`,
+	};
 };

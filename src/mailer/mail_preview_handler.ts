@@ -4,24 +4,25 @@
  * factory returning a `MailMessage`" and exposes routes for listing and
  * viewing individual previews in the browser.
  *
- * Not mounting this in production is the app's responsibility (this handler
- * itself has no environment detection). Example:
+ * The handler has no environment detection of its own: gate it with
+ * `authorize` (a denied request gets `404`), and preferably also skip mounting
+ * it in production. Example:
  * ```ts
- * if (import.meta.env.DEV) {
- *   app.route(
- *     "/dev/mails",
- *     new MailPreviewHandler({
- *       previews: {
- *         welcome: () => ({ from: "no-reply@example.com", to: "test@example.com", subject: "Welcome", textBody: "..." }),
- *       },
- *     }),
- *   );
- * }
+ * app.route(
+ *   "/dev/mails",
+ *   new MailPreviewHandler({
+ *     authorize: () => import.meta.env.DEV,
+ *     previews: {
+ *       welcome: () => ({ from: "no-reply@example.com", to: "test@example.com", subject: "Welcome", textBody: "..." }),
+ *     },
+ *   }),
+ * );
  * ```
  * It only builds and returns a `MailMessage` and doesn't depend on any
  * particular mail implementation (`Mailer`/`MailTemplate`), so `deliver`
  * (actual sending) never happens here.
  */
+import type { Context } from "hono";
 import { Hono } from "hono";
 import type { MailMessage } from "./mailer.js";
 import { normalizeMailAddresses } from "./mailer.js";
@@ -33,6 +34,14 @@ export type MailPreviewFactory = () => MailMessage | Promise<MailMessage>;
 export type MailPreviewHandlerOptions = {
 	/** Table of preview name → `MailMessage` factory. Keys become the URL path segments as-is. */
 	previews: Record<string, MailPreviewFactory>;
+	/**
+	 * Decides whether a request may see the previews; a denied request gets
+	 * `404 Not Found`, so the route does not reveal that it exists. Use it to
+	 * enable the handler only in development (`() => import.meta.env.DEV`) or for
+	 * authorized staff. Omitting it is deprecated: the handler then logs a
+	 * one-time `console.warn`, and a future major release will require it.
+	 */
+	authorize?: (c: Context) => boolean | Promise<boolean>;
 };
 
 /** Escapes text embedded in a text node (only `&`, `<`, `>`; not for use in attribute values). */
@@ -57,14 +66,31 @@ const textMetaBlock = (message: MailMessage): string =>
 /** `Hono` sub-app that exposes a listing and detail view for developer mail previews. */
 export class MailPreviewHandler extends Hono {
 	private readonly previews: Record<string, MailPreviewFactory>;
+	private readonly authorize: MailPreviewHandlerOptions["authorize"];
+	private authorizeMissingWarned = false;
 
 	constructor(options: MailPreviewHandlerOptions) {
 		super();
 		this.previews = options.previews;
+		this.authorize = options.authorize;
 		this.register();
 	}
 
 	private register(): void {
+		this.use(async (c, next) => {
+			if (this.authorize === undefined) {
+				if (!this.authorizeMissingWarned) {
+					this.authorizeMissingWarned = true;
+					console.warn(
+						"MailPreviewHandler has no authorize option, so anyone who can reach it sees the previews. Pass authorize (for example () => import.meta.env.DEV). A future major release will require it.",
+					);
+				}
+				return next();
+			}
+			if (!(await this.authorize(c))) return c.notFound();
+			return next();
+		});
+
 		this.get("/", (c) => {
 			const names = Object.keys(this.previews);
 			const items = names

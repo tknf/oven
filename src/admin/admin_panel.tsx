@@ -1086,8 +1086,11 @@ export type AdminPanelOptions<E extends Env = Env> = {
 	 * hidden input derived from `csrf.csrfToken(c)`. When not injected, neither
 	 * verification nor the hidden input is emitted, as before (backward compatible),
 	 * but a one-time warning is issued on the first unsafe-method request (SEC-301).
+	 * Pass `false` to state that CSRF is verified upstream, which silences the
+	 * warning. Omitting the option is deprecated: a future major release will
+	 * require either a `Csrf` or `false`.
 	 */
-	csrf?: Csrf<E>;
+	csrf?: Csrf<E> | false;
 	/** Job operations screen. No rendering or routes if not injected. */
 	jobs?: { console: AdminJobsConsole };
 	/** Settings screen (feature flags/maintenance mode). Each section may be omitted independently. */
@@ -1738,12 +1741,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * tests).
 	 */
 	private warnCsrfMissingOnce(c: Context<E>): void {
-		if (this.panelOptions?.csrf || this.csrfMissingWarned) return;
+		if (this.panelOptions?.csrf !== undefined || this.csrfMissingWarned) return;
 		if (["GET", "HEAD", "OPTIONS"].includes(c.req.method.toUpperCase())) return;
 
 		this.csrfMissingWarned = true;
 		console.warn(
-			"AdminPanel has no csrf wired. Pass the `csrf` option or verify upstream for CSRF protection.",
+			"AdminPanel has no csrf wired. Pass the `csrf` option, or `csrf: false` when CSRF is verified upstream. A future major release will require one of them.",
 		);
 	}
 
@@ -1886,7 +1889,8 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 	/** Issues a token string only when `panelOptions.csrf` is injected. `null` when not injected (no hidden input in forms). */
 	private csrfToken(c: Context<E>): string | null {
-		return this.panelOptions?.csrf?.csrfToken(c) ?? null;
+		const csrf = this.panelOptions?.csrf;
+		return csrf ? csrf.csrfToken(c) : null;
 	}
 
 	/**
