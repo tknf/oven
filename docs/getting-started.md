@@ -26,7 +26,15 @@ For the design rationale behind the APIs used here, see [Concepts](./concepts.md
 
 ## Installation
 
-Install `@tknf/oven` together with the peer dependencies you need:
+To start a new application, `oven new` writes a runnable project (Node.js with
+SQLite or PostgreSQL, or Cloudflare Workers with D1) that follows the layout
+below; see [CLI](./cli.md#creating-a-project-with-oven-new):
+
+```sh
+pnpm dlx @tknf/oven new my-app
+```
+
+To add oven to an existing project, install `@tknf/oven` together with the peer dependencies you need:
 
 ```sh
 pnpm add @tknf/oven hono drizzle-orm

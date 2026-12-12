@@ -7,13 +7,16 @@
  * argv by hand.
  */
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import type { GenerateType, ModelDialect } from "./generate.js";
 import { GENERATE_TYPES, planGeneration } from "./generate.js";
+import type { ProjectDialect, ProjectRuntime } from "./new_project.js";
+import { planProject, PROJECT_TARGETS } from "./new_project.js";
 
 const USAGE = `Usage:
+  oven new <dir> [--runtime node|cloudflare] [--dialect sqlite|pg] [--name <package-name>]
   oven generate <type> <domain> [name] [--dir <path>] [--dialect sqlite|pg|mysql] [--force]
   oven g <type> <domain> [name] ...   # alias for generate
 
@@ -22,7 +25,13 @@ const USAGE = `Usage:
   [name]:   entity name for class/table names (defaults to <domain>);
             required for view and job
 
-Options:
+new:
+  <dir>              Directory to create (must not exist or be empty)
+  --runtime <name>   node | cloudflare (default: node)
+  --dialect <name>   sqlite | pg (default: sqlite); supported: ${PROJECT_TARGETS.map((target) => `${target.runtime}+${target.dialect}`).join(", ")}
+  --name <name>      package.json name (defaults to the directory name)
+
+generate options:
   --dir <path>       Output directory (defaults to src/domains/<domain>)
   --dialect <name>   schema and model only (error for every other type). sqlite | pg | mysql (default: sqlite)
   --force            Overwrite an existing file
@@ -122,6 +131,67 @@ const runGenerate = (args: string[]): void => {
 	console.log(`Generated: ${plan.filePath}`);
 };
 
+const isProjectRuntime = (value: string): value is ProjectRuntime =>
+	value === "node" || value === "cloudflare";
+
+const isProjectDialect = (value: string): value is ProjectDialect =>
+	value === "sqlite" || value === "pg";
+
+/** Runs the `oven new` subcommand: writes a runnable project into a new or empty directory. */
+const runNew = (args: string[]): void => {
+	const unknownFlag = findUnknownFlag(args, ["--runtime", "--dialect", "--name"]);
+	if (unknownFlag) {
+		console.error(`Unknown option: ${unknownFlag}\n\n${USAGE}`);
+		process.exit(1);
+	}
+	const positionals = args.filter((arg, index) => {
+		if (arg.startsWith("--")) return false;
+		const prev = args[index - 1];
+		return !(prev === "--runtime" || prev === "--dialect" || prev === "--name");
+	});
+	const [dir] = positionals;
+	if (!dir) {
+		console.error(`Please specify a directory.\n\n${USAGE}`);
+		process.exit(1);
+	}
+	const runtime = readOption(args, "--runtime") ?? "node";
+	const dialect = readOption(args, "--dialect") ?? "sqlite";
+	if (!isProjectRuntime(runtime)) {
+		console.error(`Unknown runtime: ${runtime} (must be node or cloudflare)`);
+		process.exit(1);
+	}
+	if (!isProjectDialect(dialect)) {
+		console.error(`Unknown dialect: ${dialect} (must be sqlite or pg)`);
+		process.exit(1);
+	}
+	const target = resolve(dir);
+	if (existsSync(target) && readdirSync(target).length > 0) {
+		console.error(`Directory is not empty: ${target}`);
+		process.exit(1);
+	}
+
+	let files;
+	try {
+		files = planProject({
+			name: readOption(args, "--name") ?? basename(target),
+			runtime,
+			dialect,
+			ovenVersion: `^${readVersion()}`,
+		});
+	} catch (error) {
+		console.error(error instanceof Error ? error.message : String(error));
+		process.exit(1);
+	}
+	for (const file of files) {
+		const path = join(target, file.path);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, file.content);
+	}
+	console.log(
+		`Created ${runtime}+${dialect} project in ${target}\n\nNext steps:\n  cd ${dir}\n  vp install\n  vp run db:generate\n  (see README.md)`,
+	);
+};
+
 /** Main entry point of the CLI. Parses argv and dispatches to a subcommand. */
 const main = (): void => {
 	const [, , command, ...rest] = process.argv;
@@ -132,6 +202,14 @@ const main = (): void => {
 	}
 	if (!command || command === "--help" || command === "-h") {
 		console.log(USAGE);
+		return;
+	}
+	if (command === "new") {
+		if (rest[0] === "--help" || rest[0] === "-h") {
+			console.log(USAGE);
+			return;
+		}
+		runNew(rest);
 		return;
 	}
 	if (command === "generate" || command === "g") {

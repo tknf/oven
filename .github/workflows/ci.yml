@@ -94,3 +94,65 @@ jobs:
       - name: Build
         if: matrix.hono == 'locked' && matrix.node == '22'
         run: vp pack
+
+  new-project:
+    name: oven new (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    # Generates each `oven new` combination against the packed working tree and
+    # runs the generated project's own install, migration generation, check,
+    # typecheck, and tests. Only node-pg starts the PostgreSQL service (an empty
+    # image skips it).
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [node-sqlite, cloudflare-sqlite, node-pg]
+    services:
+      postgres:
+        image: ${{ matrix.target == 'node-pg' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version: "22"
+          cache: true
+
+      - name: Install dependencies
+        run: vp install --frozen-lockfile
+
+      - name: Build and pack
+        run: |
+          vp pack
+          vp pm pack -- --pack-destination "$RUNNER_TEMP"
+
+      - name: Generate the project
+        env:
+          TARGET: ${{ matrix.target }}
+        run: node dist/cli/index.js new "$RUNNER_TEMP/app" --runtime "${TARGET%-*}" --dialect "${TARGET#*-}"
+
+      # Point @tknf/oven at the packed tarball instead of the published version.
+      - name: Use the packed package
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          node -e 'const fs = require("node:fs"); const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")); pkg.dependencies["@tknf/oven"] = `file:${process.argv[1]}`; fs.writeFileSync("package.json", `${JSON.stringify(pkg, null, "\t")}\n`);' "$(ls "$RUNNER_TEMP"/tknf-oven-*.tgz)"
+
+      - name: Install, generate migrations, check, typecheck, test
+        working-directory: ${{ runner.temp }}/app
+        env:
+          TEST_DATABASE_URL: ${{ matrix.target == 'node-pg' && 'postgres://postgres:postgres@127.0.0.1:5432/app_test' || '' }}
+        run: |
+          vp install
+          vp run db:generate
+          vp check
+          vp run typecheck
+          vp test run

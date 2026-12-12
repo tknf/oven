@@ -81,7 +81,9 @@ each other's models and schemas; there is no app registry or discovery, so
   `test/integration/` for cross-domain flows and `test/support/` for shared
   setup.
 
-`oven generate <type> <domain> [name]` writes into this layout; see
+`oven new <dir> [--runtime node|cloudflare] [--dialect sqlite|pg]` creates a
+runnable project in this layout, and `oven generate <type> <domain> [name]`
+writes into it; see
 [`references/subpaths.md`](references/subpaths.md).
 
 ## Design principles (internalize these)
