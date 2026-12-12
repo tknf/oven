@@ -782,6 +782,11 @@ never reaches the renderer; a validation failure reaches it with the errors in
   request's nonce (`vm.assets.nonce`), and a custom renderer can use the same
   nonce for an inline script. Without `scripts`, no script is allowed. The
   panel ships no script of its own; every screen works without one.
+- `formWidgets` replaces field renderers in the built-in resource form,
+  parent and inline rows alike (`FormWidgets` from `@tknf/oven/form`,
+  including `widget: "custom"` renderers). A custom form screen can reuse
+  `AdminInlineGroupFields`, which names the inline row fields and the
+  `__total`/`__pk`/`__delete` inputs the handler reads.
 - The public view components (`AdminLayout`, `AdminResourceListView`, ...)
   accept an `assets` prop; pass `vm.assets` so a custom screen keeps the
   configured stylesheet and scripts.

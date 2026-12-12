@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added view model types for every `AdminPanel` screen (`AdminViewModel`, `AdminViewModelMap`, `AdminPageViewBase`, `AdminResourceRowView`, ...; `@tknf/oven/admin`). Each handler now builds a view model that is safe to serialize as JSON and passes only that to the renderer; the built-in HTML is unchanged.
 - Added `FormBinding#toJSON()` (`@tknf/oven/form`), which serializes the bound fields and the whole-form errors.
 - Added `views`, `css`, and `scripts` to `AdminPanelOptions` (`@tknf/oven/admin`). `views` replaces individual screen renderers (`adminDefaultViews` and `AdminViews` are exported); `css` replaces or appends to the built-in stylesheet; `scripts` loads script URLs with a per-request nonce that the default `Content-Security-Policy` allows. Without them, the HTML and the CSP are unchanged. `AdminLayout`, `AdminLoginView`, and `AdminTotpView` accept an `assets` prop, and `AdminHeadAssets` renders it.
+- Added form widget replacement and custom widgets (`@tknf/oven/form`): `FormView` and `FormField` accept `widgets` (`FormWidgets`), `FieldDef` accepts `widget: "custom"` with a `type`, and `FormFieldMessages`, `FormBaseErrors`, and `hasFileField` are exported. `fieldsFromTable` is now also exported from `@tknf/oven/form`. `AdminPanelOptions.formWidgets` (`@tknf/oven/admin`) applies widgets to the resource form; `createAdminDefaultViews` and `AdminInlineGroupFields` are exported.
 
 ### Changed
 
@@ -48,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `FormView` (`@tknf/oven/form`) now adds `enctype="multipart/form-data"` when the form has a file input, so the admin resource form can upload files.
 - `cacheFragment` (`@tknf/oven/view`) now stores fragments in a tagged envelope and re-renders when the key holds any other value, so a string another `Cache#put` wrote under the same key is never returned as raw HTML. A fragment containing a CSRF token field is returned without being cached, with a one-time warning. Fragments cached by an earlier version are re-rendered once.
 - `KeyValueSessionStorage#get` now reads the key again before its TTL refresh write, so a session destroyed after the first read is no longer resurrected by the refresh (best-effort on a non-atomic `KeyValueStore`).
 - `{SQLite,Pg,MySql}AdminAccounts#authenticate` (`@tknf/oven/admin`) now verifies an unknown username against a dummy hash generated with the instance's `iterations` option instead of a fixed 100,000-iteration hash, so a custom iteration count no longer reveals whether a username exists through response time.

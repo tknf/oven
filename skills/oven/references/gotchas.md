@@ -425,6 +425,14 @@ code)` (verifies against the pending secret, only then sets
   (`exclude()`d columns are dropped), account rows never carry `passwordHash`
   or TOTP secrets, and forms are `FormBinding` (`toJSON()` gives
   `{ fields, baseErrors }`). See `docs/admin.md`'s "Screen view models".
+- **Replace form widgets with `widgets`, not by hand-writing inputs** —
+  `FormView`/`FormField` take `widgets: FormWidgets` (per built-in widget, plus
+  `custom: { [type]: renderer }` for `widget: "custom"` fields; unregistered
+  custom types fall back to a text input). Renderers get the `BoundField`, so
+  names/prefixes stay correct. `FormView` sets `enctype="multipart/form-data"`
+  itself when a field is a file input (`includesFiles` for inline/child file
+  inputs). `AdminPanelOptions.formWidgets` applies widgets to the admin
+  resource form.
 - **Customize `AdminPanel` screens with `views`/`css`/`scripts`** — `views`
   replaces one screen's renderer (`(vm) => JSX`, unlisted screens use
   `adminDefaultViews`); a denied request never reaches it and a validation

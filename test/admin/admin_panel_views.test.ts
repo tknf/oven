@@ -210,6 +210,19 @@ describe("AdminPanel views, css, and scripts", () => {
 		});
 	});
 
+	describe("formWidgets", () => {
+		test("renders resource form fields with the replacement widgets", async () => {
+			const app = buildApp({
+				formWidgets: { input: (field) => html`<x-input name="${field.name}"></x-input>` },
+			});
+
+			const body = await (await app.request("/admin/resources/publishers/new")).text();
+
+			expect(body).toContain('<x-input name="name"></x-input>');
+			expect(body).toContain('<div class="main" id="main">');
+		});
+	});
+
 	describe("css", () => {
 		test("keeps ADMIN_CSS when not configured", async () => {
 			const body = await (await buildApp().request("/admin")).text();

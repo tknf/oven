@@ -252,7 +252,22 @@ export type FieldDef =
 	| (FieldDefBase & { widget: "radio-group"; options: SelectOption[] })
 	| (FieldDefBase & { widget: "checkbox-group"; options: SelectOption[] })
 	| (FieldDefBase & { widget: "file" } & Pick<InputConstraints, "accept" | "multiple">)
-	| (FieldDefBase & { widget: "hidden" });
+	| (FieldDefBase & { widget: "hidden" })
+	| (FieldDefBase & {
+			/**
+			 * A control the app renders itself (a date picker, a rich-text editor,
+			 * ...), named by `type`. Validation is still the schema's job, so this
+			 * only adds rendering: register a renderer for `type` in
+			 * `FormWidgets#custom`. Without one, `FormField` renders a text input.
+			 */
+			widget: "custom";
+			/** The app-defined control name, looked up in `FormWidgets#custom`. */
+			type: string;
+			/** Choices for a control that offers them (optional). */
+			options?: SelectOption[];
+			/** Whether the control submits several values under one name (bound as `values`). */
+			multiple?: boolean;
+	  });
 
 /**
  * Abstract base class that bundles Standard Schema-based form validation into
@@ -336,7 +351,7 @@ export abstract class Form<S extends StandardSchemaV1, FieldName extends string 
 	 *   entirely when falsy (mirrors the HTML submission behavior where an
 	 *   unchecked checkbox sends no key at all, since `FormBinding`'s `checked`
 	 *   is decided by key presence).
-	 * - `checkbox-group` and `select` (`multiple: true`): if an array, keeps
+	 * - `checkbox-group`, and `select`/`custom` with `multiple: true`: if an array, keeps
 	 *   only string elements as `string[]`; if a scalar, wraps it as a
 	 *   single-element `string[]`. null/undefined omit the key.
 	 * - `file`: never sets a key. A `BoundField` for `widget: "file"` carries no
@@ -365,7 +380,10 @@ export abstract class Form<S extends StandardSchemaV1, FieldName extends string 
 
 			if (def.widget === "file") continue;
 
-			if (def.widget === "checkbox-group" || (def.widget === "select" && def.multiple)) {
+			if (
+				def.widget === "checkbox-group" ||
+				((def.widget === "select" || def.widget === "custom") && def.multiple)
+			) {
 				if (raw === null || raw === undefined) continue;
 				if (Array.isArray(raw)) {
 					result[name] = raw.filter((item): item is string => typeof item === "string");
@@ -546,7 +564,17 @@ export type BoundField =
 	| (BoundFieldBase & { widget: "radio-group"; options: SelectOption[]; value: string })
 	| (BoundFieldBase & { widget: "checkbox-group"; options: SelectOption[]; values: string[] })
 	| (BoundFieldBase & { widget: "file"; accept: string | undefined; multiple: boolean | undefined })
-	| (BoundFieldBase & { widget: "hidden"; value: string });
+	| (BoundFieldBase & { widget: "hidden"; value: string })
+	| (BoundFieldBase & {
+			widget: "custom";
+			type: string;
+			options: SelectOption[];
+			multiple: boolean;
+			/** The single value (the first value when `multiple`). */
+			value: string;
+			/** Every value when `multiple`; otherwise empty. */
+			values: string[];
+	  });
 
 /**
  * The bundle of field declarations + validation result returned by
@@ -670,6 +698,28 @@ export class FormBinding<FieldName extends string> {
 			case "hidden": {
 				const value = hasValue ? singleStringValueOf(rawValue) : initialStringValueOf(def.initial);
 				return { ...base, widget: "hidden", value };
+			}
+			case "custom": {
+				const multiple = def.multiple ?? false;
+				const values = multiple
+					? hasValue
+						? arrayStringValuesOf(rawValue)
+						: initialArrayValueOf(def.initial)
+					: [];
+				const value = multiple
+					? (values[0] ?? "")
+					: hasValue
+						? singleStringValueOf(rawValue)
+						: initialStringValueOf(def.initial);
+				return {
+					...base,
+					widget: "custom",
+					type: def.type,
+					options: def.options ?? [],
+					multiple,
+					value,
+					values,
+				};
 			}
 			default: {
 				const value = hasValue ? singleStringValueOf(rawValue) : initialStringValueOf(def.initial);

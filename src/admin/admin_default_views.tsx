@@ -8,6 +8,7 @@
  */
 import type { PropsWithChildren } from "hono/jsx";
 import type { JSX } from "hono/jsx/jsx-runtime";
+import type { FormWidgets } from "../form/form_field.js";
 import { AdminAccountsGroupsDeleteView } from "./admin_accounts_groups_delete_view.js";
 import { AdminAccountsGroupsFormView } from "./admin_accounts_groups_form_view.js";
 import { AdminAccountsGroupsListView } from "./admin_accounts_groups_list_view.js";
@@ -61,8 +62,11 @@ const Page = ({ vm, children }: PropsWithChildren<{ vm: AdminPageViewBase }>) =>
 	</AdminLayout>
 );
 
-/** The built-in renderers `AdminPanel` uses for every screen. */
-export const adminDefaultViews: AdminViews = {
+/**
+ * Builds the built-in renderers, with `widgets` passed to the resource form
+ * (parent and inline fields). `AdminPanelOptions.formWidgets` uses it.
+ */
+export const createAdminDefaultViews = (options: { widgets?: FormWidgets } = {}): AdminViews => ({
 	dashboard: (vm) => {
 		const { t } = vm;
 		return (
@@ -166,6 +170,7 @@ export const adminDefaultViews: AdminViews = {
 				inlineGroups={vm.inlineGroups}
 				csrfToken={vm.csrfToken}
 				t={vm.t}
+				widgets={options.widgets}
 			/>
 		</Page>
 	),
@@ -327,4 +332,7 @@ export const adminDefaultViews: AdminViews = {
 			/>
 		</Page>
 	),
-};
+});
+
+/** The built-in renderers `AdminPanel` uses for every screen without `formWidgets`. */
+export const adminDefaultViews: AdminViews = createAdminDefaultViews();

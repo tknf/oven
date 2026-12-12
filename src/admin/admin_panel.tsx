@@ -83,7 +83,8 @@ import {
 import type { AdminInline, AdminResource, AdminResourceColumn } from "./admin_resource.js";
 import { normalizeAdminUsername } from "./normalize_username.js";
 import type { AdminAccountsCheckboxOption } from "./admin_accounts_users_form_view.js";
-import { adminDefaultViews } from "./admin_default_views.js";
+import { adminDefaultViews, createAdminDefaultViews } from "./admin_default_views.js";
+import type { FormWidgets } from "../form/form_field.js";
 import type { AdminViews } from "./admin_default_views.js";
 import { ADMIN_CSS } from "./admin_styles.js";
 import type { AdminBreadcrumb, AdminNavItem } from "./admin_layout.js";
@@ -1226,6 +1227,13 @@ export type AdminPanelOptions<E extends Env = Env> = {
 	 */
 	css?: { replace?: string; append?: string };
 	/**
+	 * Replacement field renderers for the built-in resource form (parent and
+	 * inline fields), by widget (`FormWidgets` from `@tknf/oven/form`),
+	 * including renderers for `widget: "custom"` fields. Field names, prefixes,
+	 * the CSRF field, and `enctype` stay the ones the form components compute.
+	 */
+	formWidgets?: FormWidgets;
+	/**
 	 * Enables scripts. When set, each request gets a fresh nonce
 	 * (`AdminViewAssets#nonce`), the built-in layouts load every `src` with
 	 * it, and the default `Content-Security-Policy` adds
@@ -1865,8 +1873,19 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		vm: AdminViewModelMap[S] & { screen: S },
 		status: ContentfulStatusCode = 200,
 	): Response | Promise<Response> {
-		const view = this.panelOptions?.views?.[vm.screen] ?? adminDefaultViews[vm.screen];
+		const view = this.panelOptions?.views?.[vm.screen] ?? this.defaultViews()[vm.screen];
 		return c.html(view(vm), status);
+	}
+
+	/** Built-in renderers with `formWidgets`, built once on first use. */
+	private widgetViews: AdminViews | undefined;
+
+	/** The built-in renderers: `adminDefaultViews`, or a copy with `formWidgets` applied. */
+	private defaultViews(): AdminViews {
+		const widgets = this.panelOptions?.formWidgets;
+		if (!widgets) return adminDefaultViews;
+		this.widgetViews ??= createAdminDefaultViews({ widgets });
+		return this.widgetViews;
 	}
 
 	/** Builds the view-model fields shared by every screen (`AdminViewBase`). */
