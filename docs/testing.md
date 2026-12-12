@@ -201,7 +201,7 @@ When a function's signature requires a binding type (e.g. `KVNamespace`,
 to a no-op function — enough to satisfy the type without wiring up
 `wrangler`'s `unstable_dev`/Miniflare bindings:
 
-```ts
+```ts check
 import { stubBinding } from "@tknf/oven/test";
 
 const kv = stubBinding<KVNamespace>();

@@ -62,7 +62,7 @@ flowchart LR
 
 ## Minimal example
 
-```ts
+```ts check
 // src/lib/storage.ts
 import { InMemoryStorage } from "@tknf/oven/storage";
 import type { Storage } from "@tknf/oven/storage";
@@ -303,7 +303,7 @@ app.get("/files/:key", (c) =>
 
 **Reading and writing a KV entry with a TTL:**
 
-```ts
+```ts check
 import { InMemoryKeyValueStore } from "@tknf/oven/kv";
 
 const store = new InMemoryKeyValueStore();

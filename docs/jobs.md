@@ -47,7 +47,7 @@ flowchart LR
 
 ## Minimal example
 
-```ts
+```ts check
 // src/domains/greetings/jobs.ts
 import { Job } from "@tknf/oven/jobs";
 

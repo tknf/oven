@@ -23,7 +23,7 @@ composed `MailMessage`s in the browser without actually sending them.
 
 ## Minimal example
 
-```ts
+```ts check
 // src/lib/mailer.ts
 import { ConsoleMailer } from "@tknf/oven/mailer";
 
@@ -108,7 +108,7 @@ for your provider's API. `send` (inherited) validates the message with
 timeout via the constructor's `timeoutMs`, and throws if the response isn't
 `ok`:
 
-```ts
+```ts check
 import { FetchMailer } from "@tknf/oven/mailer";
 import type { MailMessage } from "@tknf/oven/mailer";
 
@@ -139,7 +139,7 @@ copy-pasteable `FetchMailer` subclass for [Resend](https://resend.com/docs/api-r
 that maps every `MailMessage` field, including `cc`/`bcc` and
 Base64-encoded `attachments`:
 
-```ts
+```ts check
 // src/lib/resend_mailer.ts
 import { FetchMailer, normalizeMailAddresses } from "@tknf/oven/mailer";
 import type { MailAttachment, MailMessage } from "@tknf/oven/mailer";

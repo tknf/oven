@@ -31,7 +31,7 @@ export const visitorsRoutes = new Hono().get("/", (c) => {
 **Choosing an id generator for a `Model`** (the default is
 `SnowflakeIdGenerator` — see [Models](./models.md)):
 
-```ts
+```ts check
 import { SnowflakeIdGenerator, UuidV7IdGenerator, UlidIdGenerator, UuidV4IdGenerator } from "@tknf/oven/support";
 
 new SnowflakeIdGenerator(); // numeric string, edge-mode (random) by default

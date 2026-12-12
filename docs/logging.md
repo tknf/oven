@@ -27,7 +27,7 @@ through the same `Logger` so both end up in one place — see "Bridging
 
 ## Minimal example
 
-```ts
+```ts check
 import { ConsoleLogger } from "@tknf/oven/logging";
 
 const logger = new ConsoleLogger({ service: "checkout" }, { redact: true });
@@ -50,7 +50,7 @@ requestLogger.warn("rate limit close to exhausted", { remaining: 3 });
 **Bridging `hono/logger` into `Logger`.** Pass `hono/logger` a function that
 forwards each line to your `Logger`:
 
-```ts
+```ts check
 import { Hono } from "hono";
 import { logger as honoLogger } from "hono/logger";
 import { ConsoleLogger } from "@tknf/oven/logging";
@@ -75,7 +75,7 @@ app.use(honoLogger((message) => appLogger.info(message)));
 so handlers pull a logger already carrying `requestId` via `useLogger(c)`
 instead of constructing one by hand:
 
-```ts
+```ts check
 // src/lib/logger.ts
 import { ConsoleLogger } from "@tknf/oven/logging";
 import { ScopedValueAccessor } from "@tknf/oven/routing";
@@ -107,7 +107,7 @@ app.onError(errors.onError);
 by an API but you don't want output during a test run, construct a
 `NullLogger` instead of a real one — same interface, no-op `write`:
 
-```ts
+```ts check
 import { NullLogger } from "@tknf/oven/logging";
 
 const logger = new NullLogger();

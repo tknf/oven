@@ -47,7 +47,7 @@ flowchart LR
 A resource that renders as either HTML or JSON depending on the `Accept`
 header:
 
-```tsx
+```tsx check
 // src/domains/books/views.tsx
 import type { Context, Env } from "hono";
 import { View } from "@tknf/oven/view";
@@ -103,7 +103,7 @@ prepend (or insert) your own `ViewFormat` entries — the array order is the
 negotiation priority order, and `respond` picks the first entry whose
 `contentTypes` intersects the `Accept` header:
 
-```ts
+```ts check
 import type { Context, Env } from "hono";
 import { View, type ViewFormat } from "@tknf/oven/view";
 

@@ -77,9 +77,12 @@ or subpath export, update all affected surfaces in the same change:
 
 Verify examples against `src/**` and `test/**`. Afterward, run `vp check` and
 `vp test run test/docs` (which checks that every documented `@tknf/oven` import and
-every name in the `subpaths.md` table is exported), verify relative documentation
+every name in the `subpaths.md` table is exported, and type-checks every code block
+fenced as ` ```ts check ` or ` ```tsx check `), verify relative documentation
 links and GitHub heading anchors, and search public-facing text for prohibited
-framework analogies.
+framework analogies. Mark a new or edited example `check` when it is
+self-contained (it imports everything it uses); leave fragments that rely on
+surrounding prose unmarked.
 
 ## Codex ownership and agents
 
