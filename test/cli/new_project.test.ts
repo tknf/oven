@@ -77,6 +77,10 @@ describe("planProject", () => {
 			"@libsql/client": expect.any(String),
 		});
 		expect(pkg.devDependencies).toHaveProperty("vite-plus");
+		expect(JSON.parse(files.get("package.json") ?? "")).toHaveProperty(
+			"devEngines.packageManager.name",
+			"pnpm",
+		);
 	});
 
 	test("cloudflare projects bind D1 and apply migrations with wrangler", () => {

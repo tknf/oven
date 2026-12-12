@@ -49,6 +49,9 @@ const VERSIONS = {
 	wrangler: "^4.106.0",
 } as const;
 
+/** pnpm version `vp` installs the generated project with (`devEngines.packageManager`). */
+const PNPM_VERSION = "11.9.0";
+
 /** Whether `name` is a valid npm package name (lowercase, URL-safe, optionally scoped). */
 export const isValidPackageName = (name: string): boolean =>
 	/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) && name.length <= 214;
@@ -111,6 +114,7 @@ const packageJson = ({ name, runtime, dialect, ovenVersion }: ProjectOptions): s
 		scripts,
 		dependencies,
 		devDependencies,
+		devEngines: { packageManager: { name: "pnpm", version: PNPM_VERSION, onFail: "download" } },
 	});
 };
 
