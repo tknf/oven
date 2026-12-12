@@ -34,6 +34,7 @@ import {
 import type { KeyValueStore } from "../kv/key_value_store.js";
 import { isAtomicFixedWindowCounter } from "../kv/key_value_store.js";
 import { encodeBase64Url } from "../support/base64url.js";
+import { reportSecurityWarning } from "./security_warning.js";
 
 /** Primitive key component accepted by `normalizeRateLimitKey` and `rateLimit`. */
 export type RateLimitKeyPart = string | number;
@@ -166,8 +167,10 @@ export class RateLimiter {
 		options: RateLimiterOptions = {},
 	) {
 		if (options.allowNonAtomic !== true && !isAtomicFixedWindowCounter(store)) {
-			console.warn(
+			reportSecurityWarning(
+				"rate-limiter-non-atomic",
 				`RateLimiter: ${store.constructor.name} is not an AtomicFixedWindowCounter, so concurrent requests can exceed the limit. Use an atomic store, or pass { allowNonAtomic: true } to accept this. A future major release will throw.`,
+				false,
 			);
 		}
 	}

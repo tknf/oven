@@ -15,6 +15,12 @@ export type {
 	RateLimitResult,
 } from "./rate_limiter.js";
 export * from "./secure_headers.js";
+export {
+	getSecurityWarningMode,
+	SecurityWarningError,
+	setSecurityWarningMode,
+} from "./security_warning.js";
+export type { SecurityWarningCode, SecurityWarningMode } from "./security_warning.js";
 export * from "./trusted_host.js";
 export * from "./url_signer.js";
 export * from "./webhook_verifier.js";

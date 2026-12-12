@@ -15,6 +15,7 @@
  */
 import type { Context, Env, MiddlewareHandler } from "hono";
 import type { UpgradeWebSocket, WSContext, WSEvents, WSMessageReceive } from "hono/ws";
+import { reportSecurityWarning } from "../security/security_warning.js";
 
 /**
  * Which `Origin` header values may open a WebSocket. `"same-origin"` accepts only
@@ -108,11 +109,14 @@ export abstract class WebSocketHandler<E extends Env = Env> {
 		const { allowedOrigins } = options;
 		if (allowedOrigins === undefined) {
 			const name = this.constructor.name;
-			if (!warnedHandlers.has(name)) {
-				warnedHandlers.add(name);
-				console.warn(
+			if (
+				reportSecurityWarning(
+					"websocket-origins-missing",
 					`${name}: middleware() has no allowedOrigins option, so any site can open this WebSocket with the user's cookies. Pass allowedOrigins (for example "same-origin"). A future major release will default to "same-origin".`,
-				);
+					warnedHandlers.has(name),
+				)
+			) {
+				warnedHandlers.add(name);
 			}
 			return upgrade;
 		}

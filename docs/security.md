@@ -402,6 +402,31 @@ export const ordersRoutes = new Hono()
   });
 ```
 
+**Failing tests on an insecure configuration:**
+
+oven logs a one-time `console.warn` when a security option is missing or
+unsafe: a cookie-backed class without `secure`, a short secret,
+`Encrypter#encrypt` without `purpose`, a non-atomic `RateLimiter` store,
+`AdminPanel` without `csrf` or (with login) `rateLimiter`, `MailPreviewHandler`
+without `authorize`, `WebSocketHandler#middleware` without `allowedOrigins`, a
+`cacheFragment` fragment with a CSRF field, and a `Logger` without `redact`.
+`setSecurityWarningMode("throw")` makes each of these throw a
+`SecurityWarningError` (with a `code` such as `"admin-csrf-missing"`) on every
+occurrence, so the tests that exercise the configuration fail:
+
+```ts
+// vitest.setup.ts (listed in test.setupFiles)
+import { setSecurityWarningMode } from "@tknf/oven/security";
+
+setSecurityWarningMode("throw");
+```
+
+In this mode an unset cookie `secure` is reported in every environment, not
+only under `NODE_ENV=production`; pass `secure: false` explicitly where plain
+HTTP is intended. A warning raised inside a request handler becomes a `500`
+response. Only code that runs is checked. Keep the default `"warn"` in
+production.
+
 ## Gotchas / Security notes
 
 - **Forwarding headers are client-controlled unless a proxy overwrites them.**

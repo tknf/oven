@@ -27,6 +27,7 @@
  */
 import { decodeBase64Url, encodeBase64Url } from "../support/base64url.js";
 import { warnWeakSecrets } from "../support/secret_strength_warning.js";
+import { reportSecurityWarning } from "./security_warning.js";
 
 export type EncrypterOptions = {
 	/**
@@ -87,11 +88,15 @@ const purposeData = (purpose: string): Uint8Array<ArrayBuffer> => {
 let missingPurposeWarned = false;
 
 const warnMissingPurpose = (): void => {
-	if (missingPurposeWarned) return;
-	missingPurposeWarned = true;
-	console.warn(
-		'Encrypter: encrypt() was called without a purpose, so the ciphertext is not bound to what it is for and uses the legacy format. Pass { purpose } (for example "user.api-key") to encrypt() and decrypt(). A future major release will require it.',
-	);
+	if (
+		reportSecurityWarning(
+			"encrypter-purpose-missing",
+			'Encrypter: encrypt() was called without a purpose, so the ciphertext is not bound to what it is for and uses the legacy format. Pass { purpose } (for example "user.api-key") to encrypt() and decrypt(). A future major release will require it.',
+			missingPurposeWarned,
+		)
+	) {
+		missingPurposeWarned = true;
+	}
 };
 
 type ParsedCiphertext = {
