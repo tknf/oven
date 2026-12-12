@@ -39,7 +39,7 @@ These guides ship inside the npm package, so the copy under `node_modules/@tknf/
 - [Helpers](docs/helpers.md): CSV, currency/date-time/duration formatting, DOM ids (`@tknf/oven/helpers`).
 - [Support](docs/support.md): id generators, signed cookies, base64url, env validation, constant-time compare (`@tknf/oven/support`).
 - [Vite assets](docs/vite.md): `ViteAssets`, manifest resolution (`@tknf/oven/vite`).
-- [CLI](docs/cli.md): the `oven generate`/`oven g` scaffolding bin (not a subpath export — it ships as `@tknf/oven`'s `bin`).
+- [CLI](docs/cli.md): the `oven new` project generator and the `oven generate`/`oven g` scaffolding bin (not a subpath export — it ships as `@tknf/oven`'s `bin`).
 
 ## Deploying & testing
 

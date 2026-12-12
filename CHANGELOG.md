@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Added `oven new <dir>` to the CLI. It writes a runnable project for Node.js with SQLite (libSQL), Cloudflare Workers with D1, or Node.js with PostgreSQL (postgres.js) (`--runtime`, `--dialect`): app composition with `TrustedHost` and `SecureHeaders`, database wiring, a drizzle-kit configuration, a layout, an example domain, and route tests. The project uses Vite+ (`vp`).
 - Added `absoluteTimeoutSeconds` to `KeyValueSessionStorage` and `{SQLite,Pg,MySql}DatabaseSessionStorage` (`@tknf/oven/session`), which ends a session a fixed time after it was created or regenerated regardless of activity. The database storages require an optional `createdAt` column (`{SQLite,Pg,MySql}SessionCreatedAtRecordTable`).
 - Added `clientIp` and `ClientIpSource` (`@tknf/oven/security`) to read the client IP address from an explicitly trusted source (`CF-Connecting-IP`, `X-Forwarded-For` with a trusted proxy count, or the runtime's `getConnInfo`). The rate-limit examples in `docs/security.md` now use it instead of reading `CF-Connecting-IP` with an `"unknown"` fallback.
 - Added the `skipLocked` option (`LockingDatabaseJobWorkerOptions`) to `PgDatabaseJobWorker` and `MySqlDatabaseJobWorker` (`@tknf/oven/jobs`). It claims each row in a transaction with `SELECT ... FOR UPDATE SKIP LOCKED`, so concurrent workers take different rows instead of racing for the same candidates.

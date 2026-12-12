@@ -2,22 +2,24 @@
 
 ## What / Why
 
-`@tknf/oven` ships a small `oven` bin (`oven generate`, aliased `oven g`) that
-scaffolds a starting-point file inside a domain directory
+`@tknf/oven` ships a small `oven` bin. `oven new` creates a runnable project,
+and `oven generate` (aliased `oven g`) scaffolds a starting-point file inside a
+domain directory
 (`src/domains/<domain>/`, see
 [Application structure](./getting-started.md#application-structure)). It is a
 developer-machine-only tool: it never runs at request time and is not imported
 from `@tknf/oven` itself, so it's not a subpath export like the rest of this
 documentation — install the package and the `oven` command becomes available
 wherever your package manager puts installed bins on `PATH`. It parses argv by
-hand (no CLI framework dependency) and only ever writes one new file per
-invocation; nothing it generates is wired into your app automatically — add
+hand (no CLI framework dependency). `oven generate` only ever writes one new
+file per invocation; nothing it generates is wired into your app automatically — add
 the `import`/mounting yourself (consistent with oven's "no magic" principle,
 see [Concepts](./concepts.md)).
 
 ## Usage
 
 ```
+oven new <dir> [--runtime node|cloudflare] [--dialect sqlite|pg] [--name <package-name>]
 oven generate <type> <domain> [name] [--dir <path>] [--dialect sqlite|pg|mysql] [--force]
 oven g <type> <domain> [name] ...   # alias for generate
 
@@ -50,6 +52,39 @@ a name that already ends in the type's class suffix (e.g. `BookModel` for
 
 An unrecognized `--` flag (anything not in `--dir`/`--dialect`/`--force`) is
 rejected up front with the usage text, before any file is planned or written.
+
+## Creating a project with `oven new`
+
+`oven new <dir>` writes a project into a new or empty directory and refuses a
+directory that has files. It supports three combinations:
+
+| `--runtime` | `--dialect` | Database client | Entry point |
+| --- | --- | --- | --- |
+| `node` (default) | `sqlite` (default) | libSQL (`drizzle-orm/libsql`) | `src/server.ts` (`@hono/node-server`) |
+| `cloudflare` | `sqlite` | D1 (`drizzle-orm/d1`) | `src/worker.ts` (`wrangler.jsonc`) |
+| `node` | `pg` | postgres.js (`drizzle-orm/postgres-js`) | `src/server.ts` (`@hono/node-server`) |
+
+`--name` sets the `package.json` name and defaults to the directory name. The
+project follows [Application structure](./getting-started.md#application-structure)
+and uses Vite+ (`vp`) for install, check, test, and (on Node) the dev server and
+build:
+
+- `src/main.ts` exports `createApp({ registerDatabase })`, which applies
+  `TrustedHost` (only `localhost` and `127.0.0.1` until you add your host to
+  `TRUSTED_HOSTS`), `SecureHeaders`, the database, and a layout, and mounts an
+  example `posts` domain (schema, model, routes, views). Errors other than
+  `HTTPException` are logged with a `ConsoleLogger` that has `redact: true`.
+- `src/db/client.ts` creates the Drizzle client and exports
+  `registerDatabase`/`useDatabase`; `db/config.ts` configures drizzle-kit.
+- `test/support/app.ts` builds the app against a temporary database
+  (`createTestDb` for SQLite; the `TEST_DATABASE_URL` database for PostgreSQL,
+  skipped when unset), and `test/domains/posts/routes.test.ts` tests the routes.
+
+The project has no migrations yet. Run `vp install`, then `vp run db:generate`
+to write the first one, and `vp run db:migrate` to apply it (on Cloudflare,
+to the local D1 database). Sessions, CSRF protection, and authentication are
+not included; add them as described in [Sessions](./sessions.md),
+[Security](./security.md), and [Auth](./auth.md).
 
 ## Generator reference
 
@@ -92,6 +127,10 @@ migrations, or seed scripts.
   [Admin panel](./admin.md#adding-a-resource-crud-screen).
 
 ## Gotchas
+
+- **`oven new` pins the `@tknf/oven` range to the version that ran it.** The
+  other dependency ranges are fixed in the CLI and checked in this repository's
+  CI by generating each combination and running its check and tests.
 
 - **Nothing generated is auto-registered.** Generated routes aren't
   mounted with `app.route(...)`, a generated schema isn't re-exported from

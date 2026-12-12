@@ -80,7 +80,7 @@ oven targets Web-standard `Request`/`Response` and runs anywhere Hono does, incl
 
 ## What it provides
 
-- **Project layout and generator** — the domain-based layout (`src/domains/<name>/`) and `oven generate` scaffolding.
+- **Project layout and generator** — the domain-based layout (`src/domains/<name>/`), `oven new` for a runnable project, and `oven generate` scaffolding.
 - **Routing and views** — `ContextAccessor` DI (`register`/`use`), `NamedRoutes`, `ErrorPages`, health checks, `View` multi-format responses, layouts, and fragment caching.
 - **Data** — `Model` (a thin base over Drizzle for SQLite, PostgreSQL, and MySQL), `DatabaseAccessor`, `Datasource`/`RestDatasource`, pagination, and an append-only audit log.
 - **Forms** — Standard Schema validation, `FormView`, and upload validation.
