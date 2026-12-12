@@ -2,7 +2,7 @@
  * `AdminPanel`'s built-in login screen (`admin_panel.tsx`'s `/login` route). Unlike
  * every other admin screen, this one does **not** render inside `AdminLayout` — a
  * logged-out visitor has no header user-tools or sidebar nav to show, so this is
- * its own self-contained HTML document (same `<style>{raw(ADMIN_CSS)}</style>`
+ * its own self-contained HTML document (same `AdminHeadAssets`
  * inlining convention as `AdminLayout`, kept in sync manually since there is no
  * shared base to factor the `<head>` into without adding one just for this).
  *
@@ -11,10 +11,10 @@
  * (brand, csrf token, `next`, translated strings) up front and passes it in.
  */
 import { adminPathFor } from "./admin_routes.js";
-import { raw } from "hono/html";
 import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
 import type { AdminT } from "./admin_catalog.js";
-import { ADMIN_CSS } from "./admin_styles.js";
+import { AdminHeadAssets } from "./admin_layout.js";
+import type { AdminViewAssets } from "./admin_view_models.js";
 
 export type AdminLoginViewProps = {
 	/** Brand name shown in the page title and card header. */
@@ -37,6 +37,8 @@ export type AdminLoginViewProps = {
 	username: string;
 	lang: string;
 	t: AdminT;
+	/** Stylesheet and scripts for the head. Omitted renders only `ADMIN_CSS`. */
+	assets?: AdminViewAssets;
 };
 
 /** Self-contained HTML document for the login screen (no `AdminLayout`; see the module JSDoc). */
@@ -49,6 +51,7 @@ export const AdminLoginView = ({
 	username,
 	lang,
 	t,
+	assets,
 }: AdminLoginViewProps) => (
 	<html lang={lang}>
 		<head>
@@ -56,9 +59,7 @@ export const AdminLoginView = ({
 			<title>
 				{brand} — {t("auth.logIn")}
 			</title>
-			{/* ADMIN_CSS is a developer-authored static constant (no user input flows into
-			 * it), so it is inserted verbatim via `raw()`, same as `AdminLayout`. */}
-			<style>{raw(ADMIN_CSS)}</style>
+			<AdminHeadAssets assets={assets} />
 		</head>
 		<body class="login">
 			<form class="login-form" method="post" action={adminPathFor(basePath, "login")}>

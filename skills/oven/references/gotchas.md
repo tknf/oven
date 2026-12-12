@@ -417,6 +417,38 @@ code)` (verifies against the pending secret, only then sets
   min to max value (two `AdminModel#listPage` calls, no new aggregation
   query), not only periods that actually contain rows, so a selected period
   can render an empty list. No nav renders unless implemented.
+- **`AdminPanel` renders every screen from a JSON-safe view model** —
+  handlers keep authentication, permission checks, CSRF, rate limiting,
+  validation, audit logging, status codes, redirects, and headers, then pass
+  only an `AdminViewModel` (`@tknf/oven/admin`) to the renderer, never the
+  `Context`. Resource rows carry only `columns()` plus the primary key
+  (`exclude()`d columns are dropped), account rows never carry `passwordHash`
+  or TOTP secrets, and forms are `FormBinding` (`toJSON()` gives
+  `{ fields, baseErrors }`). See `docs/admin.md`'s "Screen view models".
+- **Replace form widgets with `widgets`, not by hand-writing inputs** —
+  `FormView`/`FormField` take `widgets: FormWidgets` (per built-in widget, plus
+  `custom: { [type]: renderer }` for `widget: "custom"` fields; unregistered
+  custom types fall back to a text input). Renderers get the `BoundField`, so
+  names/prefixes stay correct. `FormView` sets `enctype="multipart/form-data"`
+  itself when a field is a file input (`includesFiles` for inline/child file
+  inputs). `AdminPanelOptions.formWidgets` applies widgets to the admin
+  resource form.
+- **`AdminPanel`'s `json: true` serves view models as JSON** to requests
+  with `Accept: application/json` (no `t`/`assets`), and accepts JSON bodies
+  (`true` = checked, `false`/`null` = omitted). Same handlers, so auth,
+  permissions, CSRF (`X-CSRF-Token` header), rate limits, and validation
+  apply. Completed actions are `200 { redirect, messages }` (not flashed),
+  validation failures `422` with the view model, not-logged-in `401
+{ error, redirect }`, other errors `{ error }`.
+- **Customize `AdminPanel` screens with `views`/`css`/`scripts`** — `views`
+  replaces one screen's renderer (`(vm) => JSX`, unlisted screens use
+  `adminDefaultViews`); a denied request never reaches it and a validation
+  failure reaches it with errors and `422`. `css: { replace?, append? }` is
+  inlined verbatim (developer input only). `scripts: { src? }` adds a
+  per-request nonce (`vm.assets.nonce`) and `script-src 'nonce-…'` to the
+  default CSP; a string `contentSecurityPolicy` is sent unchanged without it.
+  Do not override `middleware()`/`register()` in a subclass to customize: it
+  can drop auth and CSRF and is unsupported.
 - **`AdminPanel`'s dashboard (`GET /admin`) is resource-driven** — once you
   inject `resources`, the dashboard shows a module list of every resource
   (with `Add`/`Change` links) instead of the plain welcome message. Every

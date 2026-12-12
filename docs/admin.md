@@ -678,9 +678,14 @@ kind (only an inlined `<style>`), so the default closes as tightly as:
 default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
 ```
 
-Pass a string to replace it outright (e.g. if you've customized the layout
-to add your own script or an image), or `false` to omit the header
-entirely:
+To load your own scripts, set `scripts` instead of rewriting the policy (see
+[Replacing screen renderers, CSS, and scripts](#replacing-screen-renderers-css-and-scripts)):
+each request then gets a fresh nonce, and the default policy adds
+`script-src 'nonce-<nonce>'`.
+
+Pass a string to replace it outright (e.g. to allow an image host), or `false`
+to omit the header entirely. A string is sent unchanged, so it never contains
+the per-request nonce:
 
 ```ts
 new AdminPanel<AppEnv>({
@@ -711,6 +716,116 @@ app.route("/admin", new AdminPanel<AppEnv>({ authorize: (c) => accountGuard.use(
 Without `languageDetector` applied (or for an unsupported/undetected
 language), the panel falls back to English.
 
+### Screen view models
+
+Every handler separates processing from rendering. It runs authentication,
+permission checks, CSRF, rate limiting, schema validation, and audit logging,
+and decides the status code, redirect, and headers. It then builds a view
+model for the screen and passes only that object to the renderer. The
+built-in renderer passes it to the public view components (`AdminLayout`,
+`AdminResourceListView`, ...), so the HTML is the same as before.
+
+The view model types are exported from `@tknf/oven/admin`. `AdminViewModel`
+is the union of every screen, discriminated by `screen` (`"dashboard"`,
+`"resourceList"`, `"resourceForm"`, `"login"`, `"accountsUsersList"`, ...);
+`AdminViewModelMap` maps each screen name to its type. Every screen inside the
+layout extends `AdminPageViewBase` (brand, language, base path, nav,
+breadcrumbs, flash messages, user tools, CSRF token, and `t`); the login and
+TOTP screens extend `AdminViewBase`.
+
+A view model is safe to serialize with `JSON.stringify` as a whole:
+
+- A resource row (`AdminResourceRowView`) holds only its primary key (`id`)
+  and its display columns (`values`, from `AdminResource#columns()`), so a
+  column hidden with `exclude()` is not included. Cell values are strings,
+  numbers, booleans, or `null`; a `bigint` becomes a string.
+- An operator-account row holds only `id`, `username`, `label`, `isActive`,
+  `isSuperuser`, and `lastLoginAt`, never `passwordHash`, TOTP secrets, or an
+  extended table's extra columns.
+- A form is a `FormBinding`, which cannot run validation. Its `toJSON()`
+  returns `{ fields, baseErrors }`.
+
+### Replacing screen renderers, CSS, and scripts
+
+`views` replaces the renderer of individual screens. Each renderer receives
+only that screen's view model and returns JSX or `html`-tagged output from
+`hono/html`, so interpolated values are escaped. Screens without an entry use
+`adminDefaultViews`, which you can also call to wrap the built-in output:
+
+```tsx
+import { html } from "hono/html";
+import { AdminPanel, adminDefaultViews } from "@tknf/oven/admin";
+
+new AdminPanel<AppEnv>({
+  authorize: (c) => accountGuard.use(c).role === "admin",
+  views: {
+    resourceList: (vm) =>
+      vm.resourceKey === "books"
+        ? html`<ul>${vm.rows.map((row) => html`<li>${row.values.title}</li>`)}</ul>`
+        : adminDefaultViews.resourceList(vm),
+  },
+  css: { append: "#header { background: #123; }" },
+  scripts: { src: ["/assets/admin.js"] },
+});
+```
+
+A renderer cannot change processing. Authentication, permission checks,
+CSRF, rate limiting, validation, and audit logging run before it, and the
+handler decides the status code, redirects, and headers. A denied request
+never reaches the renderer; a validation failure reaches it with the errors in
+`vm.form` and status `422`.
+
+- `css.replace` replaces the built-in stylesheet and `css.append` adds rules
+  after it. Both are inlined verbatim, so they must come from your code, never
+  from request input.
+- `scripts` enables scripts. The built-in layouts load each `src` with the
+  request's nonce (`vm.assets.nonce`), and a custom renderer can use the same
+  nonce for an inline script. Without `scripts`, no script is allowed. The
+  panel ships no script of its own; every screen works without one.
+- `formWidgets` replaces field renderers in the built-in resource form,
+  parent and inline rows alike (`FormWidgets` from `@tknf/oven/form`,
+  including `widget: "custom"` renderers). A custom form screen can reuse
+  `AdminInlineGroupFields`, which names the inline row fields and the
+  `__total`/`__pk`/`__delete` inputs the handler reads.
+- The public view components (`AdminLayout`, `AdminResourceListView`, ...)
+  accept an `assets` prop; pass `vm.assets` so a custom screen keeps the
+  configured stylesheet and scripts.
+
+### Serving JSON to another client
+
+`json: true` lets a separate client (an SPA, a script) use the same handlers.
+A request whose `Accept` header includes `application/json` gets the screen's
+view model as JSON (without `t` and `assets`), and may send an
+`application/json` body instead of form data. Send the CSRF token from any
+view model's `csrfToken` in the `X-CSRF-Token` header.
+
+```ts
+new AdminPanel<AppEnv>({ session, csrf, accounts: { users }, json: true });
+
+const page = await fetch("/admin/resources/books", { headers: { Accept: "application/json" } });
+const { csrfToken, rows } = await page.json();
+await fetch("/admin/resources/books", {
+  method: "POST",
+  headers: { Accept: "application/json", "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+  body: JSON.stringify({ title: "New book" }),
+});
+```
+
+| Outcome | HTML | JSON |
+| --- | --- | --- |
+| A screen | `200` HTML | `200` view model |
+| Validation failure | `422` form | `422` view model, errors in `form` |
+| Completed action | `303` redirect, flashed message | `200` `{ redirect, messages }` (nothing flashed) |
+| Not logged in | redirect to `/login?next=…` | `401` `{ error, redirect }` |
+| Failed login | `401`/`429` login screen | `401`/`429` login view model |
+| Other errors | plain text | same status, `{ error }` |
+
+In a JSON body, a string or number becomes the field value, `true` becomes a
+checked checkbox, `false` or `null` leaves the field out, and an array becomes
+a multi-value field. Login, TOTP, and logout work the same way, with the same
+session cookie, rate limit, and timing protection. Every response carries
+`Vary: Accept` when `json` is enabled.
+
 ### Internal routing conventions
 
 The panel uses `NamedRoutes` for its links, form actions, and redirects, sharing
@@ -730,8 +845,12 @@ read-only resource rules, and bulk-action handling apply to the mounted routes.
 - **The Content-Security-Policy header is on by default and needs no
   wiring**, unlike `csrf`/`bodyLimitBytes`/`rateLimiter` above. Pass
   `contentSecurityPolicy: false` only if you've customized the layout in a
-  way the strict default can't accommodate (e.g. added a script or an
+  way the strict default can't accommodate (e.g. an
   external image); see "Content Security Policy" above.
+- **Customize screens through `views`, `css`, and `scripts`, not by
+  overriding `middleware()` or `register()` in a subclass.** Overriding those
+  methods can drop authentication, CSRF, and the other checks; it is not a
+  supported extension point and may be closed in a future major release.
 - **CSRF is not enforced unless you inject `csrf`.** This mirrors the
   general CSRF guidance in [Security](./security.md) and
   [`SECURITY.md`](../SECURITY.md): wire CSRF verification into the

@@ -17,6 +17,23 @@ import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
 import type { AdminT } from "./admin_catalog.js";
 import type { AdminMessage, AdminUserTools } from "./admin_types.js";
 import { ADMIN_CSS } from "./admin_styles.js";
+import type { AdminViewAssets } from "./admin_view_models.js";
+
+/**
+ * The stylesheet and scripts of an admin document head. Without `assets`,
+ * renders only `ADMIN_CSS`, exactly as before. The CSS comes from the
+ * developer's configuration (`AdminPanelOptions.css`, never request input),
+ * so it is inserted verbatim via `raw()`: escaping would break selectors that
+ * contain quotes (e.g. `nav[aria-label="pagination"]`).
+ */
+export const AdminHeadAssets = ({ assets }: { assets?: AdminViewAssets }) => (
+	<>
+		<style>{raw(assets?.css ?? ADMIN_CSS)}</style>
+		{assets?.nonce
+			? assets.scripts.map((src) => <script src={src} nonce={assets.nonce ?? undefined} defer />)
+			: null}
+	</>
+);
 
 /** A single navigation item (link target and label). */
 export type AdminNavItem = {
@@ -75,6 +92,8 @@ export type AdminLayoutProps = PropsWithChildren<{
 	 */
 	currentPath: string;
 	t: AdminT;
+	/** Stylesheet and scripts for the head. Omitted renders only `ADMIN_CSS`. */
+	assets?: AdminViewAssets;
 }>;
 
 /**
@@ -248,16 +267,13 @@ export const AdminLayout = ({
 	csrfToken,
 	currentPath,
 	t,
+	assets,
 }: AdminLayoutProps) => (
 	<html lang={lang}>
 		<head>
 			<meta charset="utf-8" />
 			<title>{brand}</title>
-			{/* ADMIN_CSS is a developer-authored static constant (no user input flows into
-			 * it), so it is inserted verbatim via `raw()` instead of `{ADMIN_CSS}`, which
-			 * would HTML-escape the double quotes inside CSS selectors/values and break
-			 * the rules that use them (e.g. `nav[aria-label="pagination"]`). */}
-			<style>{raw(ADMIN_CSS)}</style>
+			<AdminHeadAssets assets={assets} />
 		</head>
 		<body>
 			<a class="visually-hidden-focusable" href="#content">

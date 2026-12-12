@@ -79,16 +79,40 @@
  * validation, the default value doesn't kill native validation).
  */
 import type { Child } from "hono/jsx";
+import type { JSX } from "hono/jsx/jsx-runtime";
 import type { BoundField, FieldAttrs, FormBinding, SelectOption } from "./form.js";
 import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
+
+/** A `BoundField` of one widget. */
+type BoundFieldOf<Widget extends BoundField["widget"]> = Extract<BoundField, { widget: Widget }>;
+
+/**
+ * Replacement renderers for `FormField`, keyed by widget. A renderer receives
+ * the bound field (name, id, value, errors, ARIA ids) and returns JSX, so the
+ * field name, prefix, and value stay the ones `Form#bind` computed. `custom`
+ * maps a `widget: "custom"` field's `type` to its renderer.
+ */
+export type FormWidgets = {
+	[Widget in Exclude<BoundField["widget"], "custom">]?: (
+		field: BoundFieldOf<Widget>,
+	) => JSX.Element;
+} & {
+	custom?: Record<string, (field: BoundFieldOf<"custom">) => JSX.Element>;
+};
 
 /** Props for `FormField`. */
 export type FormFieldProps = {
 	field: BoundField;
+	/** Replacement renderers by widget. Widgets without an entry use the built-in rendering. */
+	widgets?: FormWidgets;
 };
 
-/** The common hint/error message (`role="alert"`) block, appended after every widget (except hidden). */
-const FieldMessages = ({ field }: { field: BoundField }) => (
+/**
+ * The hint and error message (`role="alert"`) of one field, with the ids its
+ * control's `aria-describedby` points to. Every built-in widget except
+ * `hidden` renders it after the control; a custom widget renderer can too.
+ */
+export const FormFieldMessages = ({ field }: { field: BoundField }) => (
 	<>
 		{field.hint && <p id={field.hintId}>{field.hint}</p>}
 		{field.error && (
@@ -127,7 +151,7 @@ const InputField = ({ field }: { field: Extract<BoundField, { widget: "input" }>
 			aria-describedby={field.describedBy}
 			{...field.attrs}
 		/>
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</div>
 );
 
@@ -153,7 +177,7 @@ const TextareaField = ({ field }: { field: Extract<BoundField, { widget: "textar
 		>
 			{field.value}
 		</textarea>
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</div>
 );
 
@@ -184,7 +208,7 @@ const SelectField = ({ field }: { field: Extract<BoundField, { widget: "select" 
 				</option>
 			))}
 		</select>
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</div>
 );
 
@@ -204,7 +228,7 @@ const CheckboxField = ({ field }: { field: Extract<BoundField, { widget: "checkb
 			{...field.attrs}
 		/>
 		<label for={field.id}>{field.label}</label>
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</div>
 );
 
@@ -246,7 +270,7 @@ const OptionGroupField = ({
 				</div>
 			);
 		})}
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</fieldset>
 );
 
@@ -271,7 +295,7 @@ const FileField = ({ field }: { field: Extract<BoundField, { widget: "file" }> }
 			aria-describedby={field.describedBy}
 			{...field.attrs}
 		/>
-		<FieldMessages field={field} />
+		<FormFieldMessages field={field} />
 	</div>
 );
 
@@ -281,11 +305,70 @@ const HiddenField = ({ field }: { field: Extract<BoundField, { widget: "hidden" 
 );
 
 /**
- * Renders one field's view according to `field.widget` (see the module JSDoc
- * "Per-widget rendering policy"). `aria-describedby` uses `field.describedBy`
- * as-is (already computed by `FormBinding#field`).
+ * The fallback for a `widget: "custom"` field without a registered renderer:
+ * a text input carrying the field's single value.
  */
-export const FormField = ({ field }: FormFieldProps) => {
+const CustomFallbackField = ({ field }: { field: BoundFieldOf<"custom"> }) => (
+	<div>
+		<label for={field.id}>{field.label}</label>
+		<input
+			type="text"
+			id={field.id}
+			name={field.name}
+			value={field.value}
+			required={field.required}
+			disabled={field.disabled}
+			readonly={field.readonly}
+			autofocus={field.autofocus}
+			placeholder={field.placeholder}
+			aria-invalid={field.error ? "true" : undefined}
+			aria-describedby={field.describedBy}
+			{...field.attrs}
+		/>
+		<FormFieldMessages field={field} />
+	</div>
+);
+
+/** Looks up the replacement renderer for `field`, if `widgets` has one. */
+const replacementFor = (
+	field: BoundField,
+	widgets: FormWidgets | undefined,
+): JSX.Element | null => {
+	if (!widgets) return null;
+	switch (field.widget) {
+		case "textarea":
+			return widgets.textarea ? widgets.textarea(field) : null;
+		case "select":
+			return widgets.select ? widgets.select(field) : null;
+		case "checkbox":
+			return widgets.checkbox ? widgets.checkbox(field) : null;
+		case "radio-group":
+			return widgets["radio-group"] ? widgets["radio-group"](field) : null;
+		case "checkbox-group":
+			return widgets["checkbox-group"] ? widgets["checkbox-group"](field) : null;
+		case "file":
+			return widgets.file ? widgets.file(field) : null;
+		case "hidden":
+			return widgets.hidden ? widgets.hidden(field) : null;
+		case "custom": {
+			const render = widgets.custom?.[field.type];
+			return render ? render(field) : null;
+		}
+		default:
+			return widgets.input ? widgets.input(field) : null;
+	}
+};
+
+/**
+ * Renders one field's view according to `field.widget` (see the module JSDoc
+ * "Per-widget rendering policy"), or with its replacement renderer from
+ * `widgets`. `aria-describedby` uses `field.describedBy` as-is (already
+ * computed by `FormBinding#field`).
+ */
+export const FormField = ({ field, widgets }: FormFieldProps) => {
+	const replacement = replacementFor(field, widgets);
+	if (replacement !== null) return replacement;
+
 	switch (field.widget) {
 		case "textarea":
 			return <TextareaField field={field} />;
@@ -315,6 +398,8 @@ export const FormField = ({ field }: FormFieldProps) => {
 			return <FileField field={field} />;
 		case "hidden":
 			return <HiddenField field={field} />;
+		case "custom":
+			return <CustomFallbackField field={field} />;
 		default:
 			return <InputField field={field} />;
 	}
@@ -350,8 +435,41 @@ export type FormViewProps = {
 	 * kill native validation.
 	 */
 	noValidate?: boolean;
+	/** Replacement renderers by widget, passed to every `FormField`. */
+	widgets?: FormWidgets;
+	/**
+	 * Forces `enctype="multipart/form-data"`, for a form whose `children`
+	 * contain file inputs of another binding (e.g. inline rows). A form whose
+	 * own fields include a file input gets it without this.
+	 */
+	includesFiles?: boolean;
 	/** The action row, e.g. a submit button. Rendered after the field list. */
 	children?: Child;
+};
+
+/** Whether any field of `form` is a file input (`widget: "file"`, or `widget: "input"` with `type: "file"`). */
+export const hasFileField = (form: FormBinding<string>): boolean =>
+	form
+		.fields()
+		.some(
+			(field) => field.widget === "file" || (field.widget === "input" && field.type === "file"),
+		);
+
+/**
+ * The whole-form error block (`FORM_BASE_ERROR_FIELD` messages) with the id
+ * `<form aria-describedby>` points to (`form.formErrorId()`). Renders nothing
+ * when there are none. `FormView` renders it; a custom form can too.
+ */
+export const FormBaseErrors = ({ form }: { form: FormBinding<string> }) => {
+	const baseErrors = form.baseErrors();
+	if (baseErrors.length === 0) return null;
+	return (
+		<div id={form.formErrorId()} role="alert">
+			{baseErrors.map((message) => (
+				<p>{message}</p>
+			))}
+		</div>
+	);
 };
 
 /**
@@ -364,28 +482,25 @@ export const FormView = ({
 	method = "post",
 	csrfToken,
 	noValidate = false,
+	widgets,
+	includesFiles = false,
 	children,
-}: FormViewProps) => {
-	const baseErrors = form.baseErrors();
-	const formErrorId = form.formErrorId();
-
-	return (
-		<form action={action} method={method} novalidate={noValidate} aria-describedby={formErrorId}>
-			{csrfToken !== null && <CsrfField token={csrfToken} />}
-			{form.hiddenFields().map((field) => (
-				<FormField field={field} />
-			))}
-			{baseErrors.length > 0 && (
-				<div id={formErrorId} role="alert">
-					{baseErrors.map((message) => (
-						<p>{message}</p>
-					))}
-				</div>
-			)}
-			{form.visibleFields().map((field) => (
-				<FormField field={field} />
-			))}
-			{children}
-		</form>
-	);
-};
+}: FormViewProps) => (
+	<form
+		action={action}
+		method={method}
+		enctype={includesFiles || hasFileField(form) ? "multipart/form-data" : undefined}
+		novalidate={noValidate}
+		aria-describedby={form.formErrorId()}
+	>
+		{csrfToken !== null && <CsrfField token={csrfToken} />}
+		{form.hiddenFields().map((field) => (
+			<FormField field={field} widgets={widgets} />
+		))}
+		<FormBaseErrors form={form} />
+		{form.visibleFields().map((field) => (
+			<FormField field={field} widgets={widgets} />
+		))}
+		{children}
+	</form>
+);

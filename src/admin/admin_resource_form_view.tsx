@@ -22,7 +22,8 @@
  */
 import { adminResourcePathFor } from "./admin_routes.js";
 import type { FormBinding } from "../form/form.js";
-import { FormField, FormView } from "../form/form_field.js";
+import { FormField, FormView, hasFileField } from "../form/form_field.js";
+import type { FormWidgets } from "../form/form_field.js";
 import type { AdminT } from "./admin_catalog.js";
 
 /** One rendered row of an `AdminInlineGroup`'s table (see the module JSDoc "Inline child relations"). */
@@ -61,6 +62,8 @@ export type AdminResourceFormViewProps = {
 	/** CSRF token. When `null`, no hidden input is emitted. */
 	csrfToken: string | null;
 	t: AdminT;
+	/** Replacement field renderers by widget, for the parent form and every inline row. */
+	widgets?: FormWidgets;
 };
 
 /** Delete link to the confirmation screen, rendered only when `mode === "edit"` and `id` is present. */
@@ -87,14 +90,26 @@ const DeleteLink = ({
 );
 
 /**
- * One inline group's fixed-row table (see the module JSDoc "Inline child
+ * One inline group's fields, exported so a custom form screen can reuse it:
+ * the `${key}-__total` count, each row's prefixed fields, and the
+ * `${key}-${index}-__pk`/`__delete` inputs the submission handler reads, all
+ * named by this component rather than by the caller. Renders as a
+ * fixed-row table (see the module JSDoc "Inline child
  * relations"). Gets a `.visually-hidden` `<caption>` (the group's label) and
  * `scope="col"` headers, same accessible-table shape as the resource list's
  * `ResourceTable`. Each row's delete checkbox is given an `id` + `aria-label`
  * since it has no adjacent visible text of its own (the column header alone
  * conveys its purpose visually).
  */
-const InlineGroupView = ({ group, t }: { group: AdminInlineGroup; t: AdminT }) => (
+export const AdminInlineGroupFields = ({
+	group,
+	t,
+	widgets,
+}: {
+	group: AdminInlineGroup;
+	t: AdminT;
+	widgets?: FormWidgets;
+}) => (
 	<div class="inline-group">
 		<h2>{group.label}</h2>
 		<input type="hidden" name={`${group.key}-__total`} value={String(group.total)} />
@@ -113,12 +128,12 @@ const InlineGroupView = ({ group, t }: { group: AdminInlineGroup; t: AdminT }) =
 					<tr>
 						{row.binding.visibleFields().map((field) => (
 							<td>
-								<FormField field={field} />
+								<FormField field={field} widgets={widgets} />
 							</td>
 						))}
 						<td>
 							{row.binding.hiddenFields().map((field) => (
-								<FormField field={field} />
+								<FormField field={field} widgets={widgets} />
 							))}
 							{row.pk !== undefined && (
 								<>
@@ -151,14 +166,24 @@ export const AdminResourceFormView = ({
 	inlineGroups,
 	csrfToken,
 	t,
+	widgets,
 }: AdminResourceFormViewProps) => (
 	<>
 		<h2>
 			{mode === "new" ? t("resource.newTitle", { label }) : t("resource.editTitle", { label })}
 		</h2>
-		<FormView form={form} action={action} method="post" csrfToken={csrfToken}>
+		<FormView
+			form={form}
+			action={action}
+			method="post"
+			csrfToken={csrfToken}
+			widgets={widgets}
+			includesFiles={
+				inlineGroups?.some((group) => group.rows.some((row) => hasFileField(row.binding))) ?? false
+			}
+		>
 			{inlineGroups?.map((group) => (
-				<InlineGroupView group={group} t={t} />
+				<AdminInlineGroupFields group={group} t={t} widgets={widgets} />
 			))}
 			<div class="submit-row">
 				<button type="submit" name="_save" value="1" class="default">

@@ -131,6 +131,48 @@ export const RedeemCodePage = ({ binding, csrfToken }: { binding: FormBinding<st
 );
 ```
 
+`FormView` adds `enctype="multipart/form-data"` when a field is a file input
+(`widget: "file"`, or `type: "file"`); pass `includesFiles` when `children`
+holds file inputs of another binding. For a custom layout, `FormField`,
+`FormFieldMessages` (one field's hint and error), and `FormBaseErrors` (the
+whole-form errors) can be used on their own.
+
+### Replacing widgets and declaring custom widgets
+
+`widgets` (on `FormView` or `FormField`) replaces the rendering of a widget.
+Each renderer receives the `BoundField`, so the name, prefix, value, and ARIA
+ids stay the ones `Form#bind` computed. A field declared with
+`widget: "custom"` names an app-defined control by `type`; validation stays in
+the schema, so this only adds rendering. Without a registered renderer, a
+custom field renders as a text input.
+
+```tsx
+import { html } from "hono/html";
+import { FormFieldMessages, FormView } from "@tknf/oven/form";
+import type { FormWidgets } from "@tknf/oven/form";
+
+// In Form#fields(): publishedOn: { label: "Published on", widget: "custom", type: "datepicker" }
+const widgets: FormWidgets = {
+  textarea: (field) => html`<rich-text name="${field.name}">${field.value}</rich-text>`,
+  custom: {
+    datepicker: (field) => (
+      <div>
+        <label for={field.id}>{field.label}</label>
+        <date-picker id={field.id} name={field.name} value={field.value} aria-describedby={field.describedBy} />
+        <FormFieldMessages field={field} />
+      </div>
+    ),
+  },
+};
+
+<FormView form={binding} action="/posts" csrfToken={csrfToken} widgets={widgets} />;
+```
+
+A `widget: "custom"` field with `multiple: true` binds every submitted value
+as `values` (and `Form#toInput` keeps an array). `fieldsFromTable` (derive
+`FieldDef`s from a Drizzle table) is exported from `@tknf/oven/form` as well as
+`@tknf/oven/admin`.
+
 ### Declaring a file field
 
 `widget: "file"` is the dedicated `FieldDef` variant for a file input; it only
