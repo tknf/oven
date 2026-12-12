@@ -433,6 +433,13 @@ code)` (verifies against the pending secret, only then sets
   itself when a field is a file input (`includesFiles` for inline/child file
   inputs). `AdminPanelOptions.formWidgets` applies widgets to the admin
   resource form.
+- **`AdminPanel`'s `json: true` serves view models as JSON** to requests
+  with `Accept: application/json` (no `t`/`assets`), and accepts JSON bodies
+  (`true` = checked, `false`/`null` = omitted). Same handlers, so auth,
+  permissions, CSRF (`X-CSRF-Token` header), rate limits, and validation
+  apply. Completed actions are `200 { redirect, messages }` (not flashed),
+  validation failures `422` with the view model, not-logged-in `401
+{ error, redirect }`, other errors `{ error }`.
 - **Customize `AdminPanel` screens with `views`/`css`/`scripts`** — `views`
   replaces one screen's renderer (`(vm) => JSX`, unlisted screens use
   `adminDefaultViews`); a denied request never reaches it and a validation

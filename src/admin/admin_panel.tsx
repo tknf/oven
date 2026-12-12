@@ -318,6 +318,33 @@ const buildLoginRateLimitKey = async (username: string): Promise<string> => {
 export const ADMIN_DEFAULT_CSP =
 	"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+const JSON_MEDIA_TYPE = "application/json";
+const JSON_CONTENT_TYPE = "application/json; charset=UTF-8";
+
+/**
+ * Converts a parsed JSON request body into `FormInput`, the shape the
+ * handlers and `Form#validate` read from form data: a string stays, a number
+ * becomes its string, `true` becomes `"on"` (a checked checkbox), and an
+ * array keeps its string and number elements as strings. `false`, `null`,
+ * objects, and a non-object body are dropped, as an unchecked checkbox or a
+ * missing field would be.
+ */
+const jsonToFormInput = (parsed: unknown): FormInput => {
+	const input: FormInput = {};
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return input;
+	for (const [key, value] of Object.entries(parsed)) {
+		if (typeof value === "string") input[key] = value;
+		else if (typeof value === "number") input[key] = String(value);
+		else if (value === true) input[key] = "on";
+		else if (Array.isArray(value)) {
+			input[key] = value.flatMap((item) =>
+				typeof item === "string" ? [item] : typeof item === "number" ? [String(item)] : [],
+			);
+		}
+	}
+	return input;
+};
+
 /** Generates a CSP nonce: 16 random bytes, base64url-encoded. */
 const generateNonce = (): string => encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
 
@@ -1234,6 +1261,25 @@ export type AdminPanelOptions<E extends Env = Env> = {
 	 */
 	formWidgets?: FormWidgets;
 	/**
+	 * Enables JSON responses. When `true`, a request whose `Accept` header
+	 * includes `application/json` gets every screen's view model as JSON
+	 * (without `t` and `assets`) instead of HTML, and may send an
+	 * `application/json` body instead of form data. Requests go through the
+	 * same handlers, so authentication, permission checks, CSRF (send the token
+	 * in `X-CSRF-Token`), rate limiting, validation, and audit logging all
+	 * apply. In a JSON response:
+	 *
+	 * - a screen is `200` with its view model, a validation failure `422` with
+	 *   the view model (errors in `form`), and a failed login `401`/`429`;
+	 * - a completed action is `200` with `{ redirect, messages }` instead of a
+	 *   `303` redirect, and its messages are not flashed into the session;
+	 * - a request that is not logged in is `401` with `{ error, redirect }`;
+	 * - any other error is its status with `{ error }`.
+	 *
+	 * Omitted or `false`, every response is HTML, as before.
+	 */
+	json?: boolean;
+	/**
 	 * Enables scripts. When set, each request gets a fresh nonce
 	 * (`AdminViewAssets#nonce`), the built-in layouts load every `src` with
 	 * it, and the default `Content-Security-Policy` adds
@@ -1344,6 +1390,12 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * both for the permission gate below and for `buildNav`'s filter, so it is
 	 * fetched once per request regardless of which route was hit.
 	 */
+	/** Messages of a JSON request, returned in its `{ redirect, messages }` body instead of flashed. */
+	private readonly requestMessages = new WeakMap<Request, AdminMessage[]>();
+
+	/** A JSON request body converted into `FormInput`, cached because the body can be read once. */
+	private readonly requestJsonBody = new WeakMap<Request, FormInput>();
+
 	/** Per-request CSP nonce, set by the CSP middleware only when `scripts` is configured. */
 	private readonly requestNonce = new WeakMap<Request, string>();
 
@@ -1399,6 +1451,10 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				const nonce = this.panelOptions?.scripts ? generateNonce() : null;
 				if (nonce) this.requestNonce.set(c.req.raw, nonce);
 				await next();
+				if (this.panelOptions?.json) {
+					c.header("Vary", "Accept", { append: true });
+					if (this.wantsJson(c)) await this.toJsonResponse(c);
+				}
 				const policy = this.panelOptions?.contentSecurityPolicy;
 				if (policy === false) return;
 				c.header(
@@ -1439,8 +1495,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 
 				const identity = this.currentIdentity(c);
 				if (this.effectiveAuth() && !identity) {
-					const next_ = encodeURIComponent(c.req.path);
-					return c.redirect(`${adminPathFor(this.resolveBasePath(), "login")}?next=${next_}`);
+					return this.redirectToLogin(c);
 				}
 
 				if (options.accounts && identity) {
@@ -1453,8 +1508,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					const row = await options.accounts.users.retrieve(identity.id);
 					if (!row || !row.isActive) {
 						this.clearIdentity(c);
-						const next_ = encodeURIComponent(c.req.path);
-						return c.redirect(`${adminPathFor(this.resolveBasePath(), "login")}?next=${next_}`);
+						return this.redirectToLogin(c);
 					}
 
 					/**
@@ -1479,8 +1533,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						!passwordStampsMatch(identity.passwordStamp, expectedStamp)
 					) {
 						this.clearIdentity(c);
-						const next_ = encodeURIComponent(c.req.path);
-						return c.redirect(`${adminPathFor(this.resolveBasePath(), "login")}?next=${next_}`);
+						return this.redirectToLogin(c);
 					}
 
 					/**
@@ -1653,7 +1706,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			}
 			if (method === "POST") {
 				if (segments.length === 2) {
-					const body = await c.req.parseBody({ all: true });
+					const body = await this.readBody(c, true);
 					const kind = classifyResourceIndexPost(body);
 					if (kind === "bulk-delete") return resourcePermission(key, "delete");
 					if (kind === "bulk-noop") return null;
@@ -1873,8 +1926,83 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 		vm: AdminViewModelMap[S] & { screen: S },
 		status: ContentfulStatusCode = 200,
 	): Response | Promise<Response> {
+		if (this.wantsJson(c)) {
+			const { t: _t, assets: _assets, ...data } = vm;
+			return c.body(JSON.stringify(data), status, { "Content-Type": JSON_CONTENT_TYPE });
+		}
 		const view = this.panelOptions?.views?.[vm.screen] ?? this.defaultViews()[vm.screen];
 		return c.html(view(vm), status);
+	}
+
+	/** Whether this request asks for JSON (`AdminPanelOptions.json` and an `Accept` header naming `application/json`). */
+	private wantsJson(c: Context<E>): boolean {
+		return (
+			this.panelOptions?.json === true && (c.req.header("Accept") ?? "").includes(JSON_MEDIA_TYPE)
+		);
+	}
+
+	/**
+	 * Reads the request body as `FormInput`. A JSON request body
+	 * (`AdminPanelOptions.json` and an `application/json` content type) is
+	 * converted with `jsonToFormInput`; anything else goes through
+	 * `parseBody`. `all` keeps every value of a repeated field, as
+	 * `parseBody({ all: true })` does.
+	 */
+	private async readBody(c: Context<E>, all: boolean): Promise<FormInput> {
+		const contentType = c.req.header("Content-Type") ?? "";
+		if (!this.panelOptions?.json || !contentType.includes(JSON_MEDIA_TYPE)) {
+			return all ? c.req.parseBody({ all: true }) : c.req.parseBody();
+		}
+		let input = this.requestJsonBody.get(c.req.raw);
+		if (!input) {
+			const parsed: unknown = await c.req.json().catch(() => null);
+			input = jsonToFormInput(parsed);
+			this.requestJsonBody.set(c.req.raw, input);
+		}
+		if (all) return input;
+		return Object.fromEntries(
+			Object.entries(input).map(([key, value]) => [
+				key,
+				Array.isArray(value) ? value.at(-1) : value,
+			]),
+		);
+	}
+
+	/**
+	 * Sends a request that is not logged in to the login screen: a redirect
+	 * carrying `next`, or `401` with `{ error, redirect }` for a JSON request.
+	 */
+	private redirectToLogin(c: Context<E>): Response {
+		const next = encodeURIComponent(c.req.path);
+		const location = `${adminPathFor(this.resolveBasePath(), "login")}?next=${next}`;
+		if (this.wantsJson(c)) return c.json({ error: "Unauthorized", redirect: location }, 401);
+		return c.redirect(location);
+	}
+
+	/**
+	 * Converts a finished non-JSON response of a JSON request: a `303`
+	 * redirect becomes `200` with `{ redirect, messages }`, and a plain-text
+	 * error becomes the same status with `{ error }`.
+	 */
+	private async toJsonResponse(c: Context<E>): Promise<void> {
+		const res = c.res;
+		if ((res.headers.get("Content-Type") ?? "").includes(JSON_MEDIA_TYPE)) return;
+		if (res.status === 303) {
+			const redirect = res.headers.get("Location") ?? "";
+			const messages = this.requestMessages.get(c.req.raw) ?? [];
+			c.res = undefined;
+			c.res = c.json({ redirect, messages }, 200);
+			return;
+		}
+		if (res.status >= 400) {
+			const error = await res.text();
+			const status = res.status;
+			c.res = undefined;
+			c.res = new Response(JSON.stringify({ error }), {
+				status,
+				headers: { "Content-Type": JSON_CONTENT_TYPE },
+			});
+		}
 	}
 
 	/** Built-in renderers with `formWidgets`, built once on first use. */
@@ -2023,6 +2151,10 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * policy as `recordAudit`).
 	 */
 	private flashMessage(c: Context<E>, level: AdminMessage["level"], text: string): void {
+		if (this.wantsJson(c)) {
+			this.requestMessages.set(c.req.raw, [{ level, text }]);
+			return;
+		}
 		const session = this.panelOptions?.session;
 		if (!session) return;
 
@@ -2283,7 +2415,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (!options || !auth) return c.notFound();
 
 			const basePath = this.resolveBasePath();
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			const username = typeof body.username === "string" ? body.username : "";
 			const password = typeof body.password === "string" ? body.password : "";
 			const next = this.sanitizeNext(typeof body.next === "string" ? body.next : undefined);
@@ -2457,7 +2589,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 				return c.redirect(adminPathFor(basePath, "login"), 303);
 			}
 
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			const code = typeof body.code === "string" ? body.code : "";
 
 			/** Same rate-limit budget and window as the password step, keyed by the pending user id instead of the submitted username. */
@@ -2622,7 +2754,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (!featureFlags) return c.notFound();
 
 			const name = c.req.param("name");
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			const op = body.op === "enable" ? "enable" : "disable";
 			if (op === "enable") await featureFlags.flags.enable(name);
 			else await featureFlags.flags.disable(name);
@@ -2635,7 +2767,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const maintenance = this.panelOptions?.settings?.maintenance;
 			if (!maintenance) return c.notFound();
 
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			const op = body.op === "enable" ? "enable" : "disable";
 			if (op === "enable") await maintenance.enable();
 			else await maintenance.disable();
@@ -2799,7 +2931,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (!options?.accounts) return c.notFound();
 			const accounts = options.accounts;
 
-			const body = await c.req.parseBody({ all: true });
+			const body = await this.readBody(c, true);
 			const username = stringFormField(body, "username");
 			const password = stringFormField(body, "password");
 			const label = stringFormField(body, "label");
@@ -2903,7 +3035,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const existing = await accounts.users.retrieve(id);
 			if (!existing) return c.notFound();
 
-			const body = await c.req.parseBody({ all: true });
+			const body = await this.readBody(c, true);
 			const username = stringFormField(body, "username");
 			const label = stringFormField(body, "label");
 			const isActive = body.isActive !== undefined;
@@ -2982,7 +3114,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const existing = await options.accounts.users.retrieve(id);
 			if (!existing) return c.notFound();
 
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			const password = stringFormField(body, "password");
 			const t = bindAdminT(c);
 
@@ -3067,7 +3199,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (!existing) return c.notFound();
 
 			const listUrl = adminPathFor(this.resolveBasePath(), "users");
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			if (body.post !== "yes") return c.redirect(listUrl, 303);
 
 			const t = bindAdminT(c);
@@ -3158,7 +3290,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const options = this.panelOptions;
 			if (!options?.accounts?.groups) return c.notFound();
 
-			const body = await c.req.parseBody({ all: true });
+			const body = await this.readBody(c, true);
 			const name = stringFormField(body, "name");
 			const known = knownAccountPermissions(options.resources ?? []);
 			const { checkedPermissions } = mergePermissionSelection(
@@ -3230,7 +3362,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			const existing = await findGroup(options.accounts.groups, id);
 			if (!existing) return c.notFound();
 
-			const body = await c.req.parseBody({ all: true });
+			const body = await this.readBody(c, true);
 			const name = stringFormField(body, "name");
 			const known = knownAccountPermissions(options.resources ?? []);
 			const stored = await options.accounts.groups.groupPermissions(id);
@@ -3312,7 +3444,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 			if (!existing) return c.notFound();
 
 			const listUrl = adminPathFor(this.resolveBasePath(), "groups");
-			const body = await c.req.parseBody();
+			const body = await this.readBody(c, false);
 			if (body.post !== "yes") return c.redirect(listUrl, 303);
 
 			const t = bindAdminT(c);
@@ -3636,7 +3768,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 					const form = target.form?.();
 					if (!form) return c.notFound();
 
-					const body = await c.req.parseBody({ all: true });
+					const body = await this.readBody(c, true);
 					const postKind = classifyResourceIndexPost(body);
 					if (postKind === "invalid") return c.text("Bad Request", 400);
 					if (postKind !== "create") return this.handleBulkAction(c, target, key, body);
@@ -3755,7 +3887,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						 * inline row's own multi-value fields (e.g. a `checkbox-group`) survive
 						 * as an array rather than collapsing to their last value.
 						 */
-						const body = await c.req.parseBody({ all: true });
+						const body = await this.readBody(c, true);
 
 						/**
 						 * Parent and every inline row are validated up front, before any write
@@ -3875,7 +4007,7 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 						if (!existing) return c.notFound();
 
 						const listUrl = adminResourcePathFor(this.resolveBasePath(), key, "index");
-						const body = await c.req.parseBody();
+						const body = await this.readBody(c, false);
 						if (body.post !== "yes") return c.redirect(listUrl, 303);
 
 						await target.model.delete(id);

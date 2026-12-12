@@ -791,6 +791,41 @@ never reaches the renderer; a validation failure reaches it with the errors in
   accept an `assets` prop; pass `vm.assets` so a custom screen keeps the
   configured stylesheet and scripts.
 
+### Serving JSON to another client
+
+`json: true` lets a separate client (an SPA, a script) use the same handlers.
+A request whose `Accept` header includes `application/json` gets the screen's
+view model as JSON (without `t` and `assets`), and may send an
+`application/json` body instead of form data. Send the CSRF token from any
+view model's `csrfToken` in the `X-CSRF-Token` header.
+
+```ts
+new AdminPanel<AppEnv>({ session, csrf, accounts: { users }, json: true });
+
+const page = await fetch("/admin/resources/books", { headers: { Accept: "application/json" } });
+const { csrfToken, rows } = await page.json();
+await fetch("/admin/resources/books", {
+  method: "POST",
+  headers: { Accept: "application/json", "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+  body: JSON.stringify({ title: "New book" }),
+});
+```
+
+| Outcome | HTML | JSON |
+| --- | --- | --- |
+| A screen | `200` HTML | `200` view model |
+| Validation failure | `422` form | `422` view model, errors in `form` |
+| Completed action | `303` redirect, flashed message | `200` `{ redirect, messages }` (nothing flashed) |
+| Not logged in | redirect to `/login?next=…` | `401` `{ error, redirect }` |
+| Failed login | `401`/`429` login screen | `401`/`429` login view model |
+| Other errors | plain text | same status, `{ error }` |
+
+In a JSON body, a string or number becomes the field value, `true` becomes a
+checked checkbox, `false` or `null` leaves the field out, and an array becomes
+a multi-value field. Login, TOTP, and logout work the same way, with the same
+session cookie, rate limit, and timing protection. Every response carries
+`Vary: Accept` when `json` is enabled.
+
 ### Internal routing conventions
 
 The panel uses `NamedRoutes` for its links, form actions, and redirects, sharing
