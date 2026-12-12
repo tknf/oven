@@ -12,6 +12,8 @@
  * and never rejects.
  */
 
+import { reportSecurityWarning } from "../security/security_warning.js";
+
 /** Minimum length (in characters) considered warning-free, based on a 32-byte random value. */
 const MIN_SECRET_LENGTH = 32;
 
@@ -23,11 +25,10 @@ const warnedContexts = new Set<string>();
  * than `MIN_SECRET_LENGTH`. Never rejects (throws).
  */
 export const warnWeakSecrets = (secrets: string[], context: string): void => {
-	if (warnedContexts.has(context)) return;
 	if (!secrets.some((secret) => secret.length < MIN_SECRET_LENGTH)) return;
 
-	warnedContexts.add(context);
-	console.warn(
-		`${context}: secret is too short. Use a high-entropy random value equivalent to 32 bytes; avoid human-readable passphrases.`,
-	);
+	const message = `${context}: secret is too short. Use a high-entropy random value equivalent to 32 bytes; avoid human-readable passphrases.`;
+	if (reportSecurityWarning("weak-secret", message, warnedContexts.has(context))) {
+		warnedContexts.add(context);
+	}
 };

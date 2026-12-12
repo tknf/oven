@@ -1,3 +1,5 @@
+import { reportSecurityWarning } from "../security/security_warning.js";
+
 /** Log level, corresponding to `console.debug`/`console.info`/`console.warn`/`console.error`. */
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -97,11 +99,15 @@ export abstract class Logger {
 	constructor(fields: LogFields = {}, options: LoggerOptions = {}) {
 		this.fields = fields;
 		this.options = options;
-		if (options.redact === undefined && !redactUnsetWarned) {
-			redactUnsetWarned = true;
-			console.warn(
+		if (
+			options.redact === undefined &&
+			reportSecurityWarning(
+				"logger-redact-unset",
 				`${this.constructor.name}: the redact option is not set, so log fields are written unmasked. Pass redact: true (or false to keep fields as they are). A future major release will mask by default.`,
-			);
+				redactUnsetWarned,
+			)
+		) {
+			redactUnsetWarned = true;
 		}
 	}
 

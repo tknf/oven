@@ -69,6 +69,7 @@ import type { FormInput, FormInputValue, FormResult } from "../form/form.js";
 import type { Csrf } from "../security/csrf.js";
 import { rotateCsrfSecretIfPresent } from "../security/csrf_secret.js";
 import type { RateLimiter } from "../security/rate_limiter.js";
+import { reportSecurityWarning } from "../security/security_warning.js";
 import type { Session } from "../session/session.js";
 import { encodeBase64Url } from "../support/base64url.js";
 import { constantTimeEqual } from "../support/constant_time.js";
@@ -1864,13 +1865,18 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * tests).
 	 */
 	private warnCsrfMissingOnce(c: Context<E>): void {
-		if (this.panelOptions?.csrf !== undefined || this.csrfMissingWarned) return;
+		if (this.panelOptions?.csrf !== undefined) return;
 		if (["GET", "HEAD", "OPTIONS"].includes(c.req.method.toUpperCase())) return;
 
-		this.csrfMissingWarned = true;
-		console.warn(
-			"AdminPanel has no csrf wired. Pass the `csrf` option, or `csrf: false` when CSRF is verified upstream. A future major release will require one of them.",
-		);
+		if (
+			reportSecurityWarning(
+				"admin-csrf-missing",
+				"AdminPanel has no csrf wired. Pass the `csrf` option, or `csrf: false` when CSRF is verified upstream. A future major release will require one of them.",
+				this.csrfMissingWarned,
+			)
+		) {
+			this.csrfMissingWarned = true;
+		}
 	}
 
 	/**
@@ -1882,14 +1888,17 @@ export class AdminPanel<E extends Env = Env> extends Hono<E> {
 	 * one-time-warning pattern as `warnCsrfMissingOnce`'s SEC-301).
 	 */
 	private warnRateLimiterMissingOnce(): void {
-		if (!this.effectiveAuth() || this.panelOptions?.rateLimiter || this.rateLimiterMissingWarned) {
-			return;
-		}
+		if (!this.effectiveAuth() || this.panelOptions?.rateLimiter) return;
 
-		this.rateLimiterMissingWarned = true;
-		console.warn(
-			"AdminPanel has no rateLimiter wired. Pass the `rateLimiter` option to protect the built-in /login route from brute-force attempts.",
-		);
+		if (
+			reportSecurityWarning(
+				"admin-rate-limiter-missing",
+				"AdminPanel has no rateLimiter wired. Pass the `rateLimiter` option to protect the built-in /login route from brute-force attempts.",
+				this.rateLimiterMissingWarned,
+			)
+		) {
+			this.rateLimiterMissingWarned = true;
+		}
 	}
 
 	protected register(): void {

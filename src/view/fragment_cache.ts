@@ -38,6 +38,7 @@ import type { HtmlEscapedString } from "hono/utils/html";
 import type { JSX } from "hono/jsx/jsx-runtime";
 import type { Cache } from "../cache/cache.js";
 import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
+import { reportSecurityWarning } from "../security/security_warning.js";
 
 export type CacheFragmentOptions = {
 	/** Fragment retention period, in seconds. */
@@ -77,11 +78,14 @@ export const cacheFragment = async (
 	/** An async component's `toString()` can return a Promise at runtime, despite its type. */
 	const html = String(await Promise.resolve(element.toString()));
 	if (CSRF_FIELD_PATTERN.test(html)) {
-		if (!csrfFragmentWarned) {
-			csrfFragmentWarned = true;
-			console.warn(
+		if (
+			reportSecurityWarning(
+				"fragment-cache-csrf-field",
 				`cacheFragment: the fragment for "${key}" contains a CSRF token field, so it was not cached (the token would disclose the session's CSRF secret to other users). Render the form outside cacheFragment.`,
-			);
+				csrfFragmentWarned,
+			)
+		) {
+			csrfFragmentWarned = true;
 		}
 		return raw(html);
 	}

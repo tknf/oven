@@ -207,6 +207,22 @@ import { stubBinding } from "@tknf/oven/test";
 const kv = stubBinding<KVNamespace>();
 ```
 
+### Fail tests on an insecure security configuration
+
+Call `setSecurityWarningMode("throw")` from `@tknf/oven/security` in a setup
+file. The one-time security warnings (cookie `secure` unset, `AdminPanel`
+without `csrf`, a `Logger` without `redact`, and the rest listed in
+[Security](./security.md#common-tasks)) then throw a `SecurityWarningError` on
+every occurrence, so any test that constructs or requests an insecure
+configuration fails.
+
+```ts
+// vitest.setup.ts
+import { setSecurityWarningMode } from "@tknf/oven/security";
+
+setSecurityWarningMode("throw");
+```
+
 ## Gotchas / Security notes
 
 - **`@tknf/oven/test` is test-only — never import it from production
