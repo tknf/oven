@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-12
+
 ### Added
 
 - Added `setSecurityWarningMode`, `getSecurityWarningMode`, and `SecurityWarningError` (`@tknf/oven/security`; `SecurityWarningCode`, `SecurityWarningMode`). In `"throw"` mode, each one-time security warning (cookie `secure` unset, weak secret, `Encrypter` without `purpose`, non-atomic `RateLimiter` store, `AdminPanel` without `csrf` or `rateLimiter`, `MailPreviewHandler` without `authorize`, WebSocket without `allowedOrigins`, a CSRF field in `cacheFragment`, `Logger` without `redact`) throws on every occurrence instead, so a test suite can fail on insecure configuration. The default `"warn"` mode is unchanged.
