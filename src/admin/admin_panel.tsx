@@ -52,6 +52,17 @@
  * others are not. This is a deliberate scope limit of the fixed-row inline
  * editor, not an oversight; see `docs/admin.md`'s inline section for the
  * operator-facing note.
+ *
+ * ## Module layout
+ * This file holds the `AdminPanel` class (middleware, permission gate, and route
+ * registration). Its module-level helpers live next to it by feature:
+ * `admin_panel_options.ts` (the public `AdminPanelOptions`/`AdminIdentity` types,
+ * re-exported here), `admin_panel_session.ts` (session keys, identity, TOTP pending,
+ * password stamps, login rate-limit keys), `admin_panel_request.ts` (JSON bodies, form
+ * fields, nonces), `admin_panel_list.ts` (sorting, paging, export links, date
+ * hierarchy), `admin_panel_rows.ts` (row view models), `admin_panel_inlines.ts`
+ * (inline row planning and persistence), and `admin_panel_accounts.ts` (permission
+ * and group options).
  */
 import {
 	ADMIN_RESOURCE_PATHS,
@@ -59,47 +70,29 @@ import {
 	adminPathFor,
 	adminResourcePathFor,
 } from "./admin_routes.js";
-import { and, eq, getTableColumns, gte, lt } from "drizzle-orm";
-import type { Column, SQL } from "drizzle-orm";
+import { getTableColumns } from "drizzle-orm";
+import type { Column } from "drizzle-orm";
 import type { Context, Env, Handler, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import type { FormInput, FormInputValue, FormResult } from "../form/form.js";
-import type { Csrf } from "../security/csrf.js";
+import type { FormInput } from "../form/form.js";
 import { rotateCsrfSecretIfPresent } from "../security/csrf_secret.js";
-import type { RateLimiter } from "../security/rate_limiter.js";
 import { reportSecurityWarning } from "../security/security_warning.js";
-import type { Session } from "../session/session.js";
-import { encodeBase64Url } from "../support/base64url.js";
-import { constantTimeEqual } from "../support/constant_time.js";
 import { LastActiveSuperuserError } from "./admin_accounts_errors.js";
 import { bindAdminT } from "./admin_catalog.js";
 import type { AdminT } from "./admin_catalog.js";
-import {
-	ADMIN_BUILTIN_PERMISSIONS,
-	resourcePermission,
-	resourcePermissions,
-} from "./admin_permissions.js";
-import type { AdminInline, AdminResource, AdminResourceColumn } from "./admin_resource.js";
-import { normalizeAdminUsername } from "./normalize_username.js";
+import { resourcePermission } from "./admin_permissions.js";
+import type { AdminResource, AdminResourceColumn } from "./admin_resource.js";
 import type { AdminAccountsCheckboxOption } from "./admin_accounts_users_form_view.js";
 import { adminDefaultViews, createAdminDefaultViews } from "./admin_default_views.js";
-import type { FormWidgets } from "../form/form_field.js";
 import type { AdminViews } from "./admin_default_views.js";
 import { ADMIN_CSS } from "./admin_styles.js";
 import type { AdminBreadcrumb, AdminNavItem } from "./admin_layout.js";
 import { AdminResourceCsvView } from "./admin_resource_csv_view.js";
-import type { AdminInlineGroup, AdminInlineGroupRow } from "./admin_resource_form_view.js";
+import type { AdminResourceSort } from "./admin_resource_list_view.js";
 import type {
-	AdminDateHierarchyItem,
-	AdminDateHierarchyNav,
-	AdminResourceSort,
-} from "./admin_resource_list_view.js";
-import type {
-	AdminCellValue,
 	AdminPageViewBase,
-	AdminResourceRowView,
 	AdminScreen,
 	AdminViewAssets,
 	AdminViewBase,
@@ -107,155 +100,72 @@ import type {
 } from "./admin_view_models.js";
 import type {
 	AdminAccountsGroupRow,
-	AdminAccountsGroups,
 	AdminAccountsUserRow,
 	AdminAccountsUsers,
-	AdminAuditLog,
-	AdminAuditRow,
-	AdminFeatureFlags,
-	AdminJobRow,
-	AdminJobsConsole,
-	AdminMaintenanceMode,
 	AdminMessage,
 	AdminUserTools,
 } from "./admin_types.js";
-
-/**
- * Reserved session flash key backing the success-message banner (SEC-301-style
- * reservation, mirroring `form.ts`'s `__oven_form_*__` keys so it can't collide
- * with the app's own session data).
- */
-const ADMIN_MESSAGES_FLASH_KEY = "__oven_admin_messages__";
-
-/**
- * Reserved session key holding the logged-in `AdminIdentity`, set by the built-in
- * `/login` route and read by the auth gate in `middleware()`. Same reservation
- * convention as `ADMIN_MESSAGES_FLASH_KEY`.
- */
-const ADMIN_IDENTITY_SESSION_KEY = "__oven_admin_identity__";
-
-/**
- * The session-stored shape of a logged-in identity: `AdminIdentity` plus an
- * optional password/TOTP fingerprint (`passwordStamp`, see
- * `derivePasswordStamp`). Never part of the public `AdminIdentity` contract
- * `AdminPanelOptions.auth.authenticate` returns — the `/login` route (and its
- * TOTP second step) attaches `passwordStamp` itself, only when `accounts` is
- * injected, right before writing the session (see `wireAuth`). The accounts
- * gate in `middleware()` then re-derives the stamp from the re-read row's
- * `passwordHash` and TOTP-enrollment marker on every request and rejects the
- * session when they don't match (or when `passwordStamp` is missing
- * entirely, which is always the case for a session issued before this field
- * existed) — the cheapest way to invalidate every outstanding session on a
- * password change or a TOTP enroll/re-enroll/disable without a dedicated
- * "session generation" column (see `docs/admin-accounts.md`'s "Password
- * changes end existing sessions" gotcha).
- */
-type AdminSessionIdentity = AdminIdentity & { passwordStamp?: string };
-
-/**
- * Reserved session key holding a pending TOTP second-login-step state (see
- * `AdminTotpPending`), set by `POST /login` when the authenticated user has
- * TOTP enrolled (`totpSecondStepRequired`) and read/cleared by `GET`/`POST
- * "/login/totp"`. Same reservation convention as `ADMIN_IDENTITY_SESSION_KEY`.
- * Deliberately a SEPARATE session key from `ADMIN_IDENTITY_SESSION_KEY`: the
- * two are mutually exclusive states (a request either has a logged-in
- * identity or a pending TOTP step, never both) and keeping them apart means
- * the accounts gate in `middleware()` never has to reason about a
- * partially-authenticated identity.
- *
- * This "never both" invariant is actively enforced, not just assumed: every
- * path that calls `setIdentity` (`POST /login`'s direct-success branch and
- * `POST /login/totp`'s success branch) also calls `clearTotpPending` first,
- * `POST /logout` clears it alongside `clearIdentity`, and `GET`/`POST
- * "/login/totp"` themselves refuse to render or process a pending step when
- * `currentIdentity` is already set (redirecting to the base path instead).
- * Without all of these, a session could carry a stale pending step from an
- * abandoned TOTP flow (account A) past a later, unrelated successful login
- * (account B) — reachable at `/login/totp` and able to silently switch the
- * session's identity back to A by submitting A's still-valid code.
- */
-const ADMIN_TOTP_PENDING_SESSION_KEY = "__oven_admin_totp_pending__";
-
-/**
- * How long a TOTP pending state stays valid after `POST /login`'s password
- * check succeeds, in milliseconds. An operator who does not complete the
- * second step within this window has to log in again from scratch (`GET
- * /login/totp` redirects back to `/login` once `expiresAt` has passed).
- */
-const TOTP_PENDING_TTL_MS = 5 * 60 * 1000;
-
-/**
- * The session-stored shape of a pending TOTP second-login-step, set by `POST
- * /login` once the password check succeeds for a user with TOTP enrolled.
- * `next` is the already-sanitized redirect target carried over from the
- * password step (see `sanitizeNext`), re-applied again at the end of `POST
- * /login/totp` as defense in depth.
- */
-type AdminTotpPending = { id: string; next: string; expiresAt: number };
-
-/** Whether `value` has the shape of an `AdminTotpPending`, as stored by `AdminPanel#setTotpPending`. */
-const isAdminTotpPending = (value: unknown): value is AdminTotpPending =>
-	typeof value === "object" &&
-	value !== null &&
-	"id" in value &&
-	typeof value.id === "string" &&
-	"next" in value &&
-	typeof value.next === "string" &&
-	"expiresAt" in value &&
-	typeof value.expiresAt === "number";
-
-/** Length, in base64url characters, of a `passwordStamp` (see `derivePasswordStamp`). */
-const PASSWORD_STAMP_LENGTH = 16;
-
-/**
- * Derives a short fingerprint of an accounts user row's `passwordHash` and
- * `totpMarker` combined: SHA-256 of the two joined with a `:` (never present
- * in either — `passwordHash` is `hashPassword`'s `pbkdf2$...` base64 format,
- * `totpMarker` is a decimal epoch-millisecond string or `""`), base64url-encoded,
- * truncated to `PASSWORD_STAMP_LENGTH` characters. Truncating keeps the session
- * payload small; a truncated SHA-256 output is still far more
- * collision-resistant than this needs to be, since the fingerprint only has to
- * change whenever either input does (detecting that change, not standing on
- * its own as a security boundary — the hash comparison inside
- * `setPassword`/`authenticate` already is one).
- *
- * `totpMarker` is the row's `totpEnabledAt`, stringified (see callers below).
- * Folding it in means the stamp also changes whenever TOTP is enrolled,
- * re-enrolled, or disabled for the account — not just on a password change —
- * so a session established before TOTP was enrolled cannot keep bypassing the
- * second login step it now requires: the accounts gate in `middleware()`
- * re-derives and compares the stamp on every request and invalidates a
- * session whose stamp no longer matches (same mechanism, same one-time
- * re-login cost for a pre-upgrade session, as the original password-only
- * stamp introduction — see `docs/admin-accounts.md`'s "Password changes end
- * existing sessions" gotcha).
- */
-const derivePasswordStamp = async (passwordHash: string, totpMarker: string): Promise<string> => {
-	const digest = await crypto.subtle.digest(
-		"SHA-256",
-		new TextEncoder().encode(`${passwordHash}:${totpMarker}`),
-	);
-	return encodeBase64Url(new Uint8Array(digest)).slice(0, PASSWORD_STAMP_LENGTH);
-};
-
-/**
- * Constant-time comparison of two `passwordStamp` values (timing-attack
- * mitigation, same convention as `Csrf#verify`/`UrlSigner#verify`). Encodes
- * both to UTF-8 bytes before delegating to `constantTimeEqual`, since a
- * `passwordStamp` is an opaque base64url string rather than raw bytes.
- */
-const passwordStampsMatch = (a: string, b: string): boolean =>
-	constantTimeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
-
-/** Classification of a `POST /resources/<key>` submission shared by the gate and handler. */
-type ResourceIndexPostKind = "create" | "bulk-delete" | "bulk-noop" | "invalid";
-
-/** Classifies a `POST /resources/<key>` body parsed with `{ all: true }`. */
-const classifyResourceIndexPost = (body: FormInput): ResourceIndexPostKind => {
-	if (body.action === undefined) return "create";
-	if (typeof body.action !== "string") return "invalid";
-	return body.action === "delete" ? "bulk-delete" : "bulk-noop";
-};
+import {
+	ADMIN_IDENTITY_SESSION_KEY,
+	ADMIN_MESSAGES_FLASH_KEY,
+	ADMIN_TOTP_PENDING_SESSION_KEY,
+	type AdminSessionIdentity,
+	type AdminTotpPending,
+	LOGIN_RATE_LIMIT,
+	LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+	TOTP_PENDING_TTL_MS,
+	buildLoginRateLimitKey,
+	derivePasswordStamp,
+	isAdminIdentity,
+	isAdminMessageArray,
+	isAdminTotpPending,
+	passwordStampsMatch,
+} from "./admin_panel_session.js";
+import {
+	JSON_CONTENT_TYPE,
+	JSON_MEDIA_TYPE,
+	classifyResourceIndexPost,
+	generateNonce,
+	jsonToFormInput,
+	multiValueField,
+	selectedActionIds,
+	stringFormField,
+} from "./admin_panel_request.js";
+import {
+	EXPORT_MAX_ROWS,
+	PAGE_SIZE,
+	buildDateHierarchyNav,
+	buildExportHref,
+	combineWhere,
+	dateHierarchyPeriodWhere,
+	parseDateHierarchyQuery,
+	parsePage,
+	parseSort,
+} from "./admin_panel_list.js";
+import {
+	stringify,
+	toAuditRow,
+	toJobRow,
+	toResourceRowView,
+	withoutKey,
+} from "./admin_panel_rows.js";
+import {
+	allInlineRowsValid,
+	buildInlineGroups,
+	buildInlineGroupsFromBody,
+	inlineRowsBelongTo,
+	persistInlineRows,
+	planAllInlineRows,
+} from "./admin_panel_inlines.js";
+import {
+	buildGroupOptions,
+	buildPermissionOptions,
+	findGroup,
+	knownAccountPermissions,
+	mergePermissionSelection,
+} from "./admin_panel_accounts.js";
+import type { AdminPanelOptions } from "./admin_panel_options.js";
+export type { AdminIdentity, AdminPanelOptions } from "./admin_panel_options.js";
 
 /**
  * Sentinel `requiredPermission` returns for a route that only a superuser may
@@ -265,34 +175,6 @@ const classifyResourceIndexPost = (body: FormInput): ResourceIndexPostKind => {
  * (no permission required at all, open to every active operator).
  */
 const SUPERUSER_ONLY = Symbol("AdminPanel superuser-only route");
-
-/**
- * Attempt budget for the built-in `POST /login` route's `rateLimiter` gate
- * (`AdminPanelOptions.rateLimiter`): at most `LOGIN_RATE_LIMIT` submissions per
- * distinct username within `LOGIN_RATE_LIMIT_WINDOW_SECONDS`, matching the
- * manual `RateLimiter` wiring this built-in option replaces (see the
- * "Rate-limit `authenticate`" note in `docs/admin-accounts.md`).
- */
-const LOGIN_RATE_LIMIT = 5;
-const LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300;
-const MAX_RAW_RATE_LIMIT_USERNAME_LENGTH = 128;
-
-/**
- * Derives the `RateLimiter` key for `POST /login` from the normalized username.
- * Keeps the readable `admin-login:<normalized>` form for normal usernames and
- * hashes oversized inputs with SHA-256 so keys fit KV, SQL, and filesystem bounds.
- */
-const buildLoginRateLimitKey = async (username: string): Promise<string> => {
-	const normalized = normalizeAdminUsername(username);
-	if (
-		normalized.length <= MAX_RAW_RATE_LIMIT_USERNAME_LENGTH &&
-		encodeURIComponent(normalized).length <= MAX_RAW_RATE_LIMIT_USERNAME_LENGTH
-	) {
-		return `admin-login:${normalized}`;
-	}
-	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
-	return `admin-login:sha256:${encodeBase64Url(new Uint8Array(digest))}`;
-};
 
 /**
  * Default `Content-Security-Policy` header value for every response this panel
@@ -318,1016 +200,6 @@ const buildLoginRateLimitKey = async (username: string): Promise<string> => {
  */
 export const ADMIN_DEFAULT_CSP =
 	"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
-
-const JSON_MEDIA_TYPE = "application/json";
-const JSON_CONTENT_TYPE = "application/json; charset=UTF-8";
-
-/**
- * Converts a parsed JSON request body into `FormInput`, the shape the
- * handlers and `Form#validate` read from form data: a string stays, a number
- * becomes its string, `true` becomes `"on"` (a checked checkbox), and an
- * array keeps its string and number elements as strings. `false`, `null`,
- * objects, and a non-object body are dropped, as an unchecked checkbox or a
- * missing field would be.
- */
-const jsonToFormInput = (parsed: unknown): FormInput => {
-	const input: FormInput = {};
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return input;
-	for (const [key, value] of Object.entries(parsed)) {
-		if (typeof value === "string") input[key] = value;
-		else if (typeof value === "number") input[key] = String(value);
-		else if (value === true) input[key] = "on";
-		else if (Array.isArray(value)) {
-			input[key] = value.flatMap((item) =>
-				typeof item === "string" ? [item] : typeof item === "number" ? [String(item)] : [],
-			);
-		}
-	}
-	return input;
-};
-
-/** Generates a CSP nonce: 16 random bytes, base64url-encoded. */
-const generateNonce = (): string => encodeBase64Url(crypto.getRandomValues(new Uint8Array(16)));
-
-/** Whether `value` has the shape of a single `AdminMessage`. */
-const isAdminMessage = (value: unknown): value is AdminMessage =>
-	typeof value === "object" &&
-	value !== null &&
-	"level" in value &&
-	"text" in value &&
-	(value.level === "success" || value.level === "error" || value.level === "info") &&
-	typeof value.text === "string";
-
-/** Whether `value` has the shape of an `AdminMessage[]`, as flashed by `AdminPanel#flashMessage`. */
-const isAdminMessageArray = (value: unknown): value is AdminMessage[] =>
-	Array.isArray(value) && value.every(isAdminMessage);
-
-/** Whether `value` has the shape of an `AdminSessionIdentity`, as stored by `AdminPanel#setIdentity`. */
-const isAdminIdentity = (value: unknown): value is AdminSessionIdentity => {
-	if (typeof value !== "object" || value === null) return false;
-	if (!("id" in value) || typeof value.id !== "string") return false;
-	if ("label" in value && value.label !== undefined && typeof value.label !== "string")
-		return false;
-	if (
-		"passwordStamp" in value &&
-		value.passwordStamp !== undefined &&
-		typeof value.passwordStamp !== "string"
-	) {
-		return false;
-	}
-	return true;
-};
-
-/** Number of items per page in the resource list. */
-const PAGE_SIZE = 20;
-
-/**
- * Upper bound on how many rows `GET /resources/<key>/export.csv`
- * (`wireResources`) fetches in a single response. The export has no page
- * boundary of its own — unlike the list screen's `AdminModel#listPage`
- * pagination, it is never paginated — so without a bound, exporting a
- * resource with an unusually large row count would build an unbounded
- * response body in memory. Rows beyond this bound are silently omitted, not
- * paginated or reported as truncated: a deliberate, documented worst-case
- * size cap (see `docs/admin.md`'s CSV export section), not an attempt at
- * unlimited export.
- */
-const EXPORT_MAX_ROWS = 10_000;
-
-/**
- * Parses the list screen's `?o=` sort query into a display column index +
- * direction (`?o=<i>` ascending,
- * `?o=-<i>` descending; `i` indexes `AdminResource#columns()`, the same order
- * the list table's headers render in). Returns `null` for a missing,
- * non-numeric, or out-of-range value, so the caller falls back to its own
- * default order rather than passing a bogus column index to `listPage`.
- */
-const parseSort = (raw: string | undefined, columnCount: number): AdminResourceSort => {
-	if (!raw) return null;
-
-	const direction = raw.startsWith("-") ? "desc" : "asc";
-	const index = Number.parseInt(direction === "desc" ? raw.slice(1) : raw, 10);
-	if (!Number.isInteger(index) || index < 0 || index >= columnCount) return null;
-
-	return { index, direction };
-};
-
-/** Parses the list screen's `?p=` page query (0-based). Clamps anything invalid or negative to `0`. */
-const parsePage = (raw: string | undefined): number => {
-	const page = Number.parseInt(raw ?? "0", 10);
-	return Number.isInteger(page) && page > 0 ? page : 0;
-};
-
-/**
- * Combines zero or more optional `WHERE` clauses with `AND`, skipping the
- * `undefined` ones. Returns `undefined` when nothing remains (no narrowing),
- * the single clause unwrapped when only one remains, or an `and(...)` of
- * every remaining clause otherwise.
- */
-const combineWhere = (...conditions: (SQL | undefined)[]): SQL | undefined => {
-	const defined = conditions.filter((value): value is SQL => value !== undefined);
-	if (defined.length === 0) return undefined;
-	return defined.length === 1 ? defined[0] : and(...defined);
-};
-
-/**
- * Builds the list screen's "Export CSV" link (`AdminResourceListViewProps.exportHref`)
- * from `currentQuery` (`c.req.query()`), dropping only `?p=` (pagination). Every
- * other current query param — search (`q`), each active filter, sort (`o`), and
- * date-hierarchy drilldown (`dhy`/`dhm`/`dhd`) — is carried over as-is, so the link
- * reproduces exactly the same `q`/filter/date-hierarchy/`o` state the export route
- * (`GET /resources/<key>/export.csv`) re-derives from those same param names; the
- * export itself is never paginated (see `EXPORT_MAX_ROWS`), hence dropping `p`.
- */
-const buildExportHref = (
-	basePath: string,
-	resourceKey: string,
-	currentQuery: Record<string, string | undefined>,
-): string => {
-	const params = new URLSearchParams();
-	for (const [name, value] of Object.entries(currentQuery)) {
-		if (value !== undefined && name !== "p") params.append(name, value);
-	}
-	const qs = params.toString();
-	const base = adminResourcePathFor(basePath, resourceKey, "export");
-	return qs ? `${base}?${qs}` : base;
-};
-
-/**
- * The list screen's `?dhy=`/`?dhm=`/`?dhd=` drilldown query, parsed down to
- * the deepest **valid** level: an out-of-range or non-numeric deeper value is
- * dropped rather than rejecting the whole query (e.g. a valid year with a
- * bogus month yields `{ year }`, not `{}`).
- */
-type DateHierarchyQuery = { year?: number; month?: number; day?: number };
-
-/** Number of days in `year`-`month` (1-based month), via `Date.UTC`'s day-0-of-next-month trick. */
-const daysInMonth = (year: number, month: number): number =>
-	new Date(Date.UTC(year, month, 0)).getUTCDate();
-
-/** Parses the list screen's date-hierarchy drilldown query from its raw `?dhy=`/`?dhm=`/`?dhd=` string values. */
-const parseDateHierarchyQuery = (
-	rawYear: string | undefined,
-	rawMonth: string | undefined,
-	rawDay: string | undefined,
-): DateHierarchyQuery => {
-	const year = Number.parseInt(rawYear ?? "", 10);
-	if (!Number.isInteger(year)) return {};
-
-	const month = Number.parseInt(rawMonth ?? "", 10);
-	if (!Number.isInteger(month) || month < 1 || month > 12) return { year };
-
-	const day = Number.parseInt(rawDay ?? "", 10);
-	if (!Number.isInteger(day) || day < 1 || day > daysInMonth(year, month)) return { year, month };
-
-	return { year, month, day };
-};
-
-/**
- * Builds the `WHERE` clause narrowing `column` (an integer epoch-millisecond
- * date column) to the period described by `query` (inclusive start,
- * exclusive end, UTC calendar). `undefined` when no year is selected (no
- * narrowing at all).
- */
-const dateHierarchyPeriodWhere = (column: Column, query: DateHierarchyQuery): SQL | undefined => {
-	const { year, month, day } = query;
-	if (year === undefined) return undefined;
-
-	if (month === undefined) {
-		return and(gte(column, Date.UTC(year, 0, 1)), lt(column, Date.UTC(year + 1, 0, 1)));
-	}
-	if (day === undefined) {
-		return and(gte(column, Date.UTC(year, month - 1, 1)), lt(column, Date.UTC(year, month, 1)));
-	}
-	return and(
-		gte(column, Date.UTC(year, month - 1, day)),
-		lt(column, Date.UTC(year, month - 1, day + 1)),
-	);
-};
-
-/**
- * Builds one date-hierarchy nav link: preserves the current search `query`
- * and `activeFilters`, sets `?dhy=`/`?dhm=`/`?dhd=` from `dh`, and always
- * resets pagination (`?p=` is dropped), same "changing scope returns to page
- * 0" convention as `buildListUrl` in `admin_resource_list_view.tsx`. Passing
- * an empty `dh` clears every `dh*` param (the "back to all periods" link).
- */
-const buildDateHierarchyHref = (
-	basePath: string,
-	resourceKey: string,
-	query: string,
-	activeFilters: Record<string, string | undefined>,
-	dh: DateHierarchyQuery,
-): string => {
-	const params = new URLSearchParams();
-	if (query) params.set("q", query);
-	for (const [column, value] of Object.entries(activeFilters)) {
-		if (value) params.set(column, value);
-	}
-	if (dh.year !== undefined) params.set("dhy", String(dh.year));
-	if (dh.month !== undefined) params.set("dhm", String(dh.month));
-	if (dh.day !== undefined) params.set("dhd", String(dh.day));
-
-	const qs = params.toString();
-	const base = adminResourcePathFor(basePath, resourceKey, "index");
-	return qs ? `${base}?${qs}` : base;
-};
-
-/** Localized long month name for `year`-`month` (1-based), via `Intl.DateTimeFormat`. */
-const dateHierarchyMonthLabel = (lang: string, year: number, month: number): string =>
-	new Intl.DateTimeFormat(lang, { month: "long", timeZone: "UTC" }).format(
-		new Date(Date.UTC(year, month - 1, 1)),
-	);
-
-/**
- * Builds the list screen's date-hierarchy nav (`AdminDateHierarchyNav`) one
- * level at a time (year -> month -> day), following how far `dhQuery` has
- * drilled down. `baseWhere` is the search/filter `WHERE` clause **without**
- * the date period narrowing, so the enumerated years/months/days reflect the
- * full search/filter scope rather than just the currently selected period.
- *
- * `dhColumn`'s min/max value is found via two `AdminModel#listPage` calls
- * (`orderBy`+`limit: 1`, ascending and descending) rather than a dedicated
- * aggregation query (no new `AdminModel` method is introduced for this).
- * Every year/month/day between min and max is enumerated, not only periods
- * that actually contain rows — a deliberate simplification documented on
- * `AdminResource#dateHierarchy`; a selected period can render an empty list.
- * Returns `undefined` when there is no row to anchor min/max on.
- */
-const buildDateHierarchyNav = async (
-	target: AdminResource,
-	dhColumnName: string,
-	dhColumn: Column,
-	baseWhere: SQL | undefined,
-	dhQuery: DateHierarchyQuery,
-	basePath: string,
-	resourceKey: string,
-	searchQuery: string,
-	activeFilters: Record<string, string | undefined>,
-	lang: string,
-	t: AdminT,
-): Promise<AdminDateHierarchyNav | undefined> => {
-	const [[earliest], [latest]] = await Promise.all([
-		target.model.listPage({
-			where: baseWhere,
-			orderBy: [{ column: dhColumn, direction: "asc" }],
-			limit: 1,
-		}),
-		target.model.listPage({
-			where: baseWhere,
-			orderBy: [{ column: dhColumn, direction: "desc" }],
-			limit: 1,
-		}),
-	]);
-	if (!earliest || !latest) return undefined;
-
-	const minMs = Number(earliest[dhColumnName]);
-	const maxMs = Number(latest[dhColumnName]);
-	if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) return undefined;
-
-	const href = (dh: DateHierarchyQuery) =>
-		buildDateHierarchyHref(basePath, resourceKey, searchQuery, activeFilters, dh);
-
-	if (dhQuery.year === undefined) {
-		const minYear = new Date(minMs).getUTCFullYear();
-		const maxYear = new Date(maxMs).getUTCFullYear();
-		const items: AdminDateHierarchyItem[] = [];
-		for (let year = minYear; year <= maxYear; year++) {
-			items.push({ label: String(year), href: href({ year }) });
-		}
-		return { items };
-	}
-
-	const { year } = dhQuery;
-	if (dhQuery.month === undefined) {
-		const items: AdminDateHierarchyItem[] = [];
-		for (let month = 1; month <= 12; month++) {
-			items.push({
-				label: dateHierarchyMonthLabel(lang, year, month),
-				href: href({ year, month }),
-			});
-		}
-		return { back: { label: t("dateHierarchy.all"), href: href({}) }, items };
-	}
-
-	const { month } = dhQuery;
-	if (dhQuery.day === undefined) {
-		const items: AdminDateHierarchyItem[] = [];
-		for (let day = 1; day <= daysInMonth(year, month); day++) {
-			items.push({ label: String(day), href: href({ year, month, day }) });
-		}
-		return { back: { label: String(year), href: href({ year }) }, items };
-	}
-
-	return {
-		back: { label: dateHierarchyMonthLabel(lang, year, month), href: href({ year, month }) },
-		items: [],
-		current: String(dhQuery.day),
-	};
-};
-
-/**
- * Returns a shallow copy of `value` with `key` removed, if `value` is an object.
- * Non-objects are returned as-is. Used by the update handler so that, even if a
- * primary key column ends up in the validated value, the row's identity (the `id`
- * from the URL) is not overwritten (because `SQLiteModel#update` etc. unconditionally
- * `.set()`s `patch`).
- */
-const withoutKey = (value: unknown, key: string): unknown => {
-	if (typeof value !== "object" || value === null) return value;
-	const rest: Record<string, unknown> = {};
-	for (const [k, v] of Object.entries(value)) {
-		if (k !== key) rest[k] = v;
-	}
-	return rest;
-};
-
-/**
- * Converts an unknown value to a string. Since `String(unknown)` can produce
- * `"[object Object]"` when passed an object (as the lint rule `no-base-to-string`
- * flags), only string/number/bigint are converted; anything else (object,
- * undefined, etc.) becomes an empty string.
- */
-const stringify = (value: unknown): string => {
-	if (typeof value === "string") return value;
-	if (typeof value === "number" || typeof value === "bigint") return String(value);
-	return "";
-};
-
-/**
- * Normalizes one cell value into an `AdminCellValue` (see its JSDoc). Every
- * built-in view renders the result exactly as it rendered the raw value.
- */
-const toCellValue = (value: unknown): AdminCellValue => {
-	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-		return value;
-	}
-	if (typeof value === "bigint") return String(value);
-	return null;
-};
-
-/**
- * Projects one resource row onto its display columns and its primary key
- * (`AdminResourceRowView`), so a column hidden with `exclude()`, or any other
- * column of the table, never reaches a view model.
- */
-const toResourceRowView = (
-	row: Record<string, unknown>,
-	columns: readonly string[],
-	primaryKey: string,
-): AdminResourceRowView => {
-	const values: Record<string, AdminCellValue> = {};
-	for (const name of columns) values[name] = toCellValue(row[name]);
-	return { id: stringify(row[primaryKey]), values };
-};
-
-/**
- * Prepends `${prefix}-` to every key of `input`. `Form#bind({ prefix, values })`
- * looks up `values` by the already-prefixed key (matching how the browser
- * submits a prefixed form; see `form.ts`'s "prefix round trip" JSDoc), but
- * `Form#toInput(row)` returns raw (unprefixed) keys, so an inline row's
- * prefilled values must be re-keyed through this before being passed to `bind`.
- */
-const prefixFormInput = (input: FormInput, prefix: string): FormInput =>
-	Object.fromEntries(Object.entries(input).map(([key, value]) => [`${prefix}-${key}`, value]));
-
-/**
- * Builds the `AdminInlineGroup[]` (`admin_resource_form_view.tsx`) for `target`'s
- * create/edit form, one group per `target.inlines()` entry. Passing `parentId`
- * (the edit form's row id) fetches the existing children via
- * `inline.model.listPage`, matched against `inline.foreignKey`, and renders one
- * bound row per child ahead of `inline.extra` (default `3`) blank rows; omitting
- * it (the new form, where there is no parent row yet) renders only blank rows.
- * Row field-name prefixes (`${key}-${index}`) and the `__pk`/`__total` markers
- * follow the convention documented on `AdminInline` — kept in lockstep with it
- * since a later step's submission handler depends on this exact naming.
- */
-const buildInlineGroups = async (
-	target: AdminResource,
-	parentId?: string,
-): Promise<AdminInlineGroup[]> => {
-	const inlines = target.inlines?.() ?? [];
-	const groups: AdminInlineGroup[] = [];
-
-	for (const inline of inlines) {
-		const extra = inline.extra ?? 3;
-		const foreignKeyColumn = getTableColumns(inline.table)[inline.foreignKey];
-		if (!foreignKeyColumn) {
-			throw new Error(
-				`AdminResource "${target.key}": inlines() inline "${inline.key}" specified a nonexistent foreignKey column "${inline.foreignKey}"`,
-			);
-		}
-
-		const children =
-			parentId !== undefined
-				? await inline.model.listPage({ where: eq(foreignKeyColumn, parentId), limit: 200 })
-				: [];
-
-		const rows: AdminInlineGroupRow[] = children.map((child, index) => {
-			const prefix = `${inline.key}-${index}`;
-			return {
-				index,
-				binding: inline
-					.form()
-					.bind({ prefix, values: prefixFormInput(inline.form().toInput(child), prefix) }),
-				pk: stringify(child[inline.primaryKey]),
-			};
-		});
-		for (let index = children.length; index < children.length + extra; index++) {
-			rows.push({ index, binding: inline.form().bind({ prefix: `${inline.key}-${index}` }) });
-		}
-
-		groups.push({
-			key: inline.key,
-			label: inline.label,
-			headers: inline
-				.form()
-				.bind()
-				.visibleFields()
-				.map((field) => field.label),
-			rows,
-			total: children.length + extra,
-		});
-	}
-
-	return groups;
-};
-
-/**
- * Plan for one submitted inline row (`admin_panel.tsx`'s inline submission
- * handling; see the module JSDoc "Persisting inline child rows"). Built by
- * `planInlineRows` ahead of any write, so the parent write only happens once
- * every row (across every inline) is known to be either skippable, a
- * deletion, or a successful validation.
- */
-type InlineRowPlan = {
-	/** 0-based row index within this inline, matching `${key}-${index}-*` field names. */
-	index: number;
-	/** The row's `${key}-${index}-__pk` value. Empty string for a not-yet-persisted row. */
-	pk: string;
-	/** Whether `${key}-${index}-__delete` was checked. */
-	del: boolean;
-	/** A wholly blank extra row (no pk, no field filled in) — not validated, created, updated, or deleted. */
-	skip: boolean;
-	/**
-	 * The row's own `Form#validate` result. `null` when `skip` is `true` or when
-	 * the row is a deletion of an existing row (`del && pk !== ""`), neither of
-	 * which requires validation.
-	 */
-	result: FormResult<unknown> | null;
-};
-
-/** Upper bound on `${key}-__total` accepted from submitted inline forms. */
-const MAX_INLINE_ROWS = 1_000;
-
-/**
- * Pre-indexes every row index under `${inlineKey}-<index>-<field>` that carries at
- * least one non-empty field value (excluding `__pk`/`__delete` markers) in a single
- * pass over `body`, avoiding O(total * bodyKeys) scanning in `planInlineRows`.
- */
-const nonEmptyInlineRowIndices = (inlineKey: string, body: FormInput): Set<number> => {
-	const prefix = `${inlineKey}-`;
-	const indices = new Set<number>();
-
-	for (const [fieldKey, value] of Object.entries(body)) {
-		if (!fieldKey.startsWith(prefix)) continue;
-		const rest = fieldKey.slice(prefix.length);
-		const sep = rest.indexOf("-");
-		if (sep <= 0) continue;
-
-		const indexStr = rest.slice(0, sep);
-		const index = Number.parseInt(indexStr, 10);
-		if (!Number.isInteger(index) || index < 0 || String(index) !== indexStr) continue;
-
-		const suffix = rest.slice(sep + 1);
-		if (suffix === "__pk" || suffix === "__delete") continue;
-
-		const hasValue =
-			(typeof value === "string" && value !== "") ||
-			(Array.isArray(value) && value.some((item) => typeof item === "string" && item !== ""));
-		if (hasValue) indices.add(index);
-	}
-
-	return indices;
-};
-
-/** Parses an inline group's `${key}-__total` hidden field, clamped to `[0, MAX_INLINE_ROWS]`. */
-const parseInlineTotal = (raw: FormInputValue): number => {
-	const total = Number.parseInt(stringify(raw), 10);
-	if (!Number.isInteger(total) || total <= 0) return 0;
-	return Math.min(total, MAX_INLINE_ROWS);
-};
-
-/**
- * Plans every row of one submitted `AdminInline`, up to its clamped `${key}-__total`
- * count, following the fixed decision order documented on `InlineRowPlan`:
- * a wholly blank row is skipped before anything else is checked, then a
- * checked delete on an existing row is marked without validating, and every
- * remaining row (an existing row's edit, or a filled-in new row) is validated
- * through the child `Form`.
- */
-const planInlineRows = async (inline: AdminInline, body: FormInput): Promise<InlineRowPlan[]> => {
-	const total = parseInlineTotal(body[`${inline.key}-__total`]);
-	const nonEmptyIndices = nonEmptyInlineRowIndices(inline.key, body);
-	const rows: InlineRowPlan[] = [];
-
-	for (let index = 0; index < total; index++) {
-		const prefix = `${inline.key}-${index}`;
-		const pk = stringify(body[`${prefix}-__pk`] ?? "");
-		const del = body[`${prefix}-__delete`] !== undefined;
-
-		if (pk === "" && !nonEmptyIndices.has(index)) {
-			rows.push({ index, pk, del, skip: true, result: null });
-			continue;
-		}
-		if (del && pk !== "") {
-			rows.push({ index, pk, del, skip: false, result: null });
-			continue;
-		}
-
-		const result = await inline.form().validate(body, { prefix });
-		rows.push({ index, pk, del, skip: false, result });
-	}
-
-	return rows;
-};
-
-/** Plans every inline row of every `target.inlines()` entry, keyed by `AdminInline#key`. */
-const planAllInlineRows = async (
-	target: AdminResource,
-	body: FormInput,
-): Promise<Map<string, InlineRowPlan[]>> => {
-	const plans = new Map<string, InlineRowPlan[]>();
-	for (const inline of target.inlines?.() ?? []) {
-		plans.set(inline.key, await planInlineRows(inline, body));
-	}
-	return plans;
-};
-
-/** Whether `row` requires no write-blocking action: it's skippable, a validation-free deletion, or a successful validation. */
-const inlineRowIsValid = (row: InlineRowPlan): boolean =>
-	row.skip || (row.del && row.pk !== "") || (row.result?.ok ?? false);
-
-/** Whether every planned row across every inline in `plans` is valid (see `inlineRowIsValid`). */
-const allInlineRowsValid = (plans: Map<string, InlineRowPlan[]>): boolean =>
-	[...plans.values()].every((rows) => rows.every(inlineRowIsValid));
-
-/**
- * Rebuilds `AdminInlineGroup[]` for a 422 re-render, straight from the
- * submitted `body` and its `plans` (`planAllInlineRows`) rather than from the
- * DB (the write hasn't happened yet). `values: body` works as-is because
- * `body`'s keys are already prefixed with `${key}-${index}-` (the exact shape
- * `Form#bind({ prefix, values })` expects), unlike `buildInlineGroups`'s
- * DB-sourced rows which need `prefixFormInput` first.
- */
-const buildInlineGroupsFromBody = (
-	target: AdminResource,
-	body: FormInput,
-	plans: Map<string, InlineRowPlan[]>,
-): AdminInlineGroup[] => {
-	const groups: AdminInlineGroup[] = [];
-
-	for (const inline of target.inlines?.() ?? []) {
-		const rows = plans.get(inline.key) ?? [];
-		groups.push({
-			key: inline.key,
-			label: inline.label,
-			headers: inline
-				.form()
-				.bind()
-				.visibleFields()
-				.map((field) => field.label),
-			rows: rows.map((row) => {
-				const prefix = `${inline.key}-${row.index}`;
-				const errors = row.result && !row.result.ok ? row.result.errors : [];
-				return {
-					index: row.index,
-					binding: inline.form().bind({ prefix, errors, values: body }),
-					pk: row.pk !== "" ? row.pk : undefined,
-				};
-			}),
-			total: rows.length,
-		});
-	}
-
-	return groups;
-};
-
-/**
- * Whether every existing child row referenced in `plans` (a row carrying a
- * `${key}-${index}-__pk`) belongs to `parentId`. The `__pk` values come from
- * the request body, so without this check an operator allowed to edit one
- * parent could update or delete another parent's children through it. On
- * create there is no parent row yet (`parentId` is `undefined`), so any
- * submitted `__pk` is rejected. Called before any write.
- */
-const inlineRowsBelongTo = async (
-	target: AdminResource,
-	plans: Map<string, InlineRowPlan[]>,
-	parentId: string | undefined,
-): Promise<boolean> => {
-	for (const inline of target.inlines?.() ?? []) {
-		for (const row of plans.get(inline.key) ?? []) {
-			if (row.pk === "") continue;
-			if (parentId === undefined) return false;
-			const child = await inline.model.retrieve(row.pk);
-			if (!child || stringify(child[inline.foreignKey]) !== parentId) return false;
-		}
-	}
-	return true;
-};
-
-/**
- * Returns a shallow copy of `value` with `foreignKey` set to `parentId`, if
- * `value` is an object. Applied to every created and updated inline child
- * row, so a child `Form#schema()` that also accepts the foreign key column
- * can neither attach a new row to, nor move an existing row to, another
- * parent.
- */
-const withForeignKey = (value: unknown, foreignKey: string, parentId: string): unknown => {
-	if (typeof value !== "object" || value === null) return value;
-	return { ...value, [foreignKey]: parentId };
-};
-
-/**
- * Persists every planned inline row (`planAllInlineRows`) against `parentId`,
- * one `AdminModel` call per row, in declaration order — sequentially, not in
- * a transaction (see the module JSDoc "Persisting inline child rows": admin
- * has no cross-table transaction primitive to use here). Only called once the
- * caller has confirmed `allInlineRowsValid(plans)`, so `!row.result.ok` is not
- * expected to occur; such a row is defensively skipped rather than persisted
- * with unvalidated data.
- */
-const persistInlineRows = async (
-	target: AdminResource,
-	plans: Map<string, InlineRowPlan[]>,
-	parentId: string,
-): Promise<void> => {
-	for (const inline of target.inlines?.() ?? []) {
-		for (const row of plans.get(inline.key) ?? []) {
-			if (row.skip) continue;
-			if (row.del && row.pk !== "") {
-				await inline.model.delete(row.pk);
-				continue;
-			}
-			if (!row.result || !row.result.ok) continue;
-
-			if (row.pk !== "") {
-				await inline.model.update(
-					row.pk,
-					withForeignKey(row.result.value, inline.foreignKey, parentId),
-				);
-			} else {
-				await inline.model.create(withForeignKey(row.result.value, inline.foreignKey, parentId));
-			}
-		}
-	}
-};
-
-/**
- * Normalizes a `FormInput` field that may be absent, a single value, or an array
- * (however many checkboxes of a same-named group were checked) into a
- * `string[]`. A `File` entry can never legitimately appear in a checkbox-group
- * field, so it is dropped rather than stringified.
- */
-const multiValueField = (body: FormInput, name: string): string[] => {
-	const raw = body[name];
-	const values = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
-	return values.filter((value): value is string => typeof value === "string");
-};
-
-/** Normalizes `body._selected_action` (the list screen's bulk-action row-selection checkboxes) via `multiValueField`. */
-const selectedActionIds = (body: FormInput): string[] => multiValueField(body, "_selected_action");
-
-/** Reads a single-value `FormInput` field as a string, or `""` when absent, a `File`, or an array. */
-const stringFormField = (body: FormInput, name: string): string => {
-	const value = body[name];
-	return typeof value === "string" ? value : "";
-};
-
-/**
- * Normalizes the loosely-typed return of `AdminJobsConsole#listPending`/`listFailed`
- * (`Record<string, unknown>[]`; the real class is loosely typed via `AnySQLiteColumn`)
- * into a display-ready `AdminJobRow`. Since drizzle's `.select()` returns JS property
- * names (camelCase), it is referenced via `runAt`/`failedAt`/`lastError`.
- */
-const toJobRow = (row: Record<string, unknown>): AdminJobRow => ({
-	id: stringify(row.id),
-	name: stringify(row.name),
-	priority: Number(row.priority ?? 0),
-	runAt: Number(row.runAt ?? 0),
-	attempts: Number(row.attempts ?? 0),
-	failedAt: row.failedAt == null ? null : Number(row.failedAt),
-	lastError: row.lastError == null ? null : stringify(row.lastError),
-});
-
-/**
- * Normalizes the loosely-typed return of `AdminAuditLog#list`
- * (`Record<string, unknown>[]`) into a display-ready `AdminAuditRow`. Same reason
- * and same convention as `toJobRow`.
- */
-const toAuditRow = (row: Record<string, unknown>): AdminAuditRow => ({
-	id: stringify(row.id),
-	actor: stringify(row.actor),
-	action: stringify(row.action),
-	target: stringify(row.target),
-	changes: row.changes == null ? null : stringify(row.changes),
-	createdAt: Number(row.createdAt ?? 0),
-});
-
-/**
- * Every permission an accounts management UI may grant to a user or group:
- * the built-in non-resource permissions (`ADMIN_BUILTIN_PERMISSIONS`) plus
- * each wired resource's four action permissions (`resourcePermissions`). This
- * is deliberately the same enumeration a resource's own permission gate
- * checks against (`requiredPermission`), so a permission granted through the
- * accounts screen is guaranteed to be one the gate can actually match.
- */
-const knownAccountPermissions = (resources: AdminResource[]): string[] => {
-	const permissions: string[] = [...ADMIN_BUILTIN_PERMISSIONS];
-	for (const resource of resources) permissions.push(...resourcePermissions(resource.key));
-	return permissions;
-};
-
-/**
- * Merges a user's or group's submitted permission checkboxes with its
- * previously-stored permission strings, for the accounts users/groups
- * create and update handlers (`wireAccounts`/`wireAccountsGroups`).
- * `submitted` is filtered down to `known` (a checkbox can only ever submit a
- * value that was rendered, but the body is untrusted input all the same);
- * `stored` entries absent from `known` (e.g. granted by an app no longer
- * wiring that resource) are preserved as `retainedUnknown` so saving the form
- * never silently drops a permission it has no checkbox to represent.
- * `nextPermissions` — the checked and retained-unknown permissions combined,
- * de-duplicated — is what a create/update handler writes back; a create
- * handler (no prior row) calls this with `stored: []`, so `retainedUnknown` is
- * always `[]` and `nextPermissions` is just the de-duplicated checked set.
- */
-const mergePermissionSelection = (
-	known: string[],
-	stored: string[],
-	submitted: string[],
-): { checkedPermissions: string[]; retainedUnknown: string[]; nextPermissions: string[] } => {
-	const knownSet = new Set(known);
-	const checkedPermissions = submitted.filter((permission) => knownSet.has(permission));
-	const retainedUnknown = stored.filter((permission) => !knownSet.has(permission));
-	const nextPermissions = [...new Set([...checkedPermissions, ...retainedUnknown])];
-	return { checkedPermissions, retainedUnknown, nextPermissions };
-};
-
-/** Builds one checkbox option per `known` permission string, checked according to `checked`. */
-const buildPermissionOptions = (
-	known: string[],
-	checked: ReadonlySet<string>,
-): AdminAccountsCheckboxOption[] =>
-	known.map((permission) => ({
-		value: permission,
-		label: permission,
-		checked: checked.has(permission),
-	}));
-
-/** Builds one checkbox option per group row, checked according to `memberOf` (a set of group ids). */
-const buildGroupOptions = (
-	groups: AdminAccountsGroupRow[],
-	memberOf: ReadonlySet<string>,
-): AdminAccountsCheckboxOption[] =>
-	groups.map((group) => ({ value: group.id, label: group.name, checked: memberOf.has(group.id) }));
-
-/**
- * Fetches one group row by id, via `listGroups().find(...)` rather than a
- * dedicated retrieve method: `AdminAccountsGroups` (`admin_types.ts`)
- * deliberately exposes no single-group lookup, since the groups management
- * screen expects a small enough group count that scanning the full list is
- * acceptable.
- */
-const findGroup = async (
-	groups: AdminAccountsGroups,
-	id: string,
-): Promise<AdminAccountsGroupRow | undefined> => {
-	const rows = await groups.listGroups();
-	return rows.find((row) => row.id === id);
-};
-
-/**
- * The logged-in operator's identity, as returned by `AdminPanelOptions.auth.authenticate`
- * and held in the session between requests. Deliberately minimal — admin does not
- * assume the app's user table shape (role, permissions, etc. stay the app's own
- * concern, read back via `session` from within `authorize`).
- */
-export type AdminIdentity = {
-	id: string;
-	label?: string;
-};
-
-export type AdminPanelOptions<E extends Env = Env> = {
-	/**
-	 * Admin access authorization callback. Required unless `accounts` is injected
-	 * (the built-in permission gate takes over then); when both are given, this
-	 * runs IN ADDITION to the accounts gate (both must allow — an AND). Assumes
-	 * reuse of the existing `Guard`/`Policy`; the core does not assume an
-	 * admin-only role (e.g. `authorize: (c) => adminPolicy.canAccess(c.get("user"))`).
-	 */
-	authorize?: (c: Context<E>) => boolean | Promise<boolean>;
-	/** Brand name shown in the screen header/title. Default `"Admin"`. */
-	brand?: string;
-	/** Response status when `authorize` returns `false`. Default `403`. */
-	denyStatus?: ContentfulStatusCode;
-	/** This panel's mount base path. Default `"/admin"`. Used to prefix internal links/redirects. */
-	basePath?: string;
-	/**
-	 * CSRF verification (`Csrf` from `security/csrf.ts`). When injected, `csrf.verify`
-	 * applies to all write routes (`SAFE_METHODS` self-skip), and each form embeds a
-	 * hidden input derived from `csrf.csrfToken(c)`. When not injected, neither
-	 * verification nor the hidden input is emitted, as before (backward compatible),
-	 * but a one-time warning is issued on the first unsafe-method request (SEC-301).
-	 * Pass `false` to state that CSRF is verified upstream, which silences the
-	 * warning. Omitting the option is deprecated: a future major release will
-	 * require either a `Csrf` or `false`.
-	 */
-	csrf?: Csrf<E> | false;
-	/** Job operations screen. No rendering or routes if not injected. */
-	jobs?: { console: AdminJobsConsole };
-	/** Settings screen (feature flags/maintenance mode). Each section may be omitted independently. */
-	settings?: {
-		featureFlags?: { flags: AdminFeatureFlags; names: string[] };
-		maintenance?: AdminMaintenanceMode;
-	};
-	/**
-	 * Audit log viewing screen. If `actor` is not specified, the recorded actor
-	 * defaults to the logged-in identity's label (falling back to its id), and to
-	 * `"admin"` when there is no auth wiring or no logged-in identity (see
-	 * `recordAudit`).
-	 */
-	audit?: { log: AdminAuditLog; actor?: (c: Context<E>) => string | Promise<string> };
-	/** Resource CRUD screen (`AdminResource` from `admin_resource.ts`). No rendering or routes if not injected. */
-	resources?: AdminResource[];
-	/**
-	 * Session accessor (e.g. `SessionAccessor#use`), injected the same optional way as
-	 * `csrf`/`audit`. When injected, resource create/update success flashes a
-	 * `message.added`/`message.changed` banner, shown once on the next GET (consume-once,
-	 * same as `Session#flash`). When not injected, no banner is ever shown (backward
-	 * compatible).
-	 */
-	session?: (c: Context<E>) => Session;
-	/**
-	 * Header user-tools block (`#user-tools`: a greeting plus links such as
-	 * "View site" / "Log out"), injected the same optional way
-	 * as `csrf`/`audit`/`session`. Authentication/session details are the
-	 * app's responsibility, not admin's, so the app builds the greeting text
-	 * and link list itself from `Context`. When not injected, no user-tools
-	 * block is rendered (backward compatible).
-	 */
-	userTools?: (c: Context<E>) => AdminUserTools;
-	/**
-	 * Built-in login/logout screens and session wiring (`GET`/`POST "/login"`,
-	 * `POST "/logout"`), injected the same optional way as `csrf`/`audit`/`session`.
-	 * Admin does not assume the app's user table shape — credential verification is
-	 * entirely the app's own `authenticate` callback (e.g. looking up a row and
-	 * checking it with `verifyPassword` from `@tknf/oven/auth`); admin only wires the
-	 * screens, the session-backed identity, and the auth gate that redirects an
-	 * unauthenticated request to `/login`. Requires `session` to also be injected
-	 * (enforced by the constructor); without it there is nowhere to hold the
-	 * logged-in identity between requests. When neither this nor `accounts` is
-	 * injected, there are no login/logout routes and no auth gate — every route is
-	 * guarded by `authorize` alone, exactly as before (backward compatible). When
-	 * `accounts` is injected, omitting this derives the screens from the accounts
-	 * service; injecting it explicitly overrides the derived wiring (see
-	 * `effectiveAuth` — the returned identity's `id` must then be an accounts
-	 * user id).
-	 */
-	auth?: {
-		authenticate: (
-			c: Context<E>,
-			credentials: { username: string; password: string },
-		) => Promise<AdminIdentity | null>;
-	};
-	/**
-	 * Brute-force protection (`RateLimiter` from `security/rate_limiter.ts`) for the
-	 * built-in `POST /login` route, keyed by the submitted username
-	 * (`` `admin-login:${username}` ``, the same key shape as the manual wiring
-	 * documented in `docs/admin-accounts.md`'s "Rate-limit `authenticate`" note).
-	 * Checked BEFORE `auth.authenticate` runs, so a request over the limit never
-	 * reaches the credential check at all: the login screen re-renders with a
-	 * generic "too many attempts" message and `429`. Every submission (successful
-	 * or not) consumes one attempt, and a successful login resets the counter
-	 * (`RateLimiter#reset`) so a legitimate operator who mistypes their password
-	 * once is not penalized on their next real attempt. Only meaningful when
-	 * login is wired (`auth` or `accounts`) — there is no `/login` route
-	 * otherwise. When login is wired but `rateLimiter` is not, a one-time
-	 * `console.warn` is issued at construction (SEC-302: same one-time-warning
-	 * pattern as `csrf`'s SEC-301).
-	 */
-	rateLimiter?: RateLimiter;
-	/**
-	 * `Content-Security-Policy` header applied to every response this panel
-	 * produces (set in `middleware()`, so it also lands on the auth gate's
-	 * redirect, the rate limiter's `429`, and the body-limit's `413`). Default
-	 * (when omitted):
-	 *
-	 * ```
-	 * default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
-	 * ```
-	 *
-	 * (see `ADMIN_DEFAULT_CSP`'s JSDoc for why each directive is there). Pass a
-	 * string to replace the default outright — e.g. to relax it for a
-	 * customized layout that adds its own script or image — or `false` to omit
-	 * the header entirely. Default ON: unlike `csrf`/`rateLimiter`, there is no
-	 * one-time warning for leaving this unset, since the built-in default is
-	 * already safe.
-	 */
-	contentSecurityPolicy?: string | false;
-	/**
-	 * Replaces the renderer of individual screens. Each renderer receives only
-	 * that screen's view model (`AdminViewModelMap`) and returns JSX (or
-	 * `html`-tagged output from `hono/html`), so interpolated values are
-	 * HTML-escaped. A screen without an entry uses `adminDefaultViews`.
-	 *
-	 * Renderers cannot change processing: the handler has already run
-	 * authentication, permission checks, CSRF, rate limiting, validation, and
-	 * audit logging, and decides the status code, redirects, and headers.
-	 */
-	views?: Partial<AdminViews>;
-	/**
-	 * Changes the stylesheet inlined into every screen (`AdminViewAssets#css`).
-	 * `replace` replaces `ADMIN_CSS`; `append` is added after it (or after
-	 * `replace`). The text is inserted verbatim, so it must come from the
-	 * developer, never from request input.
-	 */
-	css?: { replace?: string; append?: string };
-	/**
-	 * Replacement field renderers for the built-in resource form (parent and
-	 * inline fields), by widget (`FormWidgets` from `@tknf/oven/form`),
-	 * including renderers for `widget: "custom"` fields. Field names, prefixes,
-	 * the CSRF field, and `enctype` stay the ones the form components compute.
-	 */
-	formWidgets?: FormWidgets;
-	/**
-	 * Enables JSON responses. When `true`, a request whose `Accept` header
-	 * includes `application/json` gets every screen's view model as JSON
-	 * (without `t` and `assets`) instead of HTML, and may send an
-	 * `application/json` body instead of form data. Requests go through the
-	 * same handlers, so authentication, permission checks, CSRF (send the token
-	 * in `X-CSRF-Token`), rate limiting, validation, and audit logging all
-	 * apply. In a JSON response:
-	 *
-	 * - a screen is `200` with its view model, a validation failure `422` with
-	 *   the view model (errors in `form`), and a failed login `401`/`429`;
-	 * - a completed action is `200` with `{ redirect, messages }` instead of a
-	 *   `303` redirect, and its messages are not flashed into the session;
-	 * - a request that is not logged in is `401` with `{ error, redirect }`;
-	 * - any other error is its status with `{ error }`.
-	 *
-	 * Omitted or `false`, every response is HTML, as before.
-	 */
-	json?: boolean;
-	/**
-	 * Enables scripts. When set, each request gets a fresh nonce
-	 * (`AdminViewAssets#nonce`), the built-in layouts load every `src` with
-	 * it, and the default `Content-Security-Policy` adds
-	 * `script-src 'nonce-<nonce>'`. An inline script in a custom renderer can
-	 * use the same nonce. When `contentSecurityPolicy` is a string, that string
-	 * is sent unchanged and the nonce is not added to it. Omitted, no script
-	 * is allowed and the header stays `ADMIN_DEFAULT_CSP`.
-	 */
-	scripts?: { src?: readonly string[] };
-	/**
-	 * DB-backed operator accounts (`SQLiteAdminAccounts` etc., via the structural
-	 * contracts in `admin_types.ts`). Injecting this: (a) derives the built-in
-	 * login/logout (`auth`) from the users service when `auth` is not given,
-	 * (b) makes `authorize` optional — a built-in permission gate takes over,
-	 * resolving the required permission per route (`requiredPermission`, using the
-	 * `admin_permissions.ts` vocabulary) and checking it against the operator's
-	 * granted set, (c) requires both `session` and `csrf` (the constructor throws
-	 * otherwise), (d) re-validates the logged-in operator against the DB on every
-	 * request, so setting `isActive: false` or deleting the row revokes access
-	 * immediately, and (e) lets superusers bypass all permission checks. When
-	 * `groups` is injected too, the granted set is the union of the user's own
-	 * permission set and every group's set (`permissionsForUser`).
-	 */
-	accounts?: {
-		users: AdminAccountsUsers;
-		groups?: AdminAccountsGroups;
-	};
-	/**
-	 * Request body size limit (bytes), applied to every route via `hono/body-limit`
-	 * (`bodyLimit({ maxSize: bodyLimitBytes })`). Inserted as the very first entry
-	 * in `middleware()`'s array — ahead of the auth gate and CSRF verification —
-	 * because both `requiredPermission` (the accounts permission gate, for
-	 * `POST /resources/<key>`) and `csrf.verify` call `c.req.parseBody()`, which
-	 * buffers the request body in full; limiting the raw byte count before either
-	 * runs is what actually bounds how much a single request can make the panel
-	 * buffer, unlike `validateUploadedFile`'s `maxSizeBytes` (`form/uploaded_file.ts`),
-	 * which only rejects an already-fully-buffered `File` after the fact. Not
-	 * required: unlike `csrf`/`rateLimiter`, an upload surface isn't universal to
-	 * every admin deployment, so omitting this option is silent (no SEC-style
-	 * one-time warning) and keeps the existing unlimited-body behavior. Exceeding it
-	 * returns Hono's own default `413 Payload Too Large` (no custom `onError`). A
-	 * request with no body (e.g. `GET`) passes through untouched — `bodyLimit`
-	 * forwards to the next middleware immediately when `c.req.raw.body` is `null`
-	 * (verified against Hono's `body-limit` implementation).
-	 */
-	bodyLimitBytes?: number;
-};
 
 /** CRUD handlers for one admin resource; only the supplied actions get a route. */
 type AdminResourceActions<E extends Env> = {
