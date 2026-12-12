@@ -99,18 +99,7 @@ import type {
 	AdminUserTotpBaseRow,
 	ReservedAdminUserColumnKey,
 } from "./admin_accounts_core.js";
-
-/** Shape of a mysql2 driver `update`/`delete` result (`[ResultSetHeader, FieldPacket[]]`). Same as `MySqlJobsConsole`'s local copy — a private helper, duplicated rather than shared (see the `sleep` duplication precedent in `sqlite_database_job_worker.ts`). */
-type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
-
-/** Whether `value` has the mysql2 result shape read by `MySqlAdminAccounts#rowsAffectedFrom`. */
-const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
-	Array.isArray(value) &&
-	value.length > 0 &&
-	typeof value[0] === "object" &&
-	value[0] !== null &&
-	"affectedRows" in value[0] &&
-	typeof value[0].affectedRows === "number";
+import { isMySql2StyleResult } from "../support/mysql2_result.js";
 
 /**
  * The type of a Drizzle table with the columns required by

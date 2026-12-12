@@ -45,6 +45,16 @@ import { JobPayloadValidationError } from "./job.js";
 import type { SQLiteJobRecordTable } from "./sqlite_database_job_queue.js";
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
 import { resolveLeaseRenewalMs, startLeaseRenewal } from "./lease_renewal.js";
+import {
+	DEFAULT_MAX_ATTEMPTS,
+	DEFAULT_VISIBILITY_TIMEOUT_SECONDS,
+	DEFAULT_BATCH_SIZE,
+	DEFAULT_INTERVAL_MS,
+	DEFAULT_MAX_ERROR_BACKOFF_MS,
+	DEFAULT_BACKOFF_SECONDS,
+	sleep,
+} from "./database_job_worker_core.js";
+import type { ClaimCandidate } from "./database_job_worker_core.js";
 
 export type DatabaseJobWorkerOptions = {
 	/** Maximum retry count (including the initial attempt). Default 5. Once reached, `failedAt` is set and the row is no longer processed. */
@@ -83,46 +93,6 @@ export type DatabaseJobWorkerHooks = {
 	/** Called when `runOnce()` throws an infrastructure/database error inside `run()`, before backing off. */
 	onWorkerError?: (error: unknown) => void;
 };
-
-const DEFAULT_MAX_ATTEMPTS = 5;
-const DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300;
-const DEFAULT_BATCH_SIZE = 10;
-const DEFAULT_INTERVAL_MS = 1000;
-const DEFAULT_MAX_ERROR_BACKOFF_MS = 30_000;
-const DEFAULT_BACKOFF_SECONDS = (attempt: number): number =>
-	Math.min(3600, 30 * 2 ** (attempt - 1));
-
-/** The subset of columns from a `runOnce` candidate row needed for processing. */
-type ClaimCandidate = {
-	id: string;
-	name: string;
-	payload: string;
-	attempts: number;
-};
-
-/**
- * Returns a Promise that resolves after `ms` milliseconds, or as soon as `signal` is
- * aborted, whichever comes first. Reliably clears the timer on abort and the event
- * listener on timeout, so `SQLiteDatabaseJobWorker#run`'s polling loop can stop without
- * leaking resources.
- */
-const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
-	new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-
-		const onAbort = (): void => {
-			clearTimeout(timer);
-			resolve();
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
 
 export class SQLiteDatabaseJobWorker<
 	TSchema extends Record<string, unknown> = Record<string, never>,

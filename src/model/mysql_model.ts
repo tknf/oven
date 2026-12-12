@@ -111,17 +111,9 @@ import type {
 import { SnowflakeIdGenerator } from "../support/id_generator.js";
 import type { IdGenerator } from "../support/id_generator.js";
 import { StaleRecordError } from "./stale_record_error.js";
-
-/** Column names that `MySqlModel` manages automatically, when the table actually has them. */
-type AutoManagedKey = "id" | "createdAt" | "updatedAt";
-
-/**
- * Default upper bound on the number of values accepted by `listIn`/`groupedIn`/
- * `retrieveMany` (methods that pass a set of values to an `IN` clause). Set to 1000,
- * large enough not to break existing call sites (same default as `SQLiteModel`/
- * `PgModel`; can be overridden via `MySqlModel`'s third constructor argument).
- */
-const DEFAULT_MAX_IN_VALUES = 1000;
+import { DEFAULT_MAX_IN_VALUES } from "./model_core.js";
+import type { AutoManagedKey } from "./model_core.js";
+import { isMySql2StyleResult } from "../support/mysql2_result.js";
 
 /**
  * Input type for `create`/`createMany`. Makes the `id`/`createdAt`/`updatedAt` columns
@@ -179,18 +171,6 @@ export type MySqlUpsertConflict<TTable extends MySqlTable> = {
 	target?: MySqlColumn | MySqlColumn[];
 	set: Partial<TTable["$inferInsert"]>;
 };
-
-/** Shape of the mysql2 driver's `update`/`delete` execution result (`[ResultSetHeader, FieldPacket[]]`). */
-type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
-
-/** Whether `value` is a mysql2-shaped execution result (one the default `rowsAffectedFrom` implementation can read). */
-const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
-	Array.isArray(value) &&
-	value.length > 0 &&
-	typeof value[0] === "object" &&
-	value[0] !== null &&
-	"affectedRows" in value[0] &&
-	typeof value[0].affectedRows === "number";
 
 export abstract class MySqlModel<
 	TTable extends MySqlTable,

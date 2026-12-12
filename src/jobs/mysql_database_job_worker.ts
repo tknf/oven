@@ -43,24 +43,19 @@ import type {
 import type { JobRegistry, RegisteredJob } from "./job_registry.js";
 import { resolveLeaseRenewalMs, startLeaseRenewal } from "./lease_renewal.js";
 import type { LockingDatabaseJobWorkerOptions } from "./pg_database_job_worker.js";
+import {
+	DEFAULT_MAX_ATTEMPTS,
+	DEFAULT_VISIBILITY_TIMEOUT_SECONDS,
+	DEFAULT_BATCH_SIZE,
+	DEFAULT_INTERVAL_MS,
+	DEFAULT_MAX_ERROR_BACKOFF_MS,
+	DEFAULT_BACKOFF_SECONDS,
+	sleep,
+} from "./database_job_worker_core.js";
+import type { ClaimCandidate } from "./database_job_worker_core.js";
+import { isMySql2StyleResult } from "../support/mysql2_result.js";
 
 export type { DatabaseJobWorkerHooks, DatabaseJobWorkerOptions, LockingDatabaseJobWorkerOptions };
-
-const DEFAULT_MAX_ATTEMPTS = 5;
-const DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300;
-const DEFAULT_BATCH_SIZE = 10;
-const DEFAULT_INTERVAL_MS = 1000;
-const DEFAULT_MAX_ERROR_BACKOFF_MS = 30_000;
-const DEFAULT_BACKOFF_SECONDS = (attempt: number): number =>
-	Math.min(3600, 30 * 2 ** (attempt - 1));
-
-/** The subset of columns from a `runOnce` candidate row needed for processing. */
-type ClaimCandidate = {
-	id: string;
-	name: string;
-	payload: string;
-	attempts: number;
-};
 
 /** A candidate this worker claimed, with what `processClaimedRow` needs. */
 type ClaimedRow = {
@@ -69,47 +64,6 @@ type ClaimedRow = {
 	claimedAt: number;
 	claimedAttempts: number;
 };
-
-/**
- * Shape of a mysql2 driver `update` result (`[ResultSetHeader, FieldPacket[]]`).
- * Identical to `mysql_model.ts`'s `MySql2StyleResult` (duplicated here since it's a
- * private helper — same reasoning as the `sleep` duplication in
- * `sqlite_database_job_worker.ts`).
- */
-type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
-
-/** Whether `value` has the mysql2 result shape readable by the default `rowsAffectedFrom` implementation. */
-const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
-	Array.isArray(value) &&
-	value.length > 0 &&
-	typeof value[0] === "object" &&
-	value[0] !== null &&
-	"affectedRows" in value[0] &&
-	typeof value[0].affectedRows === "number";
-
-/**
- * Returns a Promise that resolves after `ms` milliseconds, or as soon as `signal` is
- * aborted, whichever comes first. Identical implementation to the same-named helper in
- * `sqlite_database_job_worker.ts` (duplicating it across each dialect file follows the
- * project's "three similar lines beat premature abstraction" policy).
- */
-const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
-	new Promise((resolve) => {
-		if (signal.aborted) {
-			resolve();
-			return;
-		}
-
-		const onAbort = (): void => {
-			clearTimeout(timer);
-			resolve();
-		};
-		const timer = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve();
-		}, ms);
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
 
 export class MySqlDatabaseJobWorker<
 	TQueryResult extends MySqlQueryResultHKT,

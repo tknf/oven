@@ -29,23 +29,7 @@ import type {
 	PreparedQueryHKTBase,
 } from "drizzle-orm/mysql-core";
 import type { MySqlJobRecordTable } from "./mysql_database_job_queue.js";
-
-/**
- * Shape of a mysql2 driver `update`/`delete` result (`[ResultSetHeader, FieldPacket[]]`).
- * Identical to `mysql_database_job_worker.ts`'s `MySql2StyleResult` (duplicated here
- * since it's a private helper — same reasoning as the `sleep` duplication in
- * `sqlite_database_job_worker.ts`).
- */
-type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
-
-/** Whether `value` has the mysql2 result shape readable by the default `rowsAffectedFrom` implementation. */
-const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
-	Array.isArray(value) &&
-	value.length > 0 &&
-	typeof value[0] === "object" &&
-	value[0] !== null &&
-	"affectedRows" in value[0] &&
-	typeof value[0].affectedRows === "number";
+import { isMySql2StyleResult } from "../support/mysql2_result.js";
 
 /**
  * Upper bound applied to `limit` in `listPending`/`listFailed` (same value and reasoning

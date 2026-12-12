@@ -50,17 +50,8 @@ import type { PgColumn, PgDatabase, PgQueryResultHKT, PgTable } from "drizzle-or
 import { SnowflakeIdGenerator } from "../support/id_generator.js";
 import type { IdGenerator } from "../support/id_generator.js";
 import { StaleRecordError } from "./stale_record_error.js";
-
-/** Column names that `PgModel` manages automatically, when the table actually has them. */
-type AutoManagedKey = "id" | "createdAt" | "updatedAt";
-
-/**
- * Default upper bound on the number of values accepted by `listIn`/`groupedIn`/
- * `retrieveMany` (methods that pass a set of values to an `IN` clause). Set to 1000,
- * large enough not to break existing call sites (same default as `SQLiteModel`; can be
- * overridden via `PgModel`'s third constructor argument).
- */
-const DEFAULT_MAX_IN_VALUES = 1000;
+import { DEFAULT_MAX_IN_VALUES } from "./model_core.js";
+import type { AutoManagedKey } from "./model_core.js";
 
 /**
  * Input type for `create`/`createMany`. Makes the `id`/`createdAt`/`updatedAt` columns
