@@ -61,13 +61,8 @@ import type {
 import { SnowflakeIdGenerator } from "../support/id_generator.js";
 import type { IdGenerator } from "../support/id_generator.js";
 import { parseStoredPermissions } from "./admin_permissions.js";
-
-/**
- * Normalizes a group name (trim only — group names are NOT lowercased, unlike
- * usernames; see the module JSDoc for the asymmetry). Applied at the service
- * boundary in `createGroup`/`updateGroup`/`findByName`.
- */
-const normalizeGroupName = (name: string): string => name.trim();
+import { normalizeGroupName } from "./admin_groups_core.js";
+import type { AdminGroupBaseRow } from "./admin_groups_core.js";
 
 /**
  * The type of a Drizzle table with the columns required by
@@ -100,19 +95,6 @@ export type SQLiteAdminUserGroupRecordTable = SQLiteTable<TableConfig> & {
  */
 export type SQLiteAdminGroupRecord<TGroups extends SQLiteAdminGroupRecordTable> =
 	TGroups["$inferSelect"];
-
-/**
- * The contract-guaranteed base columns of a group row, with their concrete
- * data types. Used internally to read fields off rows of the generic table
- * (see `baseRow`).
- */
-type AdminGroupBaseRow = {
-	id: string;
-	name: string;
-	permissions: string;
-	createdAt: number;
-	updatedAt: number;
-};
 
 /** Options for constructing a `SQLiteAdminGroups`. */
 export type SQLiteAdminGroupsOptions = {

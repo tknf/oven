@@ -41,18 +41,7 @@ import {
 } from "./fixed_window_state.js";
 import type { AtomicFixedWindowCounter, FixedWindowConsumeResult } from "./key_value_store.js";
 import { KeyValueStore } from "./key_value_store.js";
-
-/** Shape of a mysql2 driver `insert`/`update`/`delete` result (`[ResultSetHeader, FieldPacket[]]`). */
-type MySql2StyleResult = readonly [{ affectedRows: number }, ...unknown[]];
-
-/** Whether `value` has the mysql2 result shape read by `MySqlDatabaseKeyValueStore#rowsAffectedFrom`. */
-const isMySql2StyleResult = (value: unknown): value is MySql2StyleResult =>
-	Array.isArray(value) &&
-	value.length > 0 &&
-	typeof value[0] === "object" &&
-	value[0] !== null &&
-	"affectedRows" in value[0] &&
-	typeof value[0].affectedRows === "number";
+import { isMySql2StyleResult } from "../support/mysql2_result.js";
 
 const MAX_CONSUME_RETRIES = 32;
 

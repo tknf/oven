@@ -84,6 +84,15 @@ import type {
 } from "drizzle-orm/sqlite-core";
 import type { BroadcastMessage } from "./broadcaster.js";
 import { Broadcaster } from "./broadcaster.js";
+import {
+	DEFAULT_POLL_INTERVAL_MS,
+	DEFAULT_RETENTION_SECONDS,
+	DEFAULT_POLL_LIMIT,
+	DEFAULT_GC_INTERVAL,
+	DEFAULT_COMMIT_LAG_MS,
+	parseAfterId,
+} from "./database_broadcaster_core.js";
+import type { Listener } from "./database_broadcaster_core.js";
 
 /**
  * Type of a Drizzle table having the columns `SQLiteDatabaseBroadcaster`
@@ -136,21 +145,6 @@ export type DatabaseBroadcasterHooks = {
 	/** Called when the polling DB query throws (the loop continues). */
 	onPollError?: (error: unknown) => void;
 };
-
-const DEFAULT_POLL_INTERVAL_MS = 1000;
-const DEFAULT_RETENTION_SECONDS = 60;
-const DEFAULT_POLL_LIMIT = 1000;
-const DEFAULT_GC_INTERVAL = 100;
-const DEFAULT_COMMIT_LAG_MS = 5000;
-const DECIMAL_ID_RE = /^[0-9]+$/;
-
-const parseAfterId = (afterId: string): number | null => {
-	if (!DECIMAL_ID_RE.test(afterId)) return null;
-	const parsed = Number(afterId);
-	return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
-};
-
-type Listener = (message: BroadcastMessage) => void;
 
 export class SQLiteDatabaseBroadcaster<
 	TSchema extends Record<string, unknown> = Record<string, never>,
