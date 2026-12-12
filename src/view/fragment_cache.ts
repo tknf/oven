@@ -23,20 +23,46 @@
  * mid-streaming state and cannot be stringified; the latter depends on
  * per-request context (e.g. the logged-in user), so caching it would leak HTML
  * across different users.
+ *
+ * Two guards back these assumptions. The cached value is stored in a tagged
+ * envelope, and a value under the same key that is not such an envelope (for
+ * example a plain string another part of the app cached) is treated as a miss
+ * and re-rendered instead of being returned through `raw()`. A rendered
+ * fragment that contains a CSRF token field (`CSRF_FORM_FIELD_NAME`) is
+ * returned without being stored, with a one-time `console.warn`: the token is
+ * derived from the session's CSRF secret, so serving it to other users would
+ * disclose that secret.
  */
 import { raw } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 import type { JSX } from "hono/jsx/jsx-runtime";
 import type { Cache } from "../cache/cache.js";
+import { CSRF_FORM_FIELD_NAME } from "../security/csrf.js";
 
 export type CacheFragmentOptions = {
 	/** Fragment retention period, in seconds. */
 	ttlSeconds: number;
 };
 
+/** The stored form of a cached fragment, tagged so foreign values under the key are never trusted. */
+type FragmentEnvelope = { ovenFragment: 1; html: string };
+
+const isFragmentEnvelope = (value: unknown): value is FragmentEnvelope =>
+	typeof value === "object" &&
+	value !== null &&
+	"ovenFragment" in value &&
+	value.ovenFragment === 1 &&
+	"html" in value &&
+	typeof value.html === "string";
+
+const CSRF_FIELD_PATTERN = new RegExp(`name="${CSRF_FORM_FIELD_NAME}"`);
+
+let csrfFragmentWarned = false;
+
 /**
  * Returns the cached HTML for `key` via `raw()` if present; otherwise runs
- * `render()`, stringifies the resulting HTML, stores it, and returns it.
+ * `render()`, stringifies the resulting HTML, stores it, and returns it. A
+ * fragment that contains a CSRF token field is returned but not stored.
  */
 export const cacheFragment = async (
 	cache: Cache,
@@ -44,9 +70,21 @@ export const cacheFragment = async (
 	options: CacheFragmentOptions,
 	render: () => JSX.Element | Promise<JSX.Element>,
 ): Promise<HtmlEscapedString> => {
-	const html = await cache.remember<string>(key, options.ttlSeconds, async () => {
-		const element = await render();
-		return element.toString();
-	});
+	const cached = await cache.get<unknown>(key);
+	if (isFragmentEnvelope(cached)) return raw(cached.html);
+
+	const element = await render();
+	/** An async component's `toString()` can return a Promise at runtime, despite its type. */
+	const html = String(await Promise.resolve(element.toString()));
+	if (CSRF_FIELD_PATTERN.test(html)) {
+		if (!csrfFragmentWarned) {
+			csrfFragmentWarned = true;
+			console.warn(
+				`cacheFragment: the fragment for "${key}" contains a CSRF token field, so it was not cached (the token would disclose the session's CSRF secret to other users). Render the form outside cacheFragment.`,
+			);
+		}
+		return raw(html);
+	}
+	await cache.put(key, { ovenFragment: 1, html } satisfies FragmentEnvelope, options.ttlSeconds);
 	return raw(html);
 };

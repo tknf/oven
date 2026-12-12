@@ -242,6 +242,28 @@ describe("CookieSessionStorage", () => {
 			);
 		});
 
+		test("signs a v1 cookie with a session-only key, not the raw secret", async () => {
+			const storage = new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 60 });
+			const cookieHeader = await commitNew(storage);
+			const value = cookieHeader.slice("session=".length);
+			const separator = value.lastIndexOf(".");
+			const key = await crypto.subtle.importKey(
+				"raw",
+				new TextEncoder().encode("secret-1"),
+				{ name: "HMAC", hash: "SHA-256" },
+				false,
+				["sign"],
+			);
+			const raw = await crypto.subtle.sign(
+				"HMAC",
+				key,
+				new TextEncoder().encode(value.slice(0, separator)),
+			);
+
+			expect(value.slice(separator + 1)).not.toBe(encodeBase64Url(new Uint8Array(raw)));
+			expect((await storage.get(cookieHeader)).get("userId")).toBe("u_1");
+		});
+
 		test("rejects a non-positive ttlSeconds", () => {
 			expect(() => new CookieSessionStorage({ secrets: ["secret-1"], ttlSeconds: 0 })).toThrow(
 				"ttlSeconds must be a positive number",

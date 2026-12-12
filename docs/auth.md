@@ -712,6 +712,8 @@ login second step) instead of wiring the primitives above by hand.
   Tokens may be identical for the same identity, fingerprint, and expiry;
   issuing another link alone does not revoke earlier links. Use strong signing
   secrets and an atomic fingerprint change when single-use behavior is required.
+  Pass `format: "v1"` to `DataToken` to sign with a key derived for `DataToken`
+  only (`verify` accepts both formats; see [Security](./security.md)).
 - **`PasswordReset.updatePassword` is a required compare-and-swap.** It must
   change the value returned by `fingerprintOf` and return true only for the
   successful conditional update. `verify()` alone never consumes a token. See

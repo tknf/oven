@@ -16,6 +16,44 @@
 import type { Context, Env, MiddlewareHandler } from "hono";
 import type { UpgradeWebSocket, WSContext, WSEvents, WSMessageReceive } from "hono/ws";
 
+/**
+ * Which `Origin` header values may open a WebSocket. `"same-origin"` accepts only
+ * the request URL's own origin; an array lists exact origins (such as
+ * `"https://app.example.com"`); a function decides per request.
+ */
+export type WebSocketOriginPolicy<E extends Env = Env> =
+	| "same-origin"
+	| readonly string[]
+	| ((origin: string, c: Context<E>) => boolean);
+
+/** Options for `WebSocketHandler#middleware`. */
+export type WebSocketMiddlewareOptions<E extends Env = Env> = {
+	/**
+	 * Rejects an upgrade request whose `Origin` header is not allowed with
+	 * `403 Forbidden`, which prevents Cross-Site WebSocket Hijacking (a page on
+	 * another origin, including a sibling subdomain, opening a socket with the
+	 * user's cookies). A request without `Origin` (a non-browser client) is not
+	 * affected. Behind a proxy that rewrites the request URL, list the public
+	 * origins instead of `"same-origin"`. Omitting the option is deprecated: no
+	 * check runs, a one-time `console.warn` is logged, and a future major release
+	 * will default to `"same-origin"`.
+	 */
+	allowedOrigins?: WebSocketOriginPolicy<E>;
+};
+
+/** Class names already warned about an unset `allowedOrigins`. */
+const warnedHandlers = new Set<string>();
+
+const isAllowedOrigin = <E extends Env>(
+	policy: WebSocketOriginPolicy<E>,
+	origin: string,
+	c: Context<E>,
+): boolean => {
+	if (policy === "same-origin") return origin === new URL(c.req.url).origin;
+	if (typeof policy === "function") return policy(origin, c);
+	return policy.includes(origin);
+};
+
 export abstract class WebSocketHandler<E extends Env = Env> {
 	/**
 	 * Hook called when the connection is established. No-op by default;
@@ -45,7 +83,7 @@ export abstract class WebSocketHandler<E extends Env = Env> {
 	 * middleware wired up to each hook.
 	 *
 	 * ```ts
-	 * app.get("/ws", handler.middleware(upgradeWebSocket));
+	 * app.get("/ws", handler.middleware(upgradeWebSocket, { allowedOrigins: "same-origin" }));
 	 * ```
 	 *
 	 * `c` is passed as the first argument to each hook so that hooks can access
@@ -56,8 +94,9 @@ export abstract class WebSocketHandler<E extends Env = Env> {
 	 */
 	readonly middleware = <T, U, WSE extends WSEvents<T>>(
 		upgradeWebSocket: UpgradeWebSocket<T, U, WSE>,
-	): MiddlewareHandler<E> =>
-		upgradeWebSocket((c) => {
+		options: WebSocketMiddlewareOptions<E> = {},
+	): MiddlewareHandler<E> => {
+		const upgrade: MiddlewareHandler<E> = upgradeWebSocket((c) => {
 			const context = c as Context<E>;
 			return {
 				onOpen: (evt, ws) => this.onOpen(context, evt, ws),
@@ -66,4 +105,23 @@ export abstract class WebSocketHandler<E extends Env = Env> {
 				onError: (evt, ws) => this.onError(context, evt, ws),
 			} as WSE;
 		});
+		const { allowedOrigins } = options;
+		if (allowedOrigins === undefined) {
+			const name = this.constructor.name;
+			if (!warnedHandlers.has(name)) {
+				warnedHandlers.add(name);
+				console.warn(
+					`${name}: middleware() has no allowedOrigins option, so any site can open this WebSocket with the user's cookies. Pass allowedOrigins (for example "same-origin"). A future major release will default to "same-origin".`,
+				);
+			}
+			return upgrade;
+		}
+		return async (c, next) => {
+			const origin = c.req.header("Origin");
+			if (origin !== undefined && !isAllowedOrigin(allowedOrigins, origin, c)) {
+				return c.text("Forbidden", 403);
+			}
+			return upgrade(c, next);
+		};
+	};
 }

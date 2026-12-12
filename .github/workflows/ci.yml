@@ -69,6 +69,11 @@ jobs:
       - name: Check (format, lint, types)
         run: vp check
 
+      # AGENTS.md requires this check for workflow, skill, and agent changes.
+      - name: Check workflow safety
+        if: matrix.hono == 'locked' && matrix.node == '22'
+        run: vp run check:workflow-safety
+
       - name: Install the lowest supported Hono 4
         if: matrix.hono != 'locked'
         run: vp add -D hono@${{ matrix.hono }}

@@ -15,5 +15,6 @@ declare namespace Cloudflare {
 		KV: KVNamespace;
 		TEST_BUCKET: R2Bucket;
 		BROADCASTER: DurableObjectNamespace;
+		KEY_VALUE: DurableObjectNamespace;
 	}
 }

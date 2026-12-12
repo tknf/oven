@@ -815,10 +815,12 @@ read-only resource rules, and bulk-action handling apply to the mounted routes.
   general CSRF guidance in [Security](./security.md) and
   [`SECURITY.md`](../SECURITY.md): wire CSRF verification into the
   panel's write routes yourself, either via the `csrf` option shown above
-  or by verifying upstream. Without it, the panel logs a one-time
-  `console.warn` on the first unsafe-method request, but still serves it
-  — it does not fail closed on its own. The `accounts` option requires
-  `csrf` (the constructor throws without it).
+  or by verifying upstream and passing `csrf: false` to say so. When the
+  option is omitted, the panel logs a one-time `console.warn` on the first
+  unsafe-method request, but still serves it — it does not fail closed on
+  its own. Omitting it is deprecated; a future major release will require a
+  `Csrf` or `false`. The `accounts` option requires a `Csrf` (the
+  constructor throws without one, including for `csrf: false`).
 - **Use `bodyLimitBytes` for an overall request body limit.** An injected
   `Csrf` independently limits form-token extraction, but header-token requests
   skip that read. Upload parsing still buffers files before

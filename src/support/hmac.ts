@@ -43,6 +43,7 @@ export const HMAC_ALGORITHM = { name: "HMAC", hash: "SHA-256" } as const;
 export const HMAC_KEY_CACHE_MAX = 64;
 
 const keyCache = new Map<string, Promise<CryptoKey>>();
+const derivedKeyCache = new Map<string, Promise<CryptoKey>>();
 
 /**
  * Returns the HMAC-SHA256 `CryptoKey` for `secret`, memoized in a
@@ -72,6 +73,52 @@ export const importHmacKey = (secret: string): Promise<CryptoKey> => {
 		/* `Map` iterates in insertion order, so the first key is the least recently used. */
 		const oldestKey = keyCache.keys().next().value;
 		if (oldestKey !== undefined) keyCache.delete(oldestKey);
+	}
+
+	return promise;
+};
+
+/**
+ * Purposes oven derives HMAC keys for. Each yields a different key from the same
+ * secret, so a signature one class produces never verifies in another.
+ */
+export type HmacKeyPurpose = "session" | "url-signer" | "data-token";
+
+/**
+ * Returns an HMAC-SHA256 `CryptoKey` derived from `secret` with HKDF-SHA256,
+ * using `oven:<purpose>:v1` as the HKDF `info`. Used by the `v1` signature
+ * formats; memoized in the same bounded cache as `importHmacKey`.
+ */
+export const deriveHmacKey = (secret: string, purpose: HmacKeyPurpose): Promise<CryptoKey> => {
+	const cacheKey = `${purpose}\u0000${secret}`;
+	const cached = derivedKeyCache.get(cacheKey);
+	if (cached) {
+		derivedKeyCache.delete(cacheKey);
+		derivedKeyCache.set(cacheKey, cached);
+		return cached;
+	}
+
+	const promise = crypto.subtle
+		.importKey("raw", new TextEncoder().encode(secret), "HKDF", false, ["deriveKey"])
+		.then((base) =>
+			crypto.subtle.deriveKey(
+				{
+					name: "HKDF",
+					hash: "SHA-256",
+					salt: new Uint8Array(0),
+					info: new TextEncoder().encode(`oven:${purpose}:v1`),
+				},
+				base,
+				{ ...HMAC_ALGORITHM, length: 256 },
+				false,
+				["sign", "verify"],
+			),
+		);
+	derivedKeyCache.set(cacheKey, promise);
+
+	if (derivedKeyCache.size > HMAC_KEY_CACHE_MAX) {
+		const oldestKey = derivedKeyCache.keys().next().value;
+		if (oldestKey !== undefined) derivedKeyCache.delete(oldestKey);
 	}
 
 	return promise;

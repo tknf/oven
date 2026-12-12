@@ -252,7 +252,8 @@ data after the destroy `Set-Cookie` has already gone out.
   valid until it expires or the secret is rotated, even after logout. Without
   `ttlSeconds` or `absoluteTimeoutSeconds`, the signed payload has no expiry
   at all (the cookie's `maxAge` is only an instruction to the browser). Set
-  them to sign the issue and expiry times into the payload (`v1.` format):
+  them to sign the issue and expiry times into the payload (`v1.` format,
+signed with a key derived from the secret for sessions only):
   `ttlSeconds` expires a cookie that was not re-issued in time (re-issue
   happens on `commit`, which `SessionAccessor` runs only when the session
   changed), and `absoluteTimeoutSeconds` caps the lifetime from creation or
