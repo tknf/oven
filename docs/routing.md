@@ -27,7 +27,7 @@ For the design rationale and the request lifecycle, see
 
 ## Minimal example
 
-```ts
+```ts check
 // src/domains/books/routes.ts
 import { Hono } from "hono";
 
@@ -162,7 +162,7 @@ same accessor with a database-specific error message — see
 
 ### Reverse-generating URLs with `NamedRoutes`
 
-```ts
+```ts check
 import { NamedRoutes } from "@tknf/oven/routing";
 
 const routes = new NamedRoutes(

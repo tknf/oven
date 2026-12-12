@@ -40,7 +40,7 @@ Add the table to your app's Drizzle schema. The factory only returns a
 schema definition — generate and apply the actual migration with your
 app's own drizzle-kit setup (oven never generates migrations for you):
 
-```ts
+```ts check
 // src/domains/admin/schema.ts (re-exported from src/db/schema.ts)
 import { sqliteAdminUsersTable } from "@tknf/oven/admin";
 

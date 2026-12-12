@@ -54,7 +54,7 @@ reads the session, calls `provider`/`authenticate`, or `c.set`s the subject. Onl
 
 ## Minimal example
 
-```ts
+```ts check
 // src/env.ts
 import type { Session } from "@tknf/oven/session";
 
@@ -235,7 +235,7 @@ export const booksRoutes = new Hono<AppEnv>().post("/:id/update", accountGuard.r
 
 **Hashing and verifying passwords:**
 
-```ts
+```ts check
 import { hashPassword, verifyPassword } from "@tknf/oven/auth";
 
 const stored = await hashPassword("correct horse battery staple");

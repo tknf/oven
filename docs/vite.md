@@ -22,7 +22,7 @@ manifest read itself happens on each platform).
 
 ## Minimal example
 
-```tsx
+```tsx check
 // src/lib/assets.ts
 import { ViteAssets } from "@tknf/oven/vite";
 

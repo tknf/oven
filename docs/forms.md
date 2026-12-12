@@ -119,7 +119,7 @@ const binding = form.bind({ values: form.toInput(item) });
 — CSRF hidden field, hidden fields, whole-form errors, then visible fields
 — from a `FormBinding` alone, without hand-wiring each `<input>`:
 
-```tsx
+```tsx check
 // src/domains/redeem/views.tsx
 import { FormView } from "@tknf/oven/form";
 import type { FormBinding } from "@tknf/oven/form";

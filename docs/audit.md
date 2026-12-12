@@ -24,7 +24,7 @@ on its own, outside the admin panel.
 
 ## Minimal example
 
-```ts
+```ts check
 // src/domains/audit/schema.ts
 import { sqliteAuditsTable } from "@tknf/oven/audit";
 
