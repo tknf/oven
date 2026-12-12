@@ -169,7 +169,7 @@ than only at runtime. Keep the drizzle-kit configuration in `db/config.ts` and
 point every drizzle-kit script at it with `--config`. Write `schema` and `out`
 relative to the project root, where the scripts run:
 
-```ts
+```ts check
 // db/config.ts
 import { defineConfig } from "drizzle-kit";
 
@@ -203,7 +203,7 @@ A route module is a plain Hono app written as one method chain. Keeping the
 chain intact is what carries each route's path, parameters, and response type
 into the app's type, where Hono's `hc` client and `testClient` read it:
 
-```ts
+```ts check
 // src/domains/books/routes.ts
 import { Hono } from "hono";
 
@@ -239,7 +239,7 @@ A request to `GET /books` now returns `books-index`.
 Apply Hono's `jsxRenderer` with a layout component at the start of the chain;
 `c.render(...)` is then available in every route after it:
 
-```tsx
+```tsx check
 // src/domains/pages/routes.tsx
 import { Hono } from "hono";
 import { jsxRenderer } from "hono/jsx-renderer";
@@ -264,7 +264,7 @@ interface, which is empty by default. Declare the augmentation once in your
 app (typically alongside `src/env.ts`) so `c.render`'s second argument is
 typed as `LayoutProps`:
 
-```ts
+```ts check
 // src/env.ts
 import type { LayoutProps } from "@tknf/oven/view";
 

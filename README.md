@@ -6,7 +6,7 @@ oven delivers a convention-driven development experience on the Hono + Hono/JSX 
 
 ## 30-second example
 
-```ts
+```ts check
 // src/domains/books/routes.ts
 import { Hono } from "hono";
 

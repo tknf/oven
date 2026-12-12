@@ -120,7 +120,7 @@ A route module is a plain Hono app written as one method chain. Keep the chain
 intact — routes registered as separate statements work at runtime but drop out
 of the app's type:
 
-```ts
+```ts check
 // src/domains/books/routes.ts
 import { Hono } from "hono";
 
@@ -148,7 +148,7 @@ For layouts, the app declares the `ContextRenderer` augmentation once (typically
 `src/env.ts`) so `c.render(page, props)` is typed with `LayoutProps`
 (`{ title: string; head?: Child }`):
 
-```ts
+```ts check
 import type { LayoutProps } from "@tknf/oven/view";
 declare module "hono" {
 	interface ContextRenderer {

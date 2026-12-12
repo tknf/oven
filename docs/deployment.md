@@ -193,7 +193,7 @@ export default {
 }
 ```
 
-```ts
+```ts check
 // src/lib/broadcaster.ts
 import { DurableObjectBroadcaster } from "@tknf/oven/cloudflare";
 
@@ -208,7 +208,7 @@ makes `CloudflareKVStore` throw. Use `DurableObjectKeyValueStore`, which routes
 each key to its own `KeyValueDurableObject` and implements
 `AtomicFixedWindowCounter`. Wire it like the broadcaster:
 
-```ts
+```ts check
 // src/worker.ts
 export { KeyValueDurableObject } from "@tknf/oven/cloudflare";
 ```
@@ -223,7 +223,7 @@ export { KeyValueDurableObject } from "@tknf/oven/cloudflare";
 }
 ```
 
-```ts
+```ts check
 // src/lib/rate_limiter.ts
 import { DurableObjectKeyValueStore } from "@tknf/oven/cloudflare";
 import { RateLimiter } from "@tknf/oven/security";
@@ -250,7 +250,7 @@ A Worker sends mail through a `send_email` binding, configured in
 app (`MailTemplate`, `DeliverMailJob`) talks to the same abstraction used on
 any other platform — see [Mailer](./mailer.md) for those layers:
 
-```ts
+```ts check
 // src/lib/mailer.ts
 import { CloudflareEmailMailer } from "@tknf/oven/cloudflare";
 
@@ -324,7 +324,7 @@ identically on any runtime — see
 which read from and write to the local filesystem — a convenient default for
 local development, but intended for single-server use only:
 
-```ts
+```ts check
 // src/lib/storage.ts (local development)
 import { FileKeyValueStore, FileStorage } from "@tknf/oven/node";
 

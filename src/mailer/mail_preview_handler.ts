@@ -24,6 +24,7 @@
  */
 import type { Context } from "hono";
 import { Hono } from "hono";
+import { reportSecurityWarning } from "../security/security_warning.js";
 import type { MailMessage } from "./mailer.js";
 import { normalizeMailAddresses } from "./mailer.js";
 
@@ -79,11 +80,14 @@ export class MailPreviewHandler extends Hono {
 	private register(): void {
 		this.use(async (c, next) => {
 			if (this.authorize === undefined) {
-				if (!this.authorizeMissingWarned) {
-					this.authorizeMissingWarned = true;
-					console.warn(
+				if (
+					reportSecurityWarning(
+						"mail-preview-authorize-missing",
 						"MailPreviewHandler has no authorize option, so anyone who can reach it sees the previews. Pass authorize (for example () => import.meta.env.DEV). A future major release will require it.",
-					);
+						this.authorizeMissingWarned,
+					)
+				) {
+					this.authorizeMissingWarned = true;
 				}
 				return next();
 			}

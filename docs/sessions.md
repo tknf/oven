@@ -24,7 +24,7 @@ during the request, that always wins over a pending dirty commit — see
 
 ## Minimal example
 
-```ts
+```ts check
 // src/env.ts
 import type { Session } from "@tknf/oven/session";
 

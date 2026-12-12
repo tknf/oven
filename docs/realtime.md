@@ -21,7 +21,7 @@ routes, `ChannelAuthorizer`.
 
 ## Minimal example
 
-```ts
+```ts check
 // src/lib/broadcaster.ts
 import { InMemoryBroadcaster } from "@tknf/oven/realtime";
 
@@ -166,7 +166,7 @@ the table from a schema module that `src/db/schema.ts` re-exports, so
 drizzle-kit generates its migration through your app's own scripts (oven
 doesn't generate migrations for you):
 
-```ts
+```ts check
 // src/domains/realtime/schema.ts
 import { pgBroadcastsTable } from "@tknf/oven/realtime";
 
@@ -198,7 +198,7 @@ published message out to every WebSocket it currently holds. oven does not
 write your `wrangler.jsonc` for you — re-export the DO class from your
 Worker's entry point and declare the binding and migration yourself:
 
-```ts
+```ts check
 // src/worker.ts
 export { BroadcasterDurableObject } from "@tknf/oven/cloudflare";
 ```
@@ -213,7 +213,7 @@ export { BroadcasterDurableObject } from "@tknf/oven/cloudflare";
 }
 ```
 
-```ts
+```ts check
 // src/lib/broadcaster.ts
 import { DurableObjectBroadcaster } from "@tknf/oven/cloudflare";
 

@@ -111,6 +111,13 @@
 - **`secrets` must be high-entropy random ~32 bytes** (`Encrypter`, `UrlSigner`,
   `WebhookVerifier`, `CookieSessionStorage`, ...). Weak/short secrets only emit
   a `console.warn`, never throw — do not rely on the runtime to catch it.
+- **`setSecurityWarningMode("throw")` (`@tknf/oven/security`) turns every
+  one-time security warning into a `SecurityWarningError` with a `code`** (cookie
+  `secure` unset in any environment, weak secret, `Encrypter` without
+  `purpose`, non-atomic `RateLimiter` store, `AdminPanel` without `csrf` or
+  `rateLimiter`, `MailPreviewHandler` without `authorize`, WebSocket without
+  `allowedOrigins`, CSRF field in `cacheFragment`, `Logger` without `redact`).
+  Use it in a test setup file, not in production; it sees only code that runs.
 - **`WebhookVerifier#verify` verifies raw-byte HMACs and preserves Hono `bodyCache`**
   (capped at `maxBodyBytes` / 1 MiB default; calling `verify(rawRequest)` twice
   on a consumed non-Hono `Request` throws `TypeError`) and supports combined

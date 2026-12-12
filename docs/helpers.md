@@ -11,7 +11,7 @@ object or namespace — import only what you need.
 
 ## Minimal example
 
-```ts
+```ts check
 import { csvDocument, formatCurrency, formatDateTime } from "@tknf/oven/helpers";
 
 const rows = [
@@ -54,7 +54,7 @@ csvDocument(rows, { formulaGuard: true });
 `Intl.NumberFormat`/`Intl.DateTimeFormat` directly — no reimplementation of
 locale/currency rules):
 
-```ts
+```ts check
 import { formatCurrency, formatDateTime } from "@tknf/oven/helpers";
 
 formatCurrency(1200, { currency: "JPY", locale: "ja-JP" }); // "￥1,200"
@@ -63,7 +63,7 @@ formatDateTime(Date.now(), { timeZone: "Asia/Tokyo", locale: "ja-JP" });
 
 **Displaying a playback position or an approximate duration:**
 
-```ts
+```ts check
 import { formatClockDuration, formatWordedDurationJa } from "@tknf/oven/helpers";
 
 formatClockDuration(75); // "1:15"
@@ -73,7 +73,7 @@ formatWordedDurationJa(3725); // "1時間2分" (Japanese-only, see Gotchas)
 
 **Generating a stable id for a Turbo Stream target / form element:**
 
-```ts
+```ts check
 import { domId } from "@tknf/oven/helpers";
 
 domId("book", "42"); // "book_42"

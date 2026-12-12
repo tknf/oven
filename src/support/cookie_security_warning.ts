@@ -17,6 +17,8 @@
  * as `parsePayload` in `data_token.ts`.
  */
 
+import { getSecurityWarningMode, reportSecurityWarning } from "../security/security_warning.js";
+
 /** Guard to warn only once per `context` (prevents log flooding within the same process). */
 const warnedContexts = new Set<string>();
 
@@ -49,13 +51,12 @@ export const warnInsecureCookieInProduction = (
 	context: string,
 ): void => {
 	if (secure !== undefined) return;
-	if (warnedContexts.has(context)) return;
-	if (readNodeEnv() !== "production") return;
+	if (getSecurityWarningMode() !== "throw" && readNodeEnv() !== "production") return;
 
-	warnedContexts.add(context);
-	console.warn(
-		`${context}: cookie's secure attribute is not set. Set secure: true explicitly in production.`,
-	);
+	const message = `${context}: cookie's secure attribute is not set. Set secure: true explicitly in production.`;
+	if (reportSecurityWarning("cookie-secure-unset", message, warnedContexts.has(context))) {
+		warnedContexts.add(context);
+	}
 };
 
 /** Separate once-per-`context` guard for `warnInsecureCookieOverHttps`. */
@@ -74,13 +75,14 @@ export const warnInsecureCookieOverHttps = (
 	context: string,
 ): void => {
 	if (hasSecureAttribute) return;
-	if (warnedHttpsContexts.has(context)) return;
 	if (!requestUrl.startsWith("https:")) return;
 
-	warnedHttpsContexts.add(context);
-	console.warn(
-		`${context}: a cookie without the Secure attribute was set on an HTTPS request. Set secure: true (a future major release will require the option).`,
-	);
+	const message = `${context}: a cookie without the Secure attribute was set on an HTTPS request. Set secure: true (a future major release will require the option).`;
+	if (
+		reportSecurityWarning("cookie-insecure-over-https", message, warnedHttpsContexts.has(context))
+	) {
+		warnedHttpsContexts.add(context);
+	}
 };
 
 /** Whether a serialized `Set-Cookie` value carries the `Secure` attribute. */

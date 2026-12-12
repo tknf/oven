@@ -25,7 +25,7 @@ stays a thin DB layer that trusts already-normalized input.
 
 ## Minimal example
 
-```ts
+```ts check
 // src/domains/items/schema.ts
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 

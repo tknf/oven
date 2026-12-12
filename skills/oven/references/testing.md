@@ -13,6 +13,10 @@ for raw requests (custom headers, cookies, form bodies). Application tests mirro
 cross-domain flows and `test/support/` for shared setup; point `createTestDb` at
 `src/db/schema.ts` and `db/migrations`.
 
+Call `setSecurityWarningMode("throw")` (`@tknf/oven/security`) in a test setup
+file so oven's one-time security warnings throw `SecurityWarningError` and fail
+the tests that exercise an insecure configuration.
+
 For client-driven multipart uploads, inject one `InMemoryStorage` instance
 (`@tknf/oven/storage`) as `Storage & MultipartUploader`. It holds upload state
 between calls, validates references and completion metadata, and publishes
